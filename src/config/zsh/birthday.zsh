@@ -80,7 +80,8 @@ alias ip='ip -color=auto'
 alias ..='cd ..' ...='cd ../..' ....='cd ../../..'
 # The system is this flake: `upd` moves it to today's packages, `cleanup` drops the generations before this one.
 alias rebuild='nixos-rebuild switch --sudo --flake path:$HOME/Projects/lilith-nixos#pc'
-alias upd='nix flake update --flake ~/Projects/lilith-nixos && rebuild'
+# Discord Phoenix is not from nixpkgs and asks for its own; without an answer from Discord the rest goes on.
+alias upd='nix flake update --flake ~/Projects/lilith-nixos && { ~/Projects/lilith-nixos/pkgs/discord-phoenix-update.sh || true; } && rebuild'
 alias cleanup='sudo nix-collect-garbage --delete-old && sudo /nix/var/nix/profiles/system/bin/switch-to-configuration boot'
 
 unfunction has

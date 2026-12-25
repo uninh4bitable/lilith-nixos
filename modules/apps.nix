@@ -12,6 +12,7 @@ in
     (pkgs.runCommand "zen-browser" { } "mkdir -p $out/bin && ln -s ${lib.getExe zen} $out/bin/zen-browser")
     pkgs.sone
     pkgs.discord
+    pkgs.discord-phoenix
     pkgs.nuvio
     pkgs.ffmpegthumbnailer
     pkgs.file-roller
@@ -31,5 +32,5 @@ in
 
   xdg.mime.defaultApplications =
     lib.genAttrs [ "x-scheme-handler/http" "x-scheme-handler/https" "x-scheme-handler/chrome" "text/html" "application/xhtml+xml" "application/pdf" ] (_: zenDesktop)
-    // { "inode/directory" = "thunar.desktop"; };
+    // { "inode/directory" = "thunar.desktop"; "x-scheme-handler/discord" = "com.discord.libdiscord.desktop"; };
 }
