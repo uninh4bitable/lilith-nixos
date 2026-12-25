@@ -41,6 +41,8 @@
     wireplumber.enable = true;
   };
   services.pulseaudio.enable = false;
+  # Lets the threads that carry the sound run before everything else: without it a busy processor is heard.
+  security.rtkit.enable = true;
 
   i18n.defaultLocale = "en_US.UTF-8";
   console.keyMap = "us";
