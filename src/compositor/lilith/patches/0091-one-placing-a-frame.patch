@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:12:00 -0400
+Subject: [PATCH] canvas: place the windows once a frame while panning
+
+Each event of the pointer placed every window of the canvas and worked out what is visible, for a picture that
+nobody saw unless it was the last one before the frame. A mouse at 1000 Hz does that 16 times a frame. The sums,
+the speed for the throw, the wall and the sockets still take every event; the scene follows at the start of the
+frame, and before a button, a key, a request, a hit test, or a window that comes or goes. The frames are the same.
+---
+diff --git a/src/ipc.h b/src/ipc.h
+index cc7bb84..499dc20 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -142,6 +142,7 @@ ipc_client_box(Client *c, struct wlr_box *box)
+ 	int x = c->geom.x, y = c->geom.y;
+ 	double s = c->mon && !c->special && !c->isfullscreen ? c->mon->zoom_scale : 1.0;
+ 
++	canvas_settle();
+ 	if (c->scene)
+ 		wlr_scene_node_coords(&c->scene->node, &x, &y);
+ 	box->x = x;
+@@ -546,6 +547,7 @@ ipc_handle(IpcClient *cl, char *line)
+ 	char err[160];
+ 	Arg a = {0};
+ 
++	canvas_settle();
+ 	if (arg)
+ 		*arg++ = '\0';
+ 	else
+diff --git a/src/lilith.c b/src/lilith.c
+index fad25c0..05c6943 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -275,6 +275,7 @@ struct Monitor {
+ 	struct wl_event_source *frame_retry;
+ 	struct wl_array glides;
+ 	uint64_t inertia_ms; /* zero while all windows are at rest */
++	bool pan_due; /* the canvas moved under the pointer, and the scene does not show it yet */
+ 	bool retrying, retry_gamma, direct_scanout;
+ 	int retries; /* retries spent on the frame being submitted */
+ 	int tear_backoff; /* frames to wait before probing async flips again */
+@@ -544,6 +545,7 @@ static void zoom(const Arg *arg);
+ static void zoomreset(const Arg *arg);
+ static void zoomfit(const Arg *arg);
+ static void zoom_apply(Monitor *m);
++static void canvas_settle(void);
+ static void zoom_update_scene_client(Client *c);
+ static void project_client(Client *c);
+ static void grab_drop(void);
+@@ -1065,6 +1067,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 	cursor_awake();
++	canvas_settle();
+ 	/* A release can arrive after the last fragment disappeared. Consume
+ 	 * only the buttons for which we swallowed the corresponding press. */
+ 	for (idx = 0; idx < nshielded; ++idx) {
+@@ -1604,6 +1607,7 @@ popup_constrain(struct wlr_xdg_popup *popup)
+ 
+ 	if (!popup->parent || toplevel_from_wlr_surface(popup->parent, &c, &l) < 0)
+ 		return;
++	canvas_settle();
+ 	if (l && l->mon) {
+ 		box = l->mon->m;
+ 		wlr_scene_node_coords(&l->scene->node, &x, &y);
+@@ -2915,6 +2919,7 @@ keypress(struct wl_listener *listener, void *data)
+ 	int handled = 0;
+ 	uint32_t mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
+ 
++	canvas_settle();
+ 	{
+ 		struct xkb_keymap *km = group->wlr_group->keyboard.keymap;
+ 		struct xkb_state *st = group->wlr_group->keyboard.xkb_state;
+@@ -3477,6 +3482,7 @@ mapnotify(struct wl_listener *listener, void *data)
+ 	Monitor *m;
+ 	int i, wantfs;
+ 	RegionLaunch *launch;
++	canvas_settle();
+ 	c->mapped_serial = region_serial;
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c))
+@@ -3753,7 +3759,15 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 			canvas_pan_accum_y -= pdy;
+ 			canvas_translate(selmon, pdx, pdy);
+ 			inertia_sample(selmon->canvas.cx, selmon->canvas.cy);
+-			zoom_apply(selmon);
++			/* A mouse tells of many more moves than an output can show, and each would place
++			 * every window anew. The next frame does it, once. The wall and the sockets hear
++			 * of each move: they go by the time that passes in between. */
++			if (pdx || pdy) {
++				ipc_camera_changed(selmon);
++				realwall_camera(selmon);
++				selmon->pan_due = true;
++				wlr_output_schedule_frame(selmon->wlr_output);
++			}
+ 		} else if (grabc && grabc->mon) {
+ 			Monitor *m = grabc->mon;
+ 			int x = (int)llround((grabc->special ? cursor->x : canvas_x(m, cursor->x)) - grabcx);
+@@ -4336,6 +4350,7 @@ rendermon(struct wl_listener *listener, void *data)
+ 
+ 	wlr_output_state_init(&pending);
+ 	wlr_scene_hold(scene);
++	canvas_settle();
+ 	pan_anim_step(m);
+ 	inertia_step(m);
+ 	canvas_inertia_step(m);
+@@ -5193,6 +5208,7 @@ void
+ unmapnotify(struct wl_listener *listener, void *data)
+ {
+ 	Client *c = wl_container_of(listener, c, unmap);
++	canvas_settle();
+ 	c->inertia = c->evict = 0;
+ 	c->adrift = false;
+ 	away_forget(c);
+@@ -5473,6 +5489,7 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 	int layer;
+ 	bool blocked = false, hole, hidden;
+ 
++	canvas_settle();
+ 	symbol_hover = NULL;
+ 	hole_hover = NULL;
+ 	for (layer = NUM_LAYERS - 1; !surface && layer >= 0; layer--) {
+@@ -6704,6 +6721,7 @@ zoom_apply(Monitor *m)
+ {
+ 	Client *c;
+ 
++	m->pan_due = false;
+ 	wlr_scene_hold(scene);
+ 	ipc_camera_changed(m);
+ 	wallpaper_update(m);
+@@ -6729,6 +6747,18 @@ zoom_apply(Monitor *m)
+ 	wlr_scene_release(scene);
+ }
+ 
++/* The scene as the pointer left it, for a frame and for whoever asks in between where things are. */
++static void
++canvas_settle(void)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link) {
++		if (m->pan_due)
++			zoom_apply(m);
++	}
++}
++
+ void
+ zoom_frame(Monitor *m)
+ {
