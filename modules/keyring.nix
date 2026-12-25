@@ -1,6 +1,6 @@
 # The keyring that programs keep their logins in: oo7, started by D-Bus when one asks for a secret and not before.
 # services.oo7 of NixOS would start it at login and put it into PAM.
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   credential = "oo7.keyring-encryption-password";
   # The password of the keyring, made once: a random one, sealed by systemd for this user on this machine (with the TPM
