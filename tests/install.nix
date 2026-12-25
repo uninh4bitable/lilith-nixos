@@ -17,9 +17,11 @@ let
     }
   '';
   machine = pkgs.writeText "machine.nix" ''{ user = "tool"; hostName = "laptop"; timeZone = "Europe/Madrid"; }'';
+  # What a clone holds: the drivers and disks of the machine that runs this test are not those of the one in it.
+  clone = pkgs.runCommand "clone" { } "cp -r ${../.} $out && chmod -R u+w $out && rm -rf $out/hosts/pc/{local,machine.nix,hardware-configuration.nix}";
   # Evaluated from the same files as in the machine, so that there is nothing left to build in there: it has no network.
   repo = pkgs.runCommand "repo" { } ''
-    cp -r ${../.} $out && chmod -R u+w $out && cp ${hardware} $out/hosts/pc/hardware-configuration.nix
+    cp -r ${clone} $out && chmod -R u+w $out && cp ${hardware} $out/hosts/pc/hardware-configuration.nix
     cp ${machine} $out/hosts/pc/machine.nix
   '';
   target = ((import "${repo}/flake.nix").outputs {
@@ -67,7 +69,7 @@ pkgs.testers.runNixOSTest {
         "nixos-install --system ${minimal} --no-root-passwd --no-channel-copy",
         "nix copy --no-check-sigs --to /mnt ${target} ${nixpkgs} ${zen-browser}",
         "mkdir -p /mnt/etc/nixos && cp ${hardware} /mnt/etc/nixos/hardware-configuration.nix",
-        "mkdir -p /mnt/home/tool && cp -r ${../.} /mnt/home/tool/clone && chmod -R u+w /mnt/home/tool/clone && chown -R 1000:100 /mnt/home/tool",
+        "mkdir -p /mnt/home/tool && cp -r ${clone} /mnt/home/tool/clone && chmod -R u+w /mnt/home/tool/clone && chown -R 1000:100 /mnt/home/tool",
         "umount -R /mnt",
     )
     machine.shutdown()
