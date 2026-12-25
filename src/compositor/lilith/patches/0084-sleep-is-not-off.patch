@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:05:00 -0400
+Subject: [PATCH] dpms: an output that is switched off stays off
+
+`dpms off` counted every output as asleep, those too that the user had switched off, and `dpms on` then
+switched them on: after each pause the second screen was back. Only an output that is on goes to sleep, and
+only one that sleeps wakes up. One that fails to wake stays asleep, so that the next `dpms on` tries again.
+Monitor.gamma_lut_changed was written here and read nowhere, and is gone.
+---
+diff --git a/src/ipc.h b/src/ipc.h
+index 4445262..a55afd6 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -385,15 +385,7 @@ ipc_dpms(int mode)
+ 	Monitor *m;
+ 
+ 	wl_list_for_each(m, &mons, link) {
+-		struct wlr_output_state state = {0};
+-		int on = mode < 0 ? m->asleep : mode;
+-		m->gamma_lut_changed = 1;
+-		wlr_output_state_set_enabled(&state, on);
+-		wlr_output_commit_state(m->wlr_output, &state);
+-		wlr_output_state_finish(&state);
+-		m->asleep = !on;
+-		if (m->asleep)
+-			closeanim_flush(m);
++		output_sleep(m, mode < 0 ? !m->asleep : !mode);
+ 	}
+ 	updatemons(NULL, NULL);
+ }
+diff --git a/src/lilith.c b/src/lilith.c
+index 253bbc9..24ef6e0 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -292,7 +292,6 @@ struct Monitor {
+ 	struct wlr_box m;
+ 	struct wlr_box w;
+ 	struct wl_list layers[4];
+-	int gamma_lut_changed;
+ 	int asleep;
+ 	CanvasOffset canvas;
+ 	double zoom_scale;
+@@ -546,6 +545,7 @@ static void zoom_apply(Monitor *m);
+ static void zoom_update_scene_client(Client *c);
+ static void project_client(Client *c);
+ static void grab_drop(void);
++static void output_sleep(Monitor *m, bool sleep);
+ static bool grab_button(struct wlr_pointer_button_event *event);
+ static void queue_pointer_refresh(void);
+ static void zoom_frame(Monitor *m);
+@@ -4120,23 +4120,34 @@ printstatus(void)
+ 	ipc_notify();
+ }
+ 
++/* An output goes to sleep or wakes up. One that is switched off does neither. */
++static void
++output_sleep(Monitor *m, bool sleep)
++{
++	struct wlr_output_state state;
++
++	if (!m->wlr_output->enabled && !m->asleep)
++		return;
++	wlr_output_state_init(&state);
++	wlr_output_state_set_enabled(&state, !sleep);
++	/* What did not wake up is still asleep, so that it can be tried again. */
++	if (wlr_output_commit_state(m->wlr_output, &state))
++		m->asleep = sleep;
++	wlr_output_state_finish(&state);
++	if (m->asleep)
++		closeanim_flush(m);
++}
++
+ void
+ powermgrsetmode(struct wl_listener *listener, void *data)
+ {
+ 	struct wlr_output_power_v1_set_mode_event *event = data;
+-	struct wlr_output_state state = {0};
+ 	Monitor *m = event->output->data;
+ 
+ 	if (!m)
+ 		return;
+ 
+-	m->gamma_lut_changed = 1;
+-	wlr_output_state_set_enabled(&state, event->mode);
+-	wlr_output_commit_state(m->wlr_output, &state);
+-
+-	m->asleep = !event->mode;
+-	if (m->asleep)
+-		closeanim_flush(m);
++	output_sleep(m, !event->mode);
+ 	updatemons(NULL, NULL);
+ }
+ 
+@@ -5302,8 +5313,6 @@ updatemons(struct wl_listener *listener, void *data)
+ 		if ((c = focustop(m)) && c->isfullscreen)
+ 			resize(c, m->m, 0);
+ 
+-		m->gamma_lut_changed = 1;
+-
+ 		config_head->state.x = m->m.x;
+ 		config_head->state.y = m->m.y;
+ 
