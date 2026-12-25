@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 20:28:02 -0400
+Subject: [PATCH 22/25] fullscreen: review fixes for locks, focus switching,
+ sample listeners and retries
+
+Nothing stays constrained once the session locks, and an override-redirect window keeps its
+grab only while its own process holds the keyboard. Confinement and cursor hints use the
+constrained surface's own origin (popups, subsurfaces). The scan-out sample listener also
+goes away with its scene buffer. A consumed retry never outlives its frame, and a refused
+async flip is probed about once a second instead of every frame.
+
+Super+Tab now works from a fullscreen client: as on Plasma, a fullscreen window covers its
+monitor only while it is the focused window there, and stays fullscreen behind the others.
+---
+ src/lilith.c | 100 +++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 86 insertions(+), 14 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 60a7896..b9fe7fa 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -136,6 +136,7 @@ typedef struct {
+ 	struct wl_listener set_title;
+ 	struct wl_listener fullscreen;
+ 	struct wl_listener output_sample;
++	struct wl_listener output_sample_destroy;
+ 	struct wl_listener set_decoration_mode;
+ 	struct wl_listener destroy_decoration;
+ #ifdef XWAYLAND
+@@ -233,6 +234,7 @@ struct Monitor {
+ 	struct wl_listener frame;
+ 	struct wl_event_source *frame_retry;
+ 	bool retrying, retry_gamma, direct_scanout;
++	int tear_backoff; /* frames to wait before probing async flips again */
+ 	bool async_hint, tearing;
+ 	unsigned long commit_failures;
+ 	struct wl_listener destroy;
+@@ -393,6 +395,7 @@ static void destroysessionlock(struct wl_listener *listener, void *data);
+ static void destroykeyboardgroup(struct wl_listener *listener, void *data);
+ static Monitor *dirtomon(enum wlr_direction dir);
+ static void focusclient(Client *c, int lift);
++static void fullscreen_restack(Monitor *m);
+ static void focusmon(const Arg *arg);
+ static void focusstack(const Arg *arg);
+ static void focusstackcenter(const Arg *arg);
+@@ -1792,15 +1795,17 @@ constraintrefresh(struct wl_listener *listener, void *data)
+ 	struct wlr_pointer_constraint_v1 *constraint = NULL;
+ 	Client *pc = NULL, *kc = NULL;
+ 
+-	if (ps && (constraint = wlr_pointer_constraints_v1_constraint_for_surface(
++	if (!locked && ps && (constraint = wlr_pointer_constraints_v1_constraint_for_surface(
+ 			pointer_constraints, ps, seat))) {
+ 		toplevel_from_wlr_surface(ps, &pc, NULL);
+ 		toplevel_from_wlr_surface(ks, &kc, NULL);
+ 		/* An override-redirect X11 window (some Wine/Proton fullscreen games) never holds
+-		 * keyboard focus as a client of ours: Xwayland keeps it on a managed X11 window, or
+-		 * nothing has it. Any other focus (a Wayland window after Alt+Tab, a shell layer,
+-		 * the lock screen) releases the pointer. */
+-		if (!pc || (pc != kc && !(client_is_unmanaged(pc) && (!ks || (kc && client_is_x11(kc))))))
++		 * keyboard focus as a client of ours: Xwayland keeps it on a managed window of the
++		 * same process, or nothing has it. Any other focus (another app after Super+Tab, a
++		 * shell layer) releases the pointer, and nothing is constrained while locked. */
++		if (!pc || (pc != kc && !(client_is_unmanaged(pc) && (!ks || (kc && client_is_x11(kc)
++				&& pc->surface.xwayland->pid
++				&& pc->surface.xwayland->pid == kc->surface.xwayland->pid)))))
+ 			constraint = NULL;
+ 	}
+ 	cursorconstrain(constraint);
+@@ -1840,11 +1845,17 @@ cursorwarptohint(void)
+ 	Client *c = NULL;
+ 	double sx = active_constraint->current.cursor_hint.x;
+ 	double sy = active_constraint->current.cursor_hint.y;
+-	double ox, oy, kx, ky;
++	double ox, oy, kx, ky, ux, uy;
++	struct wlr_surface *under = NULL;
+ 
+ 	toplevel_from_wlr_surface(active_constraint->surface, &c, NULL);
+ 	if (c && active_constraint->current.cursor_hint.enabled) {
+ 		client_surface_map(c, &ox, &oy, &kx, &ky);
++		xytonode(cursor->x, cursor->y, &under, NULL, NULL, &ux, &uy);
++		if (under == active_constraint->surface) {
++			ox = cursor->x - ux / kx;
++			oy = cursor->y - uy / ky;
++		}
+ 		wlr_cursor_warp(cursor, NULL, ox + sx / kx, oy + sy / ky);
+ 		wlr_seat_pointer_warp(active_constraint->seat, sx, sy);
+ 	}
+@@ -2055,6 +2066,8 @@ focusclient(Client *c, int lift)
+ 			client_activate_surface(old, 0);
+ 		}
+ 	}
++	if (c && !client_is_unmanaged(c) && c->mon)
++		fullscreen_restack(c->mon);
+ 	printstatus();
+ 
+ 	if (!c) {
+@@ -2069,6 +2082,27 @@ focusclient(Client *c, int lift)
+ 	client_activate_surface(client_surface(c), 1);
+ }
+ 
++/* As on Plasma, a fullscreen client covers its monitor only while it is the focused window
++ * there. Focusing another window (Super+Tab, a notification action, lilithctl focus) shows it
++ * above the game, which stays fullscreen behind it; focusing the game brings it back up. */
++static void
++fullscreen_restack(Monitor *m)
++{
++	Client *w, *top = focustop(m);
++
++	wl_list_for_each(w, &clients, link) {
++		if (w->mon != m || !w->isfullscreen || !w->scene)
++			continue;
++		if (w == top) {
++			wlr_scene_node_reparent(&w->scene->node, layers[LyrFS]);
++		} else if (w->scene->node.parent == layers[LyrFS]) {
++			wlr_scene_node_reparent(&w->scene->node, layers[LyrTile]);
++			wlr_scene_node_lower_to_bottom(&w->scene->node);
++		}
++	}
++	wlr_scene_node_set_enabled(&m->fullscreen_bg->node, top && top->isfullscreen);
++}
++
+ void
+ focusmon(const Arg *arg)
+ {
+@@ -2085,7 +2119,7 @@ void
+ focusstack(const Arg *arg)
+ {
+ 	Client *c, *sel = focustop(selmon);
+-	if (!sel || (sel->isfullscreen && !client_has_children(sel)))
++	if (!sel)
+ 		return;
+ 	if (arg->i > 0) {
+ 		wl_list_for_each(c, &sel->link, link) {
+@@ -2418,6 +2452,10 @@ locksession(struct wl_listener *listener, void *data)
+ 	lock->scene = wlr_scene_tree_create(layers[LyrBlock]);
+ 	cur_lock = lock->lock = session_lock;
+ 	locked = 1;
++	/* A locked game must not keep relative motion or buttons behind the lock screen
++	 * (an override-redirect constraint survives a keyboard focus change). */
++	cursorconstrain(NULL);
++	wlr_seat_pointer_notify_clear_focus(seat);
+ 
+ 	LISTEN(&session_lock->events.new_surface, &lock->new_surface, createlocksurface);
+ 	LISTEN(&session_lock->events.destroy, &lock->destroy, destroysessionlock);
+@@ -3042,14 +3080,29 @@ outputsample(struct wl_listener *listener, void *data)
+ 				tearing_mgr, client_surface(c)) == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC;
+ }
+ 
++/* wlroots asserts a destroyed scene buffer has no sample listener left. Unmap normally goes
++ * first, but a legacy Xwayland surface can be destroyed before its X11 unmap. */
++static void
++outputsampledestroy(struct wl_listener *listener, void *data)
++{
++	Client *c = wl_container_of(listener, c, output_sample_destroy);
++
++	wl_list_remove(&c->output_sample.link);
++	wl_list_init(&c->output_sample.link);
++	wl_list_remove(&c->output_sample_destroy.link);
++	wl_list_init(&c->output_sample_destroy.link);
++}
++
+ static void
+ listen_sample(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+ {
+ 	Client *c = data;
+ 	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
+ 
+-	if (ss && ss->surface == client_surface(c))
++	if (ss && ss->surface == client_surface(c)) {
+ 		LISTEN(&buf->events.output_sample, &c->output_sample, outputsample);
++		LISTEN(&buf->node.events.destroy, &c->output_sample_destroy, outputsampledestroy);
++	}
+ }
+ 
+ void
+@@ -3067,6 +3120,7 @@ mapnotify(struct wl_listener *listener, void *data)
+ 			: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
+ 	c->scene->node.data = c->scene_surface->node.data = c;
+ 	wl_list_init(&c->output_sample.link);
++	wl_list_init(&c->output_sample_destroy.link);
+ 	wlr_scene_node_for_each_buffer(&c->scene_surface->node, listen_sample, c);
+ 
+ 	client_get_geometry(c, &c->geom);
+@@ -3242,8 +3296,12 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 						&& pixman_region32_empty(&active_constraint->current.region))
+ 					region = &active_constraint->surface->input_region;
+ 				client_surface_map(c, &ox, &oy, &kx, &ky);
+-				sx = (cursor->x - ox) * kx;
+-				sy = (cursor->y - oy) * ky;
++				/* xytonode's sx/sy are exact for popups, subsurfaces and window-geometry
++				 * offsets; the toplevel mapping is the fallback off the surface. */
++				if (surface != active_constraint->surface) {
++					sx = (cursor->x - ox) * kx;
++					sy = (cursor->y - oy) * ky;
++				}
+ 				if (wlr_region_confine(region, sx, sy,
+ 						sx + dx * kx, sy + dy * ky, &sx_confined, &sy_confined)) {
+ 					dx = (sx_confined - sx) / kx;
+@@ -3631,10 +3689,16 @@ rendermon(struct wl_listener *listener, void *data)
+ 
+ 	/* Probe the complete state (including cursor and gamma). Even a
+ 	 * successful test can fail at commit, so retries always use vsync. */
+-	if (m->async_hint && !m->retrying) {
++	if (m->async_hint && !m->retrying && m->tear_backoff > 0) {
++		m->tear_backoff--;
++	} else if (m->async_hint && !m->retrying) {
+ 		pending.tearing_page_flip = true;
+-		if (!wlr_output_test_state(output, &pending))
++		if (!wlr_output_test_state(output, &pending)) {
+ 			pending.tearing_page_flip = false;
++			/* Refusals depend on the frame (cursor plane, format) or the driver: retry
++			 * about once a second instead of logging and testing at the refresh rate. */
++			m->tear_backoff = output->refresh > 0 ? output->refresh / 1000 : 60;
++		}
+ 	}
+ 
+ 	if (!wlr_output_commit_state(output, &pending)) {
+@@ -3661,9 +3725,9 @@ rendermon(struct wl_listener *listener, void *data)
+ 		m->tearing = pending.tearing_page_flip;
+ 		m->retry_gamma = false;
+ 	}
+-	m->retrying = false;
+ 
+ skip:
++	m->retrying = false;
+ 	clock_gettime(CLOCK_MONOTONIC, &now);
+ 	wlr_scene_output_send_frame_done(m->scene_output, &now);
+ 	wlr_output_state_finish(&pending);
+@@ -3844,8 +3908,13 @@ setfullscreen(Client *c, int fullscreen)
+ 	if (fullscreen && !c->isfullscreen && c->mon && c->scene && client_surface(c)->mapped) {
+ 		PopupZoomData *pzd;
+ 
++		bool shown = c->scene->node.enabled;
++
+ 		openanim_abort(c);
++		/* The traversal skips disabled nodes, such as a client on a hidden tag. */
++		wlr_scene_node_set_enabled(&c->scene->node, true);
+ 		wlr_scene_node_for_each_buffer(&c->scene->node, unzoom_buffer, NULL);
++		wlr_scene_node_set_enabled(&c->scene->node, shown);
+ 		wl_list_for_each(pzd, &popup_zoom_list, link)
+ 			if (pzd->client == c && pzd->node)
+ 				wlr_scene_node_set_position(pzd->node, pzd->popup->current.geometry.x,
+@@ -4664,6 +4733,7 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 
+ 	popup_zoom_forget_client(c);
+ 	wl_list_remove(&c->output_sample.link);
++	wl_list_remove(&c->output_sample_destroy.link);
+ 	wlr_scene_node_destroy(&c->scene->node);
+ 	printstatus();
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+@@ -4989,6 +5059,7 @@ configurex11(struct wl_listener *listener, void *data)
+ 		return;
+ 	}
+ 	if (client_is_unmanaged(c)) {
++		c->geom = (struct wlr_box){event->x, event->y, event->width, event->height};
+ 		wlr_scene_node_set_position(&c->scene->node, event->x, event->y);
+ 		wlr_xwayland_surface_configure(c->surface.xwayland,
+ 				event->x, event->y, event->width, event->height);
+@@ -5633,7 +5704,8 @@ bringintoview(Client *c)
+ 	int tagidx, dx, dy;
+ 	struct wlr_box visible, *w = &visible, *g;
+ 
+-	if (!c || !c->mon)
++	/* A fullscreen client's geometry is the monitor, not a place on the canvas. */
++	if (!c || !c->mon || c->isfullscreen)
+ 		return;
+ 
+ 	m = c->mon;
+-- 
+2.56.1
+

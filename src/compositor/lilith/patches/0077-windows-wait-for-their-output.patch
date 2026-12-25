@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 12:30:00 -0400
+Subject: [PATCH] windows go back to their output
+
+When an output goes and another one stays, its windows lie around the middle of the view there as they lay before,
+in the same order, and the focus stays. When it returns they go back to their places on its canvas, unless a hand, a
+group, a wormhole or chronos has put them elsewhere meanwhile (away.h).
+---
+diff --git a/Makefile b/Makefile
+index 28c3977..e6994c2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -20,7 +20,7 @@ all: lilith
+ # native/lilith-parts, built and copied here with the headers of its parts by scripts/lilith/build.sh.
+ lilith: lilith.o util.o liblilith_parts.a
+ 	$(CC) lilith.o util.o liblilith_parts.a $(LILITHCFLAGS) -Wl,--gc-sections $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c window_ascii.h window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h nexus.h wormhole.h abyss.h tether.h spatial.h black_hole.h limb.h label.h ipc.h palette.h stb_image.h config.h config.mk \
++lilith.o: lilith.c window_ascii.h window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h nexus.h wormhole.h abyss.h tether.h away.h spatial.h black_hole.h limb.h label.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h \
+ 	config/config_abyss.h config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+diff --git a/src/abyss.h b/src/abyss.h
+index 41f0d6c..1e7f467 100644
+--- a/src/abyss.h
++++ b/src/abyss.h
+@@ -825,6 +825,7 @@ abyss_give(Client **set, int n)
+ 		g = (struct wlr_box){(int)round(place[i][0]), (int)round(place[i][1]), (int)place[i][2], (int)place[i][3]};
+ 		c->abyss_home = c->abyss;
+ 		c->abyss = 0;
++		away_forget(c);
+ 		c->abyss_wait = MIN(0.05, 0.25 / n) * i;
+ 		c->arriving = 1;
+ 		c->isurgent = 0;
+diff --git a/src/away.h b/src/away.h
+new file mode 100644
+index 0000000..243b981
+--- /dev/null
++++ b/src/away.h
+@@ -0,0 +1,55 @@
++/* An output went away: its windows are guests on another one, and go back when it returns
++ * (closemon, updatemons). */
++
++/* The windows of the canvas, the lowest first, and NULL. Who changes the output of several does it in this
++ * order: each of them comes to lie on top. */
++static Client **
++stacked(void)
++{
++	static const int from[] = {LyrTile, LyrFloat, LyrFS};
++	Client **order = ecalloc((size_t)wl_list_length(&clients) + 1, sizeof(*order)), *c;
++	struct wlr_scene_node *node;
++	size_t i, n = 0;
++
++	for (i = 0; i < LENGTH(from); i++)
++		wl_list_for_each(node, &layers[from[i]]->children, link)
++			wl_list_for_each(c, &clients, link)
++				if (&c->scene->node == node)
++					order[n++] = c;
++	return order;
++}
++
++static void
++put(Client *c, struct wlr_box box)
++{
++	if (c->mon && !c->isfullscreen)
++		resize(c, box, 0);
++	else
++		*(c->isfullscreen ? &c->prev : &c->geom) = box;
++}
++
++static void
++away_forget(Client *c)
++{
++	free(c->away.output);
++	c->away.output = NULL;
++}
++
++/* The output that c goes back to, now that it is there again. What hangs together goes together or stays. */
++static Monitor *
++away_home(Client *c)
++{
++	Monitor *m;
++	Client *o;
++
++	if (!c->away.output)
++		return NULL;
++	wl_list_for_each(o, &clients, link)
++		if (((c->group && o->group == c->group) || (chronos.spatial && sp_tied(chronos.spatial, c->id, o->id)))
++				&& (!o->away.output || strcmp(o->away.output, c->away.output)))
++			return NULL;
++	wl_list_for_each(m, &mons, link)
++		if (m->wlr_output->enabled && !strcmp(m->wlr_output->name, c->away.output))
++			return m;
++	return NULL;
++}
+diff --git a/src/chronos.h b/src/chronos.h
+index 3b857e6..c85dcfe 100644
+--- a/src/chronos.h
++++ b/src/chronos.h
+@@ -161,6 +161,7 @@ chronos_place(const SpPlace *p)
+ 
+ 	if (!c || !chronos_member(c))
+ 		return;
++	away_forget(c);
+ 	/* An output that is gone leaves the window where it was taken. */
+ 	if (m && m != c->mon)
+ 		setmon(c, m);
+diff --git a/src/lilith.c b/src/lilith.c
+index 9b9aae9..97aff53 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -190,6 +190,9 @@ typedef struct Client {
+ 	struct wlr_scene_tree *open_tree;
+ 	struct wlr_box early_region;
+ 	bool adrift; /* no output is left: geom counts from the middle of what was in view */
++	/* The output that went away under it, and where on its canvas it was, from the corner of the output.
++	 * It goes back there with the output, unless someone puts it elsewhere before. */
++	struct { char *output; int x, y; } away;
+ 	uint64_t mapped_serial;
+ 	uint64_t id; /* chronos.h; 0 while not on the canvas */
+ 	uint32_t group; /* nexus.h; 0 for none */
+@@ -428,7 +431,12 @@ static void setcursor(struct wl_listener *listener, void *data);
+ static void setcursorshape(struct wl_listener *listener, void *data);
+ static void setfloating(Client *c, int floating);
+ static void setfullscreen(Client *c, int fullscreen);
++static void changemon(Client *c, Monitor *m);
+ static void setmon(Client *c, Monitor *m);
++static Client **stacked(void);
++static void put(Client *c, struct wlr_box box);
++static void away_forget(Client *c);
++static Monitor *away_home(Client *c);
+ static void setpsel(struct wl_listener *listener, void *data);
+ static void setsel(struct wl_listener *listener, void *data);
+ static void setup(void);
+@@ -1410,11 +1418,14 @@ view_middle(Monitor *m, int *x, int *y)
+ void
+ closemon(Monitor *m)
+ {
+-	Client *c;
++	Client *c, **order, *front = NULL;
+ 	Monitor *o;
+ 	int x, y;
++	size_t i;
+ 
+-	if (m == selmon) {
++	if (m != selmon) {
++		front = focustop(selmon);
++	} else {
+ 		selmon = NULL;
+ 		wl_list_for_each(o, &mons, link) {
+ 			if (o->wlr_output->enabled) {
+@@ -1429,24 +1440,32 @@ closemon(Monitor *m)
+ 			special_display(false);
+ 		special_layout(selmon);
+ 	}
+-	wl_list_for_each(c, &clients, link) {
++	/* Its windows keep their places in the view: that of another output or, with none left, that of the
++	 * next one to come (updatemons). */
++	order = stacked();
++	for (i = 0; (c = order[i]); i++) {
++		struct wlr_box box = *canvas_box(c);
++
+ 		if (c->mon != m)
+ 			continue;
++		if (!c->away.output && (c->away.output = strdup(m->wlr_output->name))) {
++			c->away.x = box.x - m->canvas.cx - m->m.x;
++			c->away.y = box.y - m->canvas.cy - m->m.y;
++		}
++		view_middle(m, &x, &y);
++		box.x -= x;
++		box.y -= y;
+ 		if (selmon) {
+-			nexus_setmon(c, selmon);
+-		} else {
+-			/* No output is left. It keeps its place in the view for the next one (updatemons). */
+-			struct wlr_box box = *canvas_box(c);
+-
+-			setmon(c, NULL);
+-			view_middle(m, &x, &y);
+-			box.x -= x;
+-			box.y -= y;
+-			*(c->isfullscreen ? &c->prev : &c->geom) = box;
+-			c->adrift = true;
++			view_middle(selmon, &x, &y);
++			box.x += x;
++			box.y += y;
+ 		}
++		c->adrift = !selmon;
++		changemon(c, selmon);
++		put(c, box);
+ 	}
+-	focusclient(focustop(selmon), 1);
++	free(order);
++	focusclient(front ? front : focustop(selmon), 1);
+ 	printstatus();
+ }
+ 
+@@ -3076,6 +3095,7 @@ closeanim_buf_size(struct wlr_scene_buffer *b, int *w, int *h)
+ #include "wormhole.h"
+ #include "abyss.h"
+ #include "tether.h"
++#include "away.h"
+ 
+ /* Where the camera shows it now. */
+ static void
+@@ -3837,6 +3857,9 @@ moveresize(const Arg *arg)
+ 		break;
+ 	}
+ 	}
++	wl_list_for_each(c, &clients, link)
++		if (nexus_held(c))
++			away_forget(c);
+ }
+ 
+ /* Super+Ctrl+drag: move a window over the others, to stack it on purpose. */
+@@ -4531,13 +4554,12 @@ setfullscreen(Client *c, int fullscreen)
+ 	printstatus();
+ }
+ 
++/* Put c on another output, or on none, and leave the focus alone. */
+ void
+-setmon(Client *c, Monitor *m)
++changemon(Client *c, Monitor *m)
+ {
+ 	Monitor *oldmon = c->mon;
+ 
+-	if (oldmon == m)
+-		return;
+ 	abyss_land(c);
+ 	c->inertia = 0;
+ 	c->mon = m;
+@@ -4557,6 +4579,14 @@ setmon(Client *c, Monitor *m)
+ 		c->home_cx = m->canvas.cx;
+ 		c->home_cy = m->canvas.cy;
+ 	}
++}
++
++void
++setmon(Client *c, Monitor *m)
++{
++	if (c->mon == m)
++		return;
++	changemon(c, m);
+ 	/* On unmap keep the closing scene in its stacking slot. Raising
+ 	 * the next client would cover both the fragments and their input shield. */
+ 	focusclient(focustop(selmon), m || wl_list_empty(&closeanims));
+@@ -5097,6 +5127,7 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 	Client *c = wl_container_of(listener, c, unmap);
+ 	c->inertia = c->evict = 0;
+ 	c->adrift = false;
++	away_forget(c);
+ 	/* A window unmapped before its first placement was never placed: no push on a later map. */
+ 	if (c->spawn == 1)
+ 		c->spawn = 2;
+@@ -5247,36 +5278,48 @@ updatemons(struct wl_listener *listener, void *data)
+ 	if (special_top())
+ 		special_layout(special_top()->mon ? special_top()->mon : selmon);
+ 	if (selmon && selmon->wlr_output->enabled) {
+-		Client *front = NULL;
++		Client *front = NULL, **order = stacked();
+ 		int x, y;
++		size_t i;
+ 
+-		/* Each one that comes back takes the focus: the last one that had it is to keep it. */
++		/* Who has the focus, or had it when the last output went, keeps it wherever it goes. */
+ 		wl_list_for_each(c, &fstack, flink) {
+-			if (c->adrift) {
++			if (c->adrift || client_surface(c) == seat->keyboard_state.focused_surface) {
+ 				front = c;
+ 				break;
+ 			}
+ 		}
+-		view_middle(selmon, &x, &y);
+-		wl_list_for_each(c, &clients, link) {
++		for (i = 0; (c = order[i]); i++) {
+ 			struct wlr_box box = *canvas_box(c);
++			bool adrift = c->adrift;
+ 
+-			if (c->mon || !client_surface(c)->mapped)
++			m = away_home(c);
++			if (c->mon && (!m || m == c->mon))
+ 				continue;
+-			if (!c->adrift) {
+-				nexus_setmon(c, selmon);
++			c->adrift = false;
++			changemon(c, m ? m : selmon);
++			if (m) {
++				box.x = c->away.x + m->canvas.cx + m->m.x;
++				box.y = c->away.y + m->canvas.cy + m->m.y;
++			} else if (adrift) {
++				view_middle(selmon, &x, &y);
++				box.x += x;
++				box.y += y;
++			} else {
+ 				continue;
+ 			}
+-			c->adrift = false;
+-			setmon(c, selmon);
+-			box.x += x;
+-			box.y += y;
+-			if (c->isfullscreen)
+-				c->prev = box;
+-			else
+-				resize(c, box, 0);
++			put(c, box);
+ 		}
+-		focusclient(front && VISIBLEON(front, selmon) ? front : focustop(selmon), 1);
++		free(order);
++		wl_list_for_each(m, &mons, link)
++			wl_list_for_each(c, &clients, link)
++				if (m->wlr_output->enabled && c->away.output && !strcmp(c->away.output, m->wlr_output->name))
++					away_forget(c);
++		if (front && front->mon && VISIBLEON(front, front->mon))
++			selmon = front->mon;
++		else
++			front = focustop(selmon);
++		focusclient(front, 1);
+ 		if (selmon->lock_surface) {
+ 			client_notify_enter(selmon->lock_surface->surface,
+ 					wlr_seat_get_keyboard(seat));
+diff --git a/src/nexus.h b/src/nexus.h
+index 56097c8..a5fbae4 100644
+--- a/src/nexus.h
++++ b/src/nexus.h
+@@ -76,6 +76,7 @@ nexus_setmon(Client *c, Monitor *m)
+ 	if (!c || c->mon == m)
+ 		return;
+ 	was = *canvas_box(c);
++	away_forget(c);
+ 	setmon(c, m);
+ 	if (!c->group || !m)
+ 		return;
+@@ -88,6 +89,7 @@ nexus_setmon(Client *c, Monitor *m)
+ 		box = *canvas_box(o);
+ 		box.x += now.x - was.x;
+ 		box.y += now.y - was.y;
++		away_forget(o);
+ 		setmon(o, m);
+ 		if (o->isfullscreen)
+ 			o->prev = box;

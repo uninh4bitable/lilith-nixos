@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 11:17:05 -0400
+Subject: [PATCH 10/11] zoom: popup records follow the popup's own lifetime,
+ not its surface's
+
+Each xdg popup of a window gets a PopupZoomData that zoom_apply walks on every frame at zoom
+!= 1. It was freed on the destroy signal of the popup's xdg_surface, but a client may destroy
+the popup role and keep the surface (Firefox does, for menus and tooltips); wlroots frees the
+wlr_xdg_popup at once, and the next zoomed frame read the freed popup in popup_zoom_commit
+and crashed the compositor (seen in a real session, core: popup->base->surface->mapped).
+The record now goes with the wlr_xdg_popup's own destroy signal. It also stops holding
+pointers that can outlive their targets: the scene node's destroy signal clears it (unmapping
+the window destroys the popup trees under it), and a window that unmaps or is destroyed is
+dropped from its popups' records.
+---
+ src/lilith.c | 34 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 6fd310d..016281b 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -490,6 +490,8 @@ static void canvas_inertia_release(Monitor *m);
+ static void canvas_inertia_step(Monitor *m);
+ static void popup_zoom_commit(struct wl_listener *listener, void *data);
+ static void popup_zoom_destroy(struct wl_listener *listener, void *data);
++static void popup_zoom_node_destroy(struct wl_listener *listener, void *data);
++static void popup_zoom_forget_client(Client *c);
+ static void spawnregion(const Arg *arg);
+ static void spawnregion_update_rect(void);
+ static void spawnregion_finish(void);
+@@ -576,6 +578,7 @@ typedef struct {
+ 	struct wl_list link;
+ 	struct wl_listener commit;
+ 	struct wl_listener destroy;
++	struct wl_listener node_destroy;
+ 	Client *client;
+ 	struct wlr_xdg_popup *popup;
+ 	struct wlr_scene_node *node;
+@@ -1267,7 +1270,13 @@ commitpopup(struct wl_listener *listener, void *data)
+ 		pzd->destroy.notify = popup_zoom_destroy;
+ 		wl_list_insert(&popup_zoom_list, &pzd->link);
+ 		wl_signal_add(&popup->base->surface->events.commit, &pzd->commit);
+-		wl_signal_add(&popup->base->events.destroy, &pzd->destroy);
++		/* The popup role object, not its xdg_surface: a client can destroy the role and
++		 * keep the surface, and wlroots frees the wlr_xdg_popup at once. */
++		wl_signal_add(&popup->events.destroy, &pzd->destroy);
++		/* The popup's scene tree hangs under its window's: unmapping the window destroys
++		 * it while the popup itself can still exist, so the pointer must be dropped then. */
++		pzd->node_destroy.notify = popup_zoom_node_destroy;
++		wl_signal_add(&pnode->events.destroy, &pzd->node_destroy);
+ 		popup_zoom_commit(&pzd->commit, NULL);
+ 	}
+ 	wl_list_remove(&listener->link);
+@@ -1791,6 +1800,7 @@ destroynotify(struct wl_listener *listener, void *data)
+ 		wl_list_remove(&c->unmap.link);
+ 		wl_list_remove(&c->maximize.link);
+ 	}
++	popup_zoom_forget_client(c);
+ 	free(c);
+ }
+ 
+@@ -4360,6 +4370,7 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 	if (c == waiting_geo_client)
+ 		waiting_geo_client = NULL;
+ 
++	popup_zoom_forget_client(c);
+ 	wlr_scene_node_destroy(&c->scene->node);
+ 	printstatus();
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+@@ -5336,16 +5347,37 @@ bringintoview(Client *c)
+ 	canvas_shift(m, dx, dy, animatecanvas);
+ }
+ 
++void
++popup_zoom_node_destroy(struct wl_listener *listener, void *data)
++{
++	PopupZoomData *pzd = wl_container_of(listener, pzd, node_destroy);
++	pzd->node = NULL;
++	wl_list_remove(&pzd->node_destroy.link);
++	wl_list_init(&pzd->node_destroy.link);
++}
++
+ void
+ popup_zoom_destroy(struct wl_listener *listener, void *data)
+ {
+ 	PopupZoomData *pzd = wl_container_of(listener, pzd, destroy);
+ 	wl_list_remove(&pzd->commit.link);
+ 	wl_list_remove(&pzd->destroy.link);
++	wl_list_remove(&pzd->node_destroy.link);
+ 	wl_list_remove(&pzd->link);
+ 	free(pzd);
+ }
+ 
++/* A window going away (unmap or destroy) must not leave its popups pointing at it. */
++static void
++popup_zoom_forget_client(Client *c)
++{
++	PopupZoomData *pzd;
++
++	wl_list_for_each(pzd, &popup_zoom_list, link)
++		if (pzd->client == c)
++			pzd->client = NULL;
++}
++
+ void
+ popup_zoom_commit(struct wl_listener *listener, void *data)
+ {
+-- 
+2.56.1
+

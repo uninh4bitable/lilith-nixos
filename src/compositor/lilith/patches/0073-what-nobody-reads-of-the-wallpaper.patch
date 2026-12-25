@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 04:20:00 -0400
+Subject: [PATCH] wallpaper: drop a transform that nobody asks for
+
+wallpaper_transform() has no caller, and the three fields of the output it returned were only kept up
+to date for it.
+---
+diff -ruN a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -327,7 +327,6 @@
+ 	int wp_valid, wp_warned;
+ 	double wp_zoom, wp_scale, wp_tx, wp_ty;
+ 	struct wlr_box wp_box;
+-	double wp_k, wp_ox, wp_oy;
+ 	struct RwView *rw; /* realwall.h */
+ 	struct Abyss *abyss; /* abyss.h: the hole that is out */
+ 	struct TetherView *tether; /* tether.h; NULL while there is none on it */
+diff -ruN a/src/wallpaper.h b/src/wallpaper.h
+--- a/src/wallpaper.h
++++ b/src/wallpaper.h
+@@ -241,8 +241,6 @@
+ 
+ 	wlr_scene_node_set_position(&m->wp_bg->node, mb->x, mb->y);
+ 	wlr_scene_rect_set_size(m->wp_bg, mb->width, mb->height);
+-	m->wp_k = 1.0;
+-	m->wp_ox = m->wp_oy = 0.0;
+ 	if (!m->wp_img)
+ 		return;
+ 
+@@ -275,10 +273,6 @@
+ 		y0 = MIN(0.0, MAX(ph - hd, y0));
+ 	}
+ 
+-	m->wp_k = kx;
+-	m->wp_ox = x0 / sc;
+-	m->wp_oy = y0 / sc;
+-
+ 	dx0 = (int)lround(MAX(0.0, x0) / sc);
+ 	dy0 = (int)lround(MAX(0.0, y0) / sc);
+ 	dx1 = (int)lround(MIN(pw, x0 + wd) / sc);
+@@ -297,11 +291,3 @@
+ 	wlr_scene_buffer_set_source_box(m->wp_img, &src);
+ 	wlr_scene_buffer_set_dest_size(m->wp_img, dx1 - dx0, dy1 - dy0);
+ }
+-
+-static inline void
+-wallpaper_transform(Monitor *m, float *scale, float *ox, float *oy)
+-{
+-	*scale = (float)m->wp_k;
+-	*ox = (float)m->wp_ox;
+-	*oy = (float)m->wp_oy;
+-}

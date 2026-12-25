@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 12:00:00 -0400
+Subject: [PATCH] scene: scale the opaque region with the surface
+
+Patch 0003 lets the compositor show a surface at another size, but what the client had declared opaque
+kept its native size: below zoom 1 it covered the clear part too, and what is behind was not drawn. It is
+scaled inwards now, once per change. A buffer that gains or loses its alpha updates what is seen below it
+(upstream too). Only adds to the ABI.
+---
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 4ac290d..ff77000 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -465,6 +465,12 @@ struct wlr_scene_rect *wlr_scene_rect_from_node(struct wlr_scene_node *node);
+ struct wlr_scene_surface *wlr_scene_surface_try_from_buffer(
+ 	struct wlr_scene_buffer *scene_buffer);
+ 
++/**
++ * Fit the node's opaque region to the size at which it is shown. Needed after a
++ * change of that size from outside; a commit does it by itself.
++ */
++void wlr_scene_surface_update_opaque_region(struct wlr_scene_surface *scene_surface);
++
+ /**
+  * Add a node displaying a solid-colored rectangle to the scene-graph.
+  *
+diff --git a/types/scene/surface.c b/types/scene/surface.c
+index 0d34c89..b00ef18 100644
+--- a/types/scene/surface.c
++++ b/types/scene/surface.c
+@@ -107,6 +107,65 @@ static int min(int a, int b) {
+ 	return a < b ? a : b;
+ }
+ 
++static int max(int a, int b) {
++	return a > b ? a : b;
++}
++
++// An edge of an opaque box at the shown size, half a texel into the box unless it is the surface's own.
++static int scale_edge(int v, int size, int shown, bool low) {
++	if (v == 0 || v == size) {
++		return v == 0 ? 0 : shown;
++	}
++	int64_t twice = (int64_t)(low ? 2 * v + 1 : 2 * v - 1) * shown;
++	return low ? (twice + 2 * size - 1) / (2 * size) : twice / (2 * size);
++}
++
++void wlr_scene_surface_update_opaque_region(struct wlr_scene_surface *scene_surface) {
++	struct wlr_scene_buffer *scene_buffer = scene_surface->buffer;
++	struct wlr_surface *surface = scene_surface->surface;
++	const struct wlr_box *clip = &scene_surface->clip;
++	int width = surface->current.width, height = surface->current.height;
++
++	pixman_region32_t opaque;
++	pixman_region32_init(&opaque);
++	pixman_region32_copy(&opaque, &surface->opaque_region);
++	if (!wlr_box_empty(clip)) {
++		width = min(clip->width, width - clip->x);
++		height = min(clip->height, height - clip->y);
++		pixman_region32_translate(&opaque, -clip->x, -clip->y);
++	}
++	pixman_region32_intersect_rect(&opaque, &opaque, 0, 0, max(width, 0), max(height, 0));
++
++	int dst_width = scene_buffer->dst_width, dst_height = scene_buffer->dst_height;
++	if (width > 0 && height > 0 && dst_width > 0 && dst_height > 0 &&
++			(dst_width != width || dst_height != height)) {
++		// Inwards: a pixel that is only partly opaque has to be blended, and one next to
++		// an edge inside the surface is filtered with what is beyond it.
++		pixman_region32_t scaled;
++		int n, kept = 0;
++		const pixman_box32_t *rects = pixman_region32_rectangles(&opaque, &n);
++		pixman_box32_t *boxes = malloc(n * sizeof(*boxes));
++		for (int i = 0; boxes != NULL && i < n; i++) {
++			pixman_box32_t b = {
++				.x1 = scale_edge(rects[i].x1, width, dst_width, true),
++				.y1 = scale_edge(rects[i].y1, height, dst_height, true),
++				.x2 = scale_edge(rects[i].x2, width, dst_width, false),
++				.y2 = scale_edge(rects[i].y2, height, dst_height, false),
++			};
++			if (b.x2 > b.x1 && b.y2 > b.y1) {
++				boxes[kept++] = b;
++			}
++		}
++		pixman_region32_init_rects(&scaled, boxes, kept);
++		free(boxes);
++		pixman_region32_copy(&opaque, &scaled);
++		pixman_region32_fini(&scaled);
++	}
++
++	wlr_scene_buffer_set_opaque_region(scene_buffer, &opaque);
++	pixman_region32_fini(&opaque);
++}
++
+ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 	struct wlr_scene_buffer *scene_buffer = scene_surface->buffer;
+ 	struct wlr_surface *surface = scene_surface->surface;
+@@ -115,10 +174,6 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 	struct wlr_fbox src_box;
+ 	wlr_surface_get_buffer_source_box(surface, &src_box);
+ 
+-	pixman_region32_t opaque;
+-	pixman_region32_init(&opaque);
+-	pixman_region32_copy(&opaque, &surface->opaque_region);
+-
+ 	int width = state->width;
+ 	int height = state->height;
+ 
+@@ -141,14 +196,10 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 
+ 		wlr_fbox_transform(&src_box, &src_box, wlr_output_transform_invert(state->transform),
+ 			buffer_width, buffer_height);
+-
+-		pixman_region32_translate(&opaque, -clip->x, -clip->y);
+-		pixman_region32_intersect_rect(&opaque, &opaque, 0, 0, width, height);
+ 	}
+ 
+ 	if (width <= 0 || height <= 0) {
+ 		wlr_scene_buffer_set_buffer(scene_buffer, NULL);
+-		pixman_region32_fini(&opaque);
+ 		return;
+ 	}
+ 
+@@ -159,7 +210,6 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 		opacity = (float)alpha_modifier_state->multiplier;
+ 	}
+ 
+-	wlr_scene_buffer_set_opaque_region(scene_buffer, &opaque);
+ 	wlr_scene_buffer_set_source_box(scene_buffer, &src_box);
+ 	struct wlr_box dst = {
+ 		.x = scene_surface->clip.x,
+@@ -171,6 +221,7 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 		scene_surface->project(scene_surface, &dst);
+ 	}
+ 	wlr_scene_buffer_set_dest_size(scene_buffer, dst.width, dst.height);
++	wlr_scene_surface_update_opaque_region(scene_surface);
+ 	wlr_scene_buffer_set_transform(scene_buffer, state->transform);
+ 	wlr_scene_buffer_set_opacity(scene_buffer, opacity);
+ 
+@@ -221,7 +272,6 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 		wlr_scene_buffer_set_buffer(scene_buffer, NULL);
+ 	}
+ 
+-	pixman_region32_fini(&opaque);
+ }
+ 
+ static void handle_scene_surface_surface_commit(
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index b058071..d75cc8a 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -949,6 +949,7 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
+ 	// buffer region will be different from what the new buffer would
+ 	// produce we need to update the node.
+ 	bool update = mapped != prev_mapped;
++	bool prev_opaque = scene_buffer->buffer_is_opaque;
+ 	if (buffer != NULL && scene_buffer->dst_width == 0 && scene_buffer->dst_height == 0) {
+ 		update = update || scene_buffer->buffer_width != buffer->width ||
+ 			scene_buffer->buffer_height != buffer->height;
+@@ -981,7 +982,8 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
+ 	scene_buffer_set_wait_timeline(scene_buffer,
+ 		options->wait_timeline, options->wait_point);
+ 
+-	if (update) {
++	// What is below was left out for an opaque buffer.
++	if (update || scene_buffer->buffer_is_opaque != prev_opaque) {
+ 		scene_node_update(&scene_buffer->node, NULL);
+ 		// updating the node will already damage the whole node for us. Return
+ 		// early to not damage again
+@@ -1108,6 +1110,10 @@ void wlr_scene_buffer_set_opaque_region(struct wlr_scene_buffer *scene_buffer,
+ 	if (!wlr_scene_node_coords(&scene_buffer->node, &x, &y)) {
+ 		return;
+ 	}
++	// The release works out the visibility of a held node.
++	if (scene_node_held(&scene_buffer->node)) {
++		return;
++	}
+ 
+ 	pixman_region32_t update_region;
+ 	pixman_region32_init(&update_region);

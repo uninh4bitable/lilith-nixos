@@ -1,0 +1,1527 @@
+Subject: [PATCH] canvas: project surface trees before rendering and picking
+
+wlroots resets scene destinations on commit. Waiting for the next output
+frame to reapply zoom left a native-sized hit box between the two. Input
+regions were tested before conversion to surface coordinates, and motion
+was dispatched to the surface at the previous cursor position.
+
+Leave wlroots' native tree offsets intact. Project the clipped buffer edges
+into the window content box on commit and camera changes. Invert that exact
+destination for picking, grabs and confinement. Attach xdg popups and X11
+menus in parent space. Keep fullscreen and independent X11 grabs native.
+
+--- a/src/client.h
++++ b/src/client.h
+@@ -128,8 +128,8 @@
+ 	*clip = (struct wlr_box){
+ 		.x = 0,
+ 		.y = 0,
+-		.width = c->geom.width - c->bw,
+-		.height = c->geom.height - c->bw,
++		.width = c->geom.width - 2 * (int)c->bw,
++		.height = c->geom.height - 2 * (int)c->bw,
+ 	};
+ 
+ #ifdef XWAYLAND
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -117,7 +117,7 @@
+ } Button;
+ 
+ typedef struct Monitor Monitor;
+-typedef struct {
++typedef struct Client {
+ 	unsigned int type;
+ 
+ 	Monitor *mon;
+@@ -126,7 +126,9 @@
+ 	struct wlr_scene_rect *inner_border[4];
+ 	struct wlr_scene_rect *outer_border[4];
+ 
++	struct wlr_scene_tree *content;
+ 	struct wlr_scene_tree *scene_surface;
++	double scale_x, scale_y;
+ 	struct wl_list link;
+ 	struct wl_list flink;
+ 	struct wlr_box geom;
+@@ -156,6 +158,8 @@
+ 	struct wl_listener set_hints;
+ 	struct wl_listener map_request;
+ 	struct wl_listener set_geometry;
++	struct Client *owner;
++	struct wl_listener owner_destroy;
+ #endif
+ 	unsigned int bw;
+ 	unsigned int ibw;
+@@ -274,7 +278,6 @@
+ 	double zoom_anim_t;
+ 	double zoom_start_scale;
+ 	double zoom_start_pan_x, zoom_start_pan_y;
+-	int zoom_popups_dirty;
+ 	double pan_off_x, pan_off_y;
+ 	double pan_from_x, pan_from_y;
+ 	uint64_t pan_start_ms;
+@@ -503,7 +506,8 @@
+ static void zoomfit(const Arg *arg);
+ static void zoom_apply(Monitor *m);
+ static void zoom_update_scene_client(Client *c);
+-static void zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data);
++static void project_client(Client *c);
++static void queue_pointer_refresh(void);
+ static void zoom_frame(Monitor *m);
+ static double bezier_ease(const char *spec, double t);
+ static void canvas_translate(Monitor *m, int dx, int dy);
+@@ -527,10 +531,6 @@
+ static void canvas_inertia_grab_begin(void);
+ static void canvas_inertia_release(Monitor *m);
+ static void canvas_inertia_step(Monitor *m);
+-static void popup_zoom_commit(struct wl_listener *listener, void *data);
+-static void popup_zoom_destroy(struct wl_listener *listener, void *data);
+-static void popup_zoom_node_destroy(struct wl_listener *listener, void *data);
+-static void popup_zoom_forget_client(Client *c);
+ static void spawnregion(const Arg *arg);
+ static void spawnregion_update_rect(void);
+ static void spawnregion_finish(void);
+@@ -551,7 +551,7 @@
+ static void *exclusive_focus;
+ static struct wl_display *dpy;
+ static struct wl_event_loop *event_loop;
+-static struct wl_event_source *layer_pointer_idle;
++static struct wl_event_source *pointer_idle;
+ static struct wlr_backend *backend;
+ static struct wlr_scene *scene;
+ static struct wlr_scene_tree *layers[NUM_LAYERS];
+@@ -610,22 +610,11 @@
+ static KeyboardGroup *kb_group;
+ static unsigned int cursor_mode;
+ static Client *grabc;
+-static int grabcx, grabcy;
++static double grabcx, grabcy;
+ static double resize_grab_world_x = 0.0;
+ static double resize_grab_world_y = 0.0;
+ static int resize_snap_x_target = 0;
+ static int resize_snap_y_target = 0;
+-typedef struct {
+-	struct wl_list link;
+-	struct wl_listener commit;
+-	struct wl_listener destroy;
+-	struct wl_listener node_destroy;
+-	Client *client;
+-	struct wlr_xdg_popup *popup;
+-	struct wlr_scene_node *node;
+-} PopupZoomData;
+-static struct wl_list popup_zoom_list;
+-
+ static Monitor *cin_mon;
+ static int canvas_panning = 0;
+ static double canvas_pan_last_x = 0, canvas_pan_last_y = 0;
+@@ -683,6 +672,7 @@
+ static void createnotifyx11(struct wl_listener *listener, void *data);
+ static void dissociatex11(struct wl_listener *listener, void *data);
+ static void maprequestx11(struct wl_listener *listener, void *data);
++static void mapoverride(Client *c);
+ static void setgeometryx11(struct wl_listener *listener, void *data);
+ static void sethints(struct wl_listener *listener, void *data);
+ static void xwaylandready(struct wl_listener *listener, void *data);
+@@ -728,6 +718,19 @@
+ #include "wallpaper.h"
+ #include "bar.h"
+ 
++/* c->geom already includes the integral canvas translation. */
++static double
++canvas_x(Monitor *m, double x)
++{
++	return (x - m->zoom_pan_x - m->tag_off_x) / m->zoom_scale - m->pan_off_x;
++}
++
++static double
++canvas_y(Monitor *m, double y)
++{
++	return (y - m->zoom_pan_y) / m->zoom_scale - m->pan_off_y;
++}
++
+ /* Scene = (world + canvas + transient pan) * zoom + zoom_pan.
+  * Invert at the full output centre, relative to that same point at home. */
+ static Camera
+@@ -828,17 +831,24 @@
+ /* The scene's commit listener runs after ours. Hit-test the final scene,
+  * once for both arrange passes, without waiting for physical pointer input. */
+ static void
+-layer_pointer_refresh(void *data)
++pointer_refresh(void *data)
+ {
+-	layer_pointer_idle = NULL;
+-	if (locked || cursor_mode != CurNormal || seat->drag || active_constraint
+-			|| seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat))
++	pointer_idle = NULL;
++	if (locked || cursor_mode != CurNormal || seat->drag || seat->pointer_state.button_count
++			|| (active_constraint && active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED))
+ 		return;
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+ 	wlr_seat_pointer_notify_frame(seat);
+ }
+ 
+ static void
++queue_pointer_refresh(void)
++{
++	if (!pointer_idle && !locked && cursor_mode == CurNormal)
++		pointer_idle = wl_event_loop_add_idle(event_loop, pointer_refresh, NULL);
++}
++
++static void
+ layer_geometry(LayerSurface *l)
+ {
+ 	struct wlr_surface *surface = l->layer_surface->surface;
+@@ -855,9 +865,9 @@
+ 			&& (state->desired_width > (uint32_t)box.width
+ 				|| state->desired_height > (uint32_t)box.height))
+ 		return;
+-	if (!layer_pointer_idle && (wlr_box_contains_point(&box, cursor->x, cursor->y)
+-			|| wlr_box_contains_point(&l->geom, cursor->x, cursor->y)))
+-		layer_pointer_idle = wl_event_loop_add_idle(event_loop, layer_pointer_refresh, NULL);
++	if (wlr_box_contains_point(&box, cursor->x, cursor->y)
++			|| wlr_box_contains_point(&l->geom, cursor->x, cursor->y))
++		queue_pointer_refresh();
+ 	l->geom = box;
+ }
+ 
+@@ -937,6 +947,8 @@
+ void
+ axisnotify(struct wl_listener *listener, void *data)
+ {
++	struct wlr_surface *surface = NULL;
++	double sx = 0, sy = 0;
+ 	unsigned int click;
+ 	Client *c;
+ 	LayerSurface *l;
+@@ -948,7 +960,10 @@
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
+ 	click = ClkRoot;
+-	xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
++	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
++	if (cursor_mode == CurNormal && !seat->drag
++			&& (!active_constraint || active_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED))
++		pointerfocus(c, surface, sx, sy, 0);
+ 	if (c)
+ 		click = ClkClient;
+ 	else if (l)
+@@ -984,6 +999,8 @@
+ void
+ buttonpress(struct wl_listener *listener, void *data)
+ {
++	struct wlr_surface *surface = NULL;
++	double sx = 0, sy = 0;
+ 	int inertia_go =0;
+ 	unsigned int click;
+ 	struct wlr_pointer_button_event *event = data;
+@@ -997,7 +1014,10 @@
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
+ 	click = ClkRoot;
+-	xytonode(cursor->x, cursor->y, NULL, &c, &l, NULL, NULL);
++	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
++	if (cursor_mode == CurNormal && !seat->drag
++			&& (!active_constraint || active_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED))
++		pointerfocus(c, surface, sx, sy, 0);
+ 	barmon = bar_hover;
+ 	if (c)
+ 		click = ClkClient;
+@@ -1009,7 +1029,8 @@
+ 	case WL_POINTER_BUTTON_STATE_PRESSED:
+ 		cursor_mode = CurPressed;
+ 		selmon = xytomon(cursor->x, cursor->y);
+-		if (locked)
++		if (locked || (wlr_seat_pointer_has_grab(seat) && !seat->drag
++				&& !seat->pointer_state.focused_surface))
+ 			break;
+ 
+ 		if (barmon) {
+@@ -1060,7 +1081,6 @@
+ 			return;
+ 		}
+ 
+-		xytonode(cursor->x, cursor->y, NULL, &c, NULL, NULL, NULL);
+ 		if (click == ClkClient && (!client_is_unmanaged(c) || client_wants_focus(c)))
+ 			focusclient(c, 1);
+ 
+@@ -1081,6 +1101,7 @@
+ 				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+ 				cursor_mode = CurNormal;
+ 				canvas_inertia_release(selmon);
++				queue_pointer_refresh();
+ 				return;
+ 			}
+ 			if (cursor_mode == CurSpawnRegion) {
+@@ -1100,6 +1121,7 @@
+ 			if (inertia_go)
+ 				inertia_release(grabc);
+ 			grabc = NULL;
++			queue_pointer_refresh();
+ 			return;
+ 		}
+ 		cursor_mode = CurNormal;
+@@ -1107,6 +1129,8 @@
+ 	}
+ 	wlr_seat_pointer_notify_button(seat,
+ 			event->time_msec, event->button, event->state);
++	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED)
++		queue_pointer_refresh();
+ }
+ 
+ void
+@@ -1359,64 +1383,80 @@
+ 		c->resize = 0;
+ }
+ 
++/* The constraint box is in the root surface's coordinates. wlroots
++ * accounts for the window geometry and nested popup geometries itself. */
++static void
++popup_constrain(struct wlr_xdg_popup *popup)
++{
++	LayerSurface *l = NULL;
++	Client *c = NULL;
++	struct wlr_box box;
++	int x, y;
++
++	if (!popup->parent || toplevel_from_wlr_surface(popup->parent, &c, &l) < 0)
++		return;
++	if (l && l->mon) {
++		box = l->mon->m;
++		wlr_scene_node_coords(&l->scene->node, &x, &y);
++		box.x -= x;
++		box.y -= y;
++	} else if (c && c->mon && c->scene && client_surface(c)->mapped) {
++		box = c->isfullscreen ? c->mon->m : c->mon->w;
++		wlr_scene_node_coords(&c->content->node, &x, &y);
++		box.x = (int)llround((box.x - x) / c->scale_x) + c->surface.xdg->geometry.x;
++		box.y = (int)llround((box.y - y) / c->scale_y) + c->surface.xdg->geometry.y;
++		box.width = MAX(1, (int)llround(box.width / c->scale_x));
++		box.height = MAX(1, (int)llround(box.height / c->scale_y));
++	} else {
++		return;
++	}
++	wlr_xdg_popup_unconstrain_from_box(popup, &box);
++}
++
++typedef struct {
++	struct wlr_xdg_popup *popup;
++	struct wl_listener commit, reposition, destroy;
++} Popup;
++
++static void
++popup_destroy(struct wl_listener *listener, void *data)
++{
++	Popup *p = wl_container_of(listener, p, destroy);
++
++	wl_list_remove(&p->commit.link);
++	wl_list_remove(&p->reposition.link);
++	wl_list_remove(&p->destroy.link);
++	free(p);
++}
++
++static void
++popup_reposition(struct wl_listener *listener, void *data)
++{
++	Popup *p = wl_container_of(listener, p, reposition);
++
++	popup_constrain(p->popup);
++}
++
+ void
+ commitpopup(struct wl_listener *listener, void *data)
+ {
++	Popup *p = wl_container_of(listener, p, commit);
++	struct wlr_xdg_popup *popup = p->popup;
+ 	struct wlr_surface *surface = data;
+-	struct wlr_xdg_popup *popup = wlr_xdg_popup_try_from_wlr_surface(surface);
+ 	LayerSurface *l = NULL;
+ 	Client *c = NULL;
+-	struct wlr_box box;
+-	int type = -1;
+ 
+ 	if (!popup->base->initial_commit)
+ 		return;
+-
+-	type = toplevel_from_wlr_surface(popup->base->surface, &c, &l);
+-	if (!popup->parent || type < 0)
+-		return;
+-	popup->base->surface->data = wlr_scene_xdg_surface_create(
+-			popup->parent->data, popup->base);
+-	if ((l && !l->mon) || (c && !c->mon)) {
++	if (!popup->parent || toplevel_from_wlr_surface(popup->parent, &c, &l) < 0
++			|| (l && !l->mon) || (c && (!c->mon || !client_surface(c)->mapped))) {
+ 		wlr_xdg_popup_destroy(popup);
+ 		return;
+ 	}
+-	box = type == LayerShell ? l->mon->m : c->isfullscreen ? c->mon->m : c->mon->w;
+-	box.x -= (type == LayerShell ? l->scene->node.x : c->geom.x);
+-	box.y -= (type == LayerShell ? l->scene->node.y : c->geom.y);
+-	if (type != LayerShell && !c->isfullscreen && c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
+-		Monitor *_m = c->mon;
+-		double inv_s = 1.0 / _m->zoom_scale;
+-		box.x      = (int)llround((_m->m.x - _m->zoom_pan_x) * inv_s) - c->geom.x;
+-		box.y      = (int)llround((_m->m.y - _m->zoom_pan_y) * inv_s) - c->geom.y;
+-		box.width  = MAX(1, (int)llround((double)_m->m.width  * inv_s));
+-		box.height = MAX(1, (int)llround((double)_m->m.height * inv_s));
+-	}
+-	wlr_xdg_popup_unconstrain_from_box(popup, &box);
+-	if (c && c->mon) {
+-		struct wlr_scene_tree *ptree = popup->parent->data;
+-		struct wlr_scene_node *pnode;
+-		PopupZoomData *pzd;
+-		pnode = wl_container_of(ptree->children.prev, pnode, link);
+-		pzd = ecalloc(1, sizeof(*pzd));
+-		pzd->client = c;
+-		pzd->popup  = popup;
+-		pzd->node   = pnode;
+-		pzd->commit.notify  = popup_zoom_commit;
+-		pzd->destroy.notify = popup_zoom_destroy;
+-		wl_list_insert(&popup_zoom_list, &pzd->link);
+-		wl_signal_add(&popup->base->surface->events.commit, &pzd->commit);
+-		/* The popup role object, not its xdg_surface: a client can destroy the role and
+-		 * keep the surface, and wlroots frees the wlr_xdg_popup at once. */
+-		wl_signal_add(&popup->events.destroy, &pzd->destroy);
+-		/* The popup's scene tree hangs under its window's: unmapping the window destroys
+-		 * it while the popup itself can still exist, so the pointer must be dropped then. */
+-		pzd->node_destroy.notify = popup_zoom_node_destroy;
+-		wl_signal_add(&pnode->events.destroy, &pzd->node_destroy);
+-		popup_zoom_commit(&pzd->commit, NULL);
+-	}
+-	wl_list_remove(&listener->link);
+-	free(listener);
++	surface->data = wlr_scene_xdg_surface_create(popup->parent->data, popup->base);
++	popup_constrain(popup);
++	if (c)
++		project_client(c);
+ }
+ 
+ void
+@@ -1619,7 +1659,6 @@
+ 		m->zoom_start_scale = 1.0;
+ 		m->zoom_start_pan_x = 0.0;
+ 		m->zoom_start_pan_y = 0.0;
+-		m->zoom_popups_dirty = 0;
+ 	}
+ 	/* The preferred mode only when no monitor rule picked one: setting it
+ 	 * unconditionally discarded every rule's mode and custom resolution. */
+@@ -1800,7 +1839,12 @@
+ createpopup(struct wl_listener *listener, void *data)
+ {
+ 	struct wlr_xdg_popup *popup = data;
+-	LISTEN_STATIC(&popup->base->surface->events.commit, commitpopup);
++	Popup *p = ecalloc(1, sizeof(*p));
++
++	p->popup = popup;
++	LISTEN(&popup->base->surface->events.commit, &p->commit, commitpopup);
++	LISTEN(&popup->events.reposition, &p->reposition, popup_reposition);
++	LISTEN(&popup->events.destroy, &p->destroy, popup_destroy);
+ }
+ 
+ void
+@@ -1861,45 +1905,178 @@
+ 	wlr_seat_pointer_notify_frame(seat);
+ }
+ 
+-/* Where a client's surface is drawn: its top-left in layout coordinates and the surface units per
+- * layout pixel. Windows follow the canvas camera (as in the zoomed CurPressed mapping in
+- * motionnotify); a fullscreen client is always 1:1 at the monitor origin. */
++/* The scene tree keeps wlroots' native xdg geometry, subsurface positions
++ * and stacking. Only the leaves are projected. Keep the clipped source in
++ * surface units beside the exact integer destination used for painting. */
++typedef struct {
++	Client *client;
++	struct wlr_scene_buffer *buffer;
++	struct wlr_box src, dst;
++	struct wl_listener commit, destroy;
++} CanvasBuffer;
++
++static void project_tree(Client *c, struct wlr_scene_tree *tree, int x, int y,
++		double kx, double ky, const struct wlr_box *clip);
++
++static struct wlr_box
++content_box(Client *c)
++{
++	return (struct wlr_box){0, 0, MAX(1, c->geom.width - 2 * (int)c->bw),
++			MAX(1, c->geom.height - 2 * (int)c->bw)};
++}
++
++static void
++canvas_buffer_commit(struct wl_listener *listener, void *data)
++{
++	CanvasBuffer *b = wl_container_of(listener, b, commit);
++	struct wlr_surface *surface = data;
++	Client *c = b->client;
++	struct wlr_scene_tree *tree = b->buffer->node.parent, *branch = tree;
++	struct wlr_box clip = content_box(c);
++	int x = 0, y = 0;
++
++	/* wlroots restores native positions and destination sizes on commit,
++	 * including on desynchronized children. Repair them before the next
++	 * input event, not just before submitting the next frame. */
++	for (; branch; branch = branch->node.parent) {
++		x += branch->node.x;
++		y += branch->node.y;
++		if (branch->node.parent == c->content)
++			break;
++	}
++	if (!branch)
++		return;
++	project_tree(c, tree, x, y, c->scale_x, c->scale_y,
++			branch == c->scene_surface && !client_is_unmanaged(c) ? &clip : NULL);
++	if (surface->current.committed & WLR_SURFACE_STATE_INPUT_REGION)
++		queue_pointer_refresh();
++}
++
+ static void
+-client_surface_map(Client *c, double *ox, double *oy, double *kx, double *ky)
++canvas_buffer_destroy(struct wl_listener *listener, void *data)
++{
++	CanvasBuffer *b = wl_container_of(listener, b, destroy);
++
++	wl_list_remove(&b->commit.link);
++	wl_list_remove(&b->destroy.link);
++	free(b);
++	queue_pointer_refresh();
++}
++
++static bool
++canvas_accepts_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
+ {
+-	*ox = c->geom.x + c->bw;
+-	*oy = c->geom.y + c->bw;
+-	*kx = *ky = 1.0;
+-	if (!c->isfullscreen && c->mon && (fabs(c->mon->zoom_scale - 1.0) >= 1e-9 || c->mon->pan_anim)) {
+-		double s = c->mon->zoom_scale;
+-		int bw_s = MAX(1, (int)llround((double)c->bw * s));
+-		int inner_w = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw_s);
+-		int inner_h = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw_s);
+-
+-		*ox = c->scene->node.x + bw_s;
+-		*oy = c->scene->node.y + bw_s;
+-		*kx = (double)MAX(1, c->geom.width - 2 * c->bw) / inner_w;
+-		*ky = (double)MAX(1, c->geom.height - 2 * c->bw) / inner_h;
++	CanvasBuffer *b = buf->node.data;
++	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
++
++	if (!buf->buffer || !buf->dst_width || !buf->dst_height || wlr_box_empty(&b->src))
++		return false;
++	*sx = b->src.x + *sx * b->src.width / b->dst.width;
++	*sy = b->src.y + *sy * b->src.height / b->dst.height;
++	return wlr_surface_point_accepts_input(ss->surface, *sx, *sy);
++}
++
++/* Implicit grabs, confinement and warp hints need the same inverse even
++ * when the cursor has left the buffer or another surface covers it. */
++static int
++surface_map(struct wlr_surface *surface, double *ox, double *oy, double *kx, double *ky)
++{
++	struct wl_listener *listener = wl_signal_get(&surface->events.commit, canvas_buffer_commit);
++	CanvasBuffer *b;
++	struct wlr_scene_buffer *buf;
++	int x, y;
++
++	if (!listener)
++		return 0;
++	b = wl_container_of(listener, b, commit);
++	buf = b->buffer;
++	if (!buf->dst_width || !buf->dst_height || wlr_box_empty(&b->src)
++			|| !wlr_scene_node_coords(&buf->node, &x, &y))
++		return 0;
++	*kx = (double)b->src.width / b->dst.width;
++	*ky = (double)b->src.height / b->dst.height;
++	*ox = x - b->src.x / *kx;
++	*oy = y - b->src.y / *ky;
++	return 1;
++}
++
++static void
++project_tree(Client *c, struct wlr_scene_tree *tree, int x, int y,
++		double kx, double ky, const struct wlr_box *clip)
++{
++	struct wlr_scene_node *node;
++
++	/* Include hidden trees: a subsurface can map without its parent
++	 * committing again, and a hidden tag can enter fullscreen. */
++	wl_list_for_each(node, &tree->children, link) {
++		struct wlr_scene_buffer *buf;
++		struct wlr_scene_surface *ss;
++		struct wlr_box src, dst;
++		CanvasBuffer *b;
++
++		if (node->type == WLR_SCENE_NODE_TREE) {
++			project_tree(c, wlr_scene_tree_from_node(node), x + node->x, y + node->y,
++					kx, ky, tree == c->content && node != &c->scene_surface->node ? NULL : clip);
++			continue;
++		}
++		if (node->type != WLR_SCENE_NODE_BUFFER)
++			continue;
++		buf = wlr_scene_buffer_from_node(node);
++		if (!(ss = wlr_scene_surface_try_from_buffer(buf)))
++			continue;
++		if (!(b = node->data)) {
++			b = node->data = ecalloc(1, sizeof(*b));
++			b->buffer = buf;
++			buf->point_accepts_input = canvas_accepts_input;
++			LISTEN(&ss->surface->events.commit, &b->commit, canvas_buffer_commit);
++			LISTEN(&node->events.destroy, &b->destroy, canvas_buffer_destroy);
++		}
++		b->client = c;
++		src = (struct wlr_box){x, y, ss->surface->current.width, ss->surface->current.height};
++		if (clip)
++			wlr_box_intersection(&src, &src, clip);
++		if (wlr_box_empty(&src)) {
++			if (!wlr_box_empty(&b->src))
++				queue_pointer_refresh();
++			b->src = (struct wlr_box){0};
++			continue;
++		}
++		/* Round shared edges once, after accumulating all native offsets. */
++		dst.x = (int)llround(src.x * kx);
++		dst.y = (int)llround(src.y * ky);
++		dst.width = MAX(1, (int)llround((src.x + src.width) * kx) - dst.x);
++		dst.height = MAX(1, (int)llround((src.y + src.height) * ky) - dst.y);
++		src.x -= x;
++		src.y -= y;
++		if (!wlr_box_equal(&src, &b->src) || !wlr_box_equal(&dst, &b->dst))
++			queue_pointer_refresh();
++		b->src = src;
++		b->dst = dst;
++		wlr_scene_node_set_position(node, dst.x - x, dst.y - y);
++		wlr_scene_buffer_set_dest_size(buf, dst.width, dst.height);
++		wlr_scene_buffer_set_filter_mode(buf, zoomnearest && !c->isfullscreen
++				? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
+ 	}
+ }
+ 
++static void
++project_client(Client *c)
++{
++	struct wlr_box clip = content_box(c);
++
++	project_tree(c, c->content, 0, 0, c->scale_x, c->scale_y,
++			client_is_unmanaged(c) ? NULL : &clip);
++}
++
+ void
+ cursorwarptohint(void)
+ {
+-	Client *c = NULL;
+ 	double sx = active_constraint->current.cursor_hint.x;
+ 	double sy = active_constraint->current.cursor_hint.y;
+-	double ox, oy, kx, ky, ux, uy;
+-	struct wlr_surface *under = NULL;
++	double ox, oy, kx, ky;
+ 
+-	toplevel_from_wlr_surface(active_constraint->surface, &c, NULL);
+-	if (c && active_constraint->current.cursor_hint.enabled) {
+-		client_surface_map(c, &ox, &oy, &kx, &ky);
+-		xytonode(cursor->x, cursor->y, &under, NULL, NULL, &ux, &uy);
+-		if (under == active_constraint->surface) {
+-			ox = cursor->x - ux / kx;
+-			oy = cursor->y - uy / ky;
+-		}
++	if (active_constraint->current.cursor_hint.enabled
++			&& surface_map(active_constraint->surface, &ox, &oy, &kx, &ky)) {
+ 		wlr_cursor_warp(cursor, NULL, ox + sx / kx, oy + sy / ky);
+ 		wlr_seat_pointer_warp(active_constraint->seat, sx, sy);
+ 	}
+@@ -2013,7 +2190,6 @@
+ 		wl_list_remove(&c->unmap.link);
+ 		wl_list_remove(&c->maximize.link);
+ 	}
+-	popup_zoom_forget_client(c);
+ 	free(c);
+ }
+ 
+@@ -2811,7 +2987,7 @@
+ 	}
+ 
+ 	if (fabs(m->zoom_scale - 1.0) >= 1e-9)
+-		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
++		project_client(c);
+ 
+ 	if (!closeanim_copy(a, &c->scene->node,
+ 			(slide == 1 && tagstyle == 1) ? layers[LyrFloat] : c->scene->node.parent,
+@@ -2981,9 +3157,11 @@
+ static void
+ openanim_reveal(Client *c)
+ {
+-	if (c->scene && c->mon)
++	if (c->scene && c->mon) {
+ 		wlr_scene_node_set_enabled(&c->scene->node,
+ 				VISIBLEON(c, c->mon) && c != waiting_geo_client);
++		queue_pointer_refresh();
++	}
+ }
+ 
+ static void
+@@ -3018,7 +3196,7 @@
+ 	closeanim_zoom_init(a, m);
+ 
+ 	if (fabs(m->zoom_scale - 1.0) >= 1e-9)
+-		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
++		project_client(c);
+ 
+ 	if (!closeanim_copy(a, &c->scene->node, c->scene->node.parent,
+ 			-1, -c->scene->node.x, -c->scene->node.y) || a->n == 0) {
+@@ -3102,8 +3280,8 @@
+ 	h = MIN(h, m->w.height / s);
+ 	cx = m->w.x + m->w.width / 2.0;
+ 	cy = m->w.y + m->w.height / 2.0;
+-	cx = (cx - m->zoom_pan_x) / s;
+-	cy = (cy - m->zoom_pan_y) / s;
++	cx = canvas_x(m, cx);
++	cy = canvas_y(m, cy);
+ 	c->isfloating = 1;
+ 	c->geom.x = (int)(cx - w / 2.0);
+ 	c->geom.y = (int)(cy - h / 2.0);
+@@ -3159,11 +3337,13 @@
+ 	Monitor *m;
+ 	int i, wantfs;
+ 
+-	c->scene = client_surface(c)->data = wlr_scene_tree_create(layers[LyrTile]);
++	c->scene = wlr_scene_tree_create(layers[LyrTile]);
++	c->content = client_surface(c)->data = wlr_scene_tree_create(c->scene);
++	c->scale_x = c->scale_y = 1.0;
+ 	wlr_scene_node_set_enabled(&c->scene->node, client_is_unmanaged(c));
+ 	c->scene_surface = c->type == XDGShell
+-			? wlr_scene_xdg_surface_create(c->scene, c->surface.xdg)
+-			: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
++			? wlr_scene_xdg_surface_create(c->content, c->surface.xdg)
++			: wlr_scene_subsurface_tree_create(c->content, client_surface(c));
+ 	c->scene->node.data = c->scene_surface->node.data = c;
+ 	wl_list_init(&c->output_sample.link);
+ 	wl_list_init(&c->output_sample_destroy.link);
+@@ -3172,9 +3352,9 @@
+ 	client_get_geometry(c, &c->geom);
+ 
+ 	if (client_is_unmanaged(c)) {
+-		wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
+-		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
+-		client_set_size(c, c->geom.width, c->geom.height);
++#ifdef XWAYLAND
++		mapoverride(c);
++#endif
+ 		if (client_wants_focus(c)) {
+ 			focusclient(c, 1);
+ 			exclusive_focus = c;
+@@ -3254,6 +3434,8 @@
+ 		c->home_cx = m->canvas[tagidx].cx;
+ 		c->home_cy = m->canvas[tagidx].cy;
+ 	}
++	if (!client_is_unmanaged(c) && !c->isfullscreen)
++		resize(c, c->geom, 1);
+ 	openanim_start(c);
+ 
+ }
+@@ -3274,9 +3456,6 @@
+ 	struct wlr_pointer_motion_absolute_event *event = data;
+ 	double lx, ly, dx, dy;
+ 
+-	if (!event->time_msec)
+-		wlr_cursor_warp_absolute(cursor, &event->pointer->base, event->x, event->y);
+-
+ 	wlr_cursor_absolute_to_layout_coords(cursor, &event->pointer->base, event->x, event->y, &lx, &ly);
+ 	dx = lx - cursor->x;
+ 	dy = ly - cursor->y;
+@@ -3291,48 +3470,20 @@
+ 	Client *c = NULL, *w = NULL;
+ 	LayerSurface *l = NULL;
+ 	struct wlr_surface *surface = NULL;
++	double input_dx = dx, input_dy = dy;
+ 
+-	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+-
+-	if (cursor_mode == CurPressed && !seat->drag
+-			&& surface != seat->pointer_state.focused_surface
+-			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
+-		c = w;
+-		surface = seat->pointer_state.focused_surface;
+-		if (l) {
+-			sx = cursor->x - l->scene->node.x;
+-			sy = cursor->y - l->scene->node.y;
+-		} else if (w && w->mon && !w->isfullscreen && (fabs(w->mon->zoom_scale - 1.0) >= 1e-9
+-				|| w->mon->pan_anim)) {
+-			double s = w->mon->zoom_scale;
+-			int scene_x = w->scene->node.x;
+-			int scene_y = w->scene->node.y;
+-			int bw_s    = MAX(1, (int)llround((double)w->bw * s));
+-			int gw_s    = (int)llround((double)w->geom.width  * s);
+-			int gh_s    = (int)llround((double)w->geom.height * s);
+-			int inner_w = MAX(1, gw_s - 2 * bw_s);
+-			int inner_h = MAX(1, gh_s - 2 * bw_s);
+-			double cw   = (double)MAX(1, w->geom.width  - 2 * w->bw);
+-			double ch   = (double)MAX(1, w->geom.height - 2 * w->bw);
+-			sx = (cursor->x - (scene_x + bw_s)) * cw / (double)inner_w;
+-			sy = (cursor->y - (scene_y + bw_s)) * ch / (double)inner_h;
+-		} else {
+-			sx = cursor->x - w->geom.x;
+-			sy = cursor->y - w->geom.y;
+-		}
+-	}
+-
+-	if (time) {
+-		wlr_relative_pointer_manager_v1_send_relative_motion(
+-				relative_pointer_mgr, seat, (uint64_t)time * 1000,
+-				dx, dy, dx_unaccel, dy_unaccel);
+-
++	if (device) {
+ 		if (active_constraint && cursor_mode != CurResize && cursor_mode != CurMove) {
+-			toplevel_from_wlr_surface(active_constraint->surface, &c, NULL);
+-			if (c && active_constraint->surface == seat->pointer_state.focused_surface) {
+-				/* The region is in surface units; the cursor moves in layout pixels. */
+-				double ox, oy, kx, ky;
++			double ox, oy, kx, ky;
+ 
++			if (active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
++				wlr_relative_pointer_manager_v1_send_relative_motion(
++						relative_pointer_mgr, seat, (uint64_t)time * 1000,
++						dx, dy, dx_unaccel, dy_unaccel);
++				return;
++			}
++			if (active_constraint->surface == seat->pointer_state.focused_surface
++					&& surface_map(active_constraint->surface, &ox, &oy, &kx, &ky)) {
+ 				/* wlroots fills the region on the surface's next commit; a constraint made
+ 				 * without a region (Xwayland's grabs) on a window that is not redrawing,
+ 				 * such as a paused game, would otherwise confine to nothing. */
+@@ -3341,21 +3492,13 @@
+ 				if (pixman_region32_empty(region)
+ 						&& pixman_region32_empty(&active_constraint->current.region))
+ 					region = &active_constraint->surface->input_region;
+-				client_surface_map(c, &ox, &oy, &kx, &ky);
+-				/* xytonode's sx/sy are exact for popups, subsurfaces and window-geometry
+-				 * offsets; the toplevel mapping is the fallback off the surface. */
+-				if (surface != active_constraint->surface) {
+-					sx = (cursor->x - ox) * kx;
+-					sy = (cursor->y - oy) * ky;
+-				}
++				sx = (cursor->x - ox) * kx;
++				sy = (cursor->y - oy) * ky;
+ 				if (wlr_region_confine(region, sx, sy,
+ 						sx + dx * kx, sy + dy * ky, &sx_confined, &sy_confined)) {
+ 					dx = (sx_confined - sx) / kx;
+ 					dy = (sy_confined - sy) / ky;
+ 				}
+-
+-				if (active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED)
+-					return;
+ 			}
+ 		}
+ 
+@@ -3411,51 +3554,56 @@
+ 			canvas_translate(selmon, pdx, pdy);
+ 			inertia_sample(selmon->canvas[tagidx].cx, selmon->canvas[tagidx].cy);
+ 			zoom_apply(selmon);
+-		} else if (grabc) {
+-			{
+-				double zmv_s = grabc->mon ? grabc->mon->zoom_scale : 1.0;
+-				int zmv_nx, zmv_ny;
+-				if (fabs(zmv_s) < 1e-9) zmv_s = 1.0;
+-				zmv_nx = (int)llround((cursor->x - grabcx - (grabc->mon ? grabc->mon->zoom_pan_x : 0.0)) / zmv_s);
+-				zmv_ny = (int)llround((cursor->y - grabcy - (grabc->mon ? grabc->mon->zoom_pan_y : 0.0)) / zmv_s);
+-				inertia_sample(zmv_nx, zmv_ny);
+-				if (grabc->mon)
+-					snap_edges(grabc, grabc->mon, &zmv_nx, &zmv_ny);
+-				canvas_move_window(grabc, zmv_nx, zmv_ny);
+-			}
++		} else if (grabc && grabc->mon) {
++			Monitor *m = grabc->mon;
++			int x = (int)llround(canvas_x(m, cursor->x) - grabcx);
++			int y = (int)llround(canvas_y(m, cursor->y) - grabcy);
++
++			inertia_sample(x, y);
++			snap_edges(grabc, m, &x, &y);
++			canvas_move_window(grabc, x, y);
+ 		}
+ 		return;
+ 	} else if (cursor_mode == CurResize) {
+ 		if (grabc && grabc->mon) {
+-			double rzs = grabc->mon->zoom_scale;
+-			int rzsx, rzsy, new_w, new_h;
++			int new_w, new_h;
+ 			struct wlr_box geo;
+-			if (fabs(rzs) < 1e-9) rzs = 1.0;
+-			rzsx = (int)llround(resize_grab_world_x * rzs + grabc->mon->zoom_pan_x);
+-			rzsy = (int)llround(resize_grab_world_y * rzs + grabc->mon->zoom_pan_y);
+-			new_w = (int)llround((cursor->x - rzsx) / rzs);
+-			new_h = (int)llround((cursor->y - rzsy) / rzs);
++			new_w = (int)llround(canvas_x(grabc->mon, cursor->x) - resize_grab_world_x);
++			new_h = (int)llround(canvas_y(grabc->mon, cursor->y) - resize_grab_world_y);
+ 			geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
+ 				.width = new_w, .height = new_h};
+ 			resize_magnetically(grabc, grabc->mon, &geo);
+ 			resize(grabc, geo, 1);
+-		} else {
+-			struct wlr_box geo;
+-			geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
+-				.width = (int)round(cursor->x) - grabc->geom.x,
+-				.height = (int)round(cursor->y) - grabc->geom.y};
+-			resize_magnetically(grabc, grabc->mon, &geo);
+-			resize(grabc, geo, 1);
+ 		}
+ 		return;
+ 	}
+ 
++	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
++	if (cursor_mode == CurPressed && !seat->drag && !locked
++			&& surface != seat->pointer_state.focused_surface
++			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
++		double ox, oy, kx, ky;
++		c = w;
++		surface = seat->pointer_state.focused_surface;
++		if (surface_map(surface, &ox, &oy, &kx, &ky)) {
++			sx = (cursor->x - ox) * kx;
++			sy = (cursor->y - oy) * ky;
++		} else if (l) {
++			sx = cursor->x - l->scene->node.x;
++			sy = cursor->y - l->scene->node.y;
++		} else {
++			surface = NULL;
++		}
++	}
++	/* Enter already supplies absolute coordinates. A relative delta from
++	 * the previous focus in the same frame moves Xwayland twice. */
++	if (device && surface && surface == seat->pointer_state.focused_surface)
++		wlr_relative_pointer_manager_v1_send_relative_motion(
++				relative_pointer_mgr, seat, (uint64_t)time * 1000,
++				input_dx, input_dy, dx_unaccel, dy_unaccel);
+ 	if (!surface && !seat->drag && !spawnregion_active)
+ 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+ 
+-	if (c && !surface && c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9)
+-		surface = client_surface(c);
+-
+ 	pointerfocus(c, surface, sx, sy, time);
+ }
+ 
+@@ -3473,41 +3621,29 @@
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+ 	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL);
+-	if (!grabc || client_is_unmanaged(grabc) || grabc->isfullscreen)
++	if (!grabc || !grabc->mon || client_is_unmanaged(grabc) || grabc->isfullscreen)
+ 		return;
+ 
+-	if (grabc->mon)
+-		camera_stop(grabc->mon);
++	camera_stop(grabc->mon);
+ 	setfloating(grabc, 1);
+ 	resize_snap_x_target = 0;
+ 	resize_snap_y_target = 0;
+ 	switch (cursor_mode = arg->ui) {
+ 	case CurMove: {
+ 		Monitor *m = grabc->mon;
+-		double s;
+-		int mvsx, mvsy;
+-		s = m ? m->zoom_scale : 1.0;
+-		if (fabs(s) < 1e-9) s = 1.0;
+-		mvsx = m ? (int)llround((double)grabc->geom.x * s + m->zoom_pan_x) : grabc->geom.x;
+-		mvsy = m ? (int)llround((double)grabc->geom.y * s + m->zoom_pan_y) : grabc->geom.y;
+-		grabcx = (int)round(cursor->x) - mvsx;
+-		grabcy = (int)round(cursor->y) - mvsy;
++		grabcx = canvas_x(m, cursor->x) - grabc->geom.x;
++		grabcy = canvas_y(m, cursor->y) - grabc->geom.y;
+ 		inertia_grab_begin(grabc);
+ 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "all-scroll");
+ 		break;
+ 	}
+ 	case CurResize: {
+ 		Monitor *m = grabc->mon;
+-		double s;
+ 		int ex, ey;
+-		s = m ? m->zoom_scale : 1.0;
+-		if (fabs(s) < 1e-9) s = 1.0;
+ 		resize_grab_world_x = grabc->geom.x;
+ 		resize_grab_world_y = grabc->geom.y;
+-		ex = m ? (int)llround((double)(grabc->geom.x + grabc->geom.width) * s + m->zoom_pan_x)
+-		       : grabc->geom.x + grabc->geom.width;
+-		ey = m ? (int)llround((double)(grabc->geom.y + grabc->geom.height) * s + m->zoom_pan_y)
+-		       : grabc->geom.y + grabc->geom.height;
++		ex = grabc->scene->node.x + (int)llround(grabc->geom.width * m->zoom_scale);
++		ey = grabc->scene->node.y + (int)llround(grabc->geom.height * m->zoom_scale);
+ 		wlr_cursor_warp_closest(cursor, NULL, ex, ey);
+ 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "se-resize");
+ 		break;
+@@ -3586,8 +3722,8 @@
+ {
+ 	struct timespec now;
+ 
+-	if (surface != seat->pointer_state.focused_surface &&
+-			sloppyfocus && time && c && !client_is_unmanaged(c))
++	if (surface != seat->pointer_state.focused_surface && sloppyfocus && time && c
++			&& !client_is_unmanaged(c) && !wlr_seat_pointer_has_grab(seat))
+ 		focusclient(c, 1);
+ 
+ 	if (!surface) {
+@@ -3820,9 +3956,6 @@
+ 		}
+ 	}
+ 
+-	if (fabs(m->zoom_scale - 1.0) > 1e-5)
+-		zoom_apply(m);
+-
+ 	m->async_hint = false;
+ 	{
+ 		struct ForeignScan fs = {.m = m, .foreign = false};
+@@ -3957,19 +4090,22 @@
+ 
+ 	if (c->isfullscreen) {
+ 		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
+-		wlr_scene_node_set_position(&c->scene_surface->node, 0, 0);
++		wlr_scene_node_set_position(&c->content->node, 0, 0);
++		c->scale_x = c->scale_y = 1.0;
+ 		for (int i = 0; i < 4; i++) {
+ 			wlr_scene_rect_set_size(c->inner_border[i], 0, 0);
+ 			wlr_scene_rect_set_size(c->outer_border[i], 0, 0);
+ 		}
+-	} else {
+-		zoom_update_scene_client(c);
+ 	}
+ 
+ 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
+ 			c->geom.height - 2 * c->bw);
+ 	client_get_clip(c, &clip);
+ 	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
++	if (c->isfullscreen)
++		project_client(c);
++	else
++		zoom_update_scene_client(c);
+ }
+ 
+ void
+@@ -4049,39 +4185,13 @@
+ 	c->isfloating = floating;
+ }
+ 
+-/* Undo a windowed camera transform once on entry, including surfaces
+- * which need not commit again (e.g. a static subsurface). */
+-static void
+-unzoom_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+-{
+-	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
+-
+-	if (!ss)
+-		return;
+-	wlr_scene_buffer_set_filter_mode(buf, WLR_SCALE_FILTER_BILINEAR);
+-	wlr_scene_buffer_set_dest_size(buf, ss->surface->current.width, ss->surface->current.height);
+-}
+-
+ void
+ setfullscreen(Client *c, int fullscreen)
+ {
+ 	if (c->isfakefullscreen)
+ 		return;
+-	if (fullscreen && !c->isfullscreen && c->mon && c->scene && client_surface(c)->mapped) {
+-		PopupZoomData *pzd;
+-
+-		bool shown = c->scene->node.enabled;
+-
++	if (fullscreen && !c->isfullscreen && c->mon && c->scene && client_surface(c)->mapped)
+ 		openanim_abort(c);
+-		/* The traversal skips disabled nodes, such as a client on a hidden tag. */
+-		wlr_scene_node_set_enabled(&c->scene->node, true);
+-		wlr_scene_node_for_each_buffer(&c->scene->node, unzoom_buffer, NULL);
+-		wlr_scene_node_set_enabled(&c->scene->node, shown);
+-		wl_list_for_each(pzd, &popup_zoom_list, link)
+-			if (pzd->client == c && pzd->node)
+-				wlr_scene_node_set_position(pzd->node, pzd->popup->current.geometry.x,
+-						pzd->popup->current.geometry.y);
+-	}
+ 	c->isfullscreen = fullscreen;
+ 	if (!c->mon || !client_surface(c)->mapped)
+ 		return;
+@@ -4235,7 +4345,6 @@
+ 
+ 	wl_list_init(&clients);
+ 	wl_list_init(&fstack);
+-	wl_list_init(&popup_zoom_list);
+ 
+ 	xdg_shell = wlr_xdg_shell_create(dpy, 6);
+ 	wl_signal_add(&xdg_shell->events.new_toplevel, &new_xdg_toplevel);
+@@ -4425,21 +4534,26 @@
+ 	cand.height = c->geom.height;
+ 
+ 	{
+-		struct wlr_box *w = &m->w;
+-		int d;
+-		d = abs(cand.x - w->x);
+-		if (d <= thresh && (!have_dx || d < abs(best_dx))) { best_dx = w->x - cand.x; have_dx = 1; }
+-		d = abs((cand.x + cand.width) - (w->x + w->width));
+-		if (d <= thresh && (!have_dx || d < abs(best_dx))) { best_dx = (w->x + w->width) - (cand.x + cand.width); have_dx = 1; }
+-		d = abs(cand.y - w->y);
+-		if (d <= thresh && (!have_dy || d < abs(best_dy))) { best_dy = w->y - cand.y; have_dy = 1; }
+-		d = abs((cand.y + cand.height) - (w->y + w->height));
+-		if (d <= thresh && (!have_dy || d < abs(best_dy))) { best_dy = (w->y + w->height) - (cand.y + cand.height); have_dy = 1; }
++		/* Snap to the visible work area, not the output's unprojected
++		 * rectangle in the middle of a zoomed-out canvas. */
++		int left = (int)llround(canvas_x(m, m->w.x));
++		int right = (int)llround(canvas_x(m, m->w.x + m->w.width));
++		int top = (int)llround(canvas_y(m, m->w.y));
++		int bottom = (int)llround(canvas_y(m, m->w.y + m->w.height));
++		int d = abs(cand.x - left);
++
++		if (d <= thresh) { best_dx = left - cand.x; have_dx = 1; }
++		d = abs(cand.x + cand.width - right);
++		if (d <= thresh && (!have_dx || d < abs(best_dx))) { best_dx = right - cand.x - cand.width; have_dx = 1; }
++		d = abs(cand.y - top);
++		if (d <= thresh) { best_dy = top - cand.y; have_dy = 1; }
++		d = abs(cand.y + cand.height - bottom);
++		if (d <= thresh && (!have_dy || d < abs(best_dy))) { best_dy = bottom - cand.y - cand.height; have_dy = 1; }
+ 	}
+ 
+ 	wl_list_for_each(o, &clients, link) {
+ 		int d;
+-		if (o == c || !VISIBLEON(o, m))
++		if (o == c || o->isfullscreen || !VISIBLEON(o, m))
+ 			continue;
+ 
+ 		if (cand.y < o->geom.y + o->geom.height && o->geom.y < cand.y + cand.height) {
+@@ -4883,6 +4997,12 @@
+ 	closeanim_start(c);
+ 
+ 	if (client_is_unmanaged(c)) {
++#ifdef XWAYLAND
++		if (c->owner) {
++			wl_list_remove(&c->owner_destroy.link);
++			c->owner = NULL;
++		}
++#endif
+ 		if (c == exclusive_focus) {
+ 			exclusive_focus = NULL;
+ 			focusclient(focustop(selmon), 1);
+@@ -4896,7 +5016,6 @@
+ 	if (c == waiting_geo_client)
+ 		waiting_geo_client = NULL;
+ 
+-	popup_zoom_forget_client(c);
+ 	wl_list_remove(&c->output_sample.link);
+ 	wl_list_remove(&c->output_sample_destroy.link);
+ 	wlr_scene_node_destroy(&c->scene->node);
+@@ -5151,46 +5270,16 @@
+ 			}
+ 			surface = ss->surface;
+ 		}
+-		for (pnode = node; pnode && !c; pnode = &pnode->parent->node)
++		for (pnode = &node->parent->node; pnode && !c; pnode = pnode->parent ? &pnode->parent->node : NULL)
+ 			c = pnode->data;
+ 		if (c && c->type == LayerShell) {
+ 			l = (LayerSurface *)c;
+ 			c = NULL;
+ 		}
+-	}
+-
+-	if (c && surface && !c->isfullscreen
+-			&& c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9 && nx && ny) {
+-		Monitor *m = c->mon;
+-		double s = m->zoom_scale;
+-		if (surface == client_surface(c)) {
+-			int scene_x = c->scene->node.x;
+-			int scene_y = c->scene->node.y;
+-			int bw_s    = MAX(1, (int)llround((double)c->bw * s));
+-			int gw_s    = (int)llround((double)c->geom.width  * s);
+-			int gh_s    = (int)llround((double)c->geom.height * s);
+-			int inner_w = MAX(1, gw_s - 2 * bw_s);
+-			int inner_h = MAX(1, gh_s - 2 * bw_s);
+-			double cw   = (double)MAX(1, c->geom.width  - 2 * c->bw);
+-			double ch   = (double)MAX(1, c->geom.height - 2 * c->bw);
+-			double ox   = (double)(scene_x + bw_s);
+-			double oy   = (double)(scene_y + bw_s);
+-			*nx = (x - ox) * cw / (double)inner_w;
+-			*ny = (y - oy) * ch / (double)inner_h;
+-		} else {
+-			int abs_nx = 0, abs_ny = 0;
+-			if (node && wlr_scene_node_coords(node, &abs_nx, &abs_ny)) {
+-				double cw = (double)MAX(1, c->geom.width  - 2 * c->bw);
+-				double ch = (double)MAX(1, c->geom.height - 2 * c->bw);
+-				int gw_s    = (int)llround((double)c->geom.width  * s);
+-				int gh_s    = (int)llround((double)c->geom.height * s);
+-				int bw_s    = MAX(1, (int)llround((double)c->bw * s));
+-				int inner_w = MAX(1, gw_s - 2 * bw_s);
+-				int inner_h = MAX(1, gh_s - 2 * bw_s);
+-				*nx = (x - abs_nx) * cw / (double)inner_w;
+-				*ny = (y - abs_ny) * ch / (double)inner_h;
+-			}
+-		}
++		/* Decorations can start a compositor grab, never a client click.
++		 * Do not pair a border with a surface in a lower layer. */
++		if (c || l)
++			break;
+ 	}
+ 
+ 	if (psurface) *psurface = surface;
+@@ -5217,6 +5306,80 @@
+ 	LISTEN(&client_surface(c)->events.unmap, &c->unmap, unmapnotify);
+ }
+ 
++/* X11 menus use X root coordinates, not layout pixels. The managed
++ * window's actual X origin need not change on a canvas pan or drag.
++ * Attach the menu at its offset from that origin, before projection. */
++static Client *
++x11_owner(Client *c)
++{
++	Client *p = client_get_parent(c);
++	struct wlr_xwayland_surface *xs = c->surface.xwayland;
++
++	if (p && p != c && p->scene && client_surface(p)->mapped)
++		return client_is_unmanaged(p) ? p->owner : p;
++
++	/* Standalone fullscreen override-redirect games stay output-local. */
++	if (selmon && xs->width >= selmon->m.width && xs->height >= selmon->m.height)
++		return NULL;
++
++	/* Toolkits often omit WM_TRANSIENT_FOR. Prefer the frontmost visible
++	 * window of the same process containing the menu's origin. */
++	wl_list_for_each(p, &fstack, flink) {
++		struct wlr_xwayland_surface *parent;
++		if (!same_x11_process(c, p) || !p->mon || !VISIBLEON(p, p->mon))
++			continue;
++		parent = p->surface.xwayland;
++		if (xs->x >= parent->x && xs->x < parent->x + parent->width
++				&& xs->y >= parent->y && xs->y < parent->y + parent->height)
++			return p;
++	}
++	p = selmon ? focustop(selmon) : NULL;
++	if (p && client_is_x11(p) && (same_x11_process(c, p)
++			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_MENU)
++			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DROPDOWN_MENU)
++			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_POPUP_MENU)
++			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_TOOLTIP)
++			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_COMBO)))
++		return p;
++	return NULL;
++}
++
++static void
++positionx11(Client *c)
++{
++	struct wlr_xwayland_surface *parent = c->owner ? c->owner->surface.xwayland : NULL;
++
++	wlr_scene_node_set_position(&c->scene->node, c->geom.x - (parent ? parent->x : 0),
++			c->geom.y - (parent ? parent->y : 0));
++	project_client(c->owner ? c->owner : c);
++	queue_pointer_refresh();
++}
++
++/* An override-redirect window has its own map/unmap lifetime. */
++static void
++owner_destroy(struct wl_listener *listener, void *data)
++{
++	Client *c = wl_container_of(listener, c, owner_destroy);
++
++	wl_list_remove(&c->owner_destroy.link);
++	c->owner = NULL;
++	wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
++	positionx11(c);
++}
++
++static void
++mapoverride(Client *c)
++{
++	c->owner = x11_owner(c);
++	if (c->owner) {
++		wlr_scene_node_reparent(&c->scene->node, c->owner->content);
++		LISTEN(&c->owner->content->node.events.destroy, &c->owner_destroy, owner_destroy);
++	} else {
++		wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
++	}
++	positionx11(c);
++}
++
+ void
+ configurex11(struct wl_listener *listener, void *data)
+ {
+@@ -5229,14 +5392,17 @@
+ 	}
+ 	if (client_is_unmanaged(c)) {
+ 		c->geom = (struct wlr_box){event->x, event->y, event->width, event->height};
+-		wlr_scene_node_set_position(&c->scene->node, event->x, event->y);
++		positionx11(c);
+ 		wlr_xwayland_surface_configure(c->surface.xwayland,
+ 				event->x, event->y, event->width, event->height);
+ 		return;
+ 	}
++	/* A size-only request repeats the X origin, which can be stale
++	 * after panning. Apply only the requested displacement. */
+ 	resize(c, c->isfullscreen && c->mon ? c->mon->m :
+-			(struct wlr_box){.x = event->x - c->bw,
+-			.y = event->y - c->bw, .width = event->width + c->bw * 2,
++			(struct wlr_box){.x = c->geom.x + event->x - event->surface->x,
++			.y = c->geom.y + event->y - event->surface->y,
++			.width = event->width + c->bw * 2,
+ 			.height = event->height + c->bw * 2}, 0);
+ }
+ 
+@@ -5249,7 +5415,11 @@
+ 	c = xsurface->data = ecalloc(1, sizeof(*c));
+ 	c->surface.xwayland = xsurface;
+ 	c->type = X11;
+-	c->bw = client_is_unmanaged(c) ? 0 : innerborderpx;
++	if (!client_is_unmanaged(c)) {
++		c->ibw = innerborderpx;
++		c->obw = outerborderpx;
++		c->bw = c->ibw + c->obw;
++	}
+ 
+ 	LISTEN(&xsurface->events.associate, &c->associate, associatex11);
+ 	LISTEN(&xsurface->events.destroy, &c->destroy, destroynotify);
+@@ -5274,7 +5444,7 @@
+ 	if (!client_is_unmanaged(c) || !c->scene || !client_surface(c) || !client_surface(c)->mapped)
+ 		return;
+ 	c->geom = (struct wlr_box){xs->x, xs->y, xs->width, xs->height};
+-	wlr_scene_node_set_position(&c->scene->node, xs->x, xs->y);
++	positionx11(c);
+ }
+ 
+ /* wlroots 0.19 rewrites _NET_WM_STATE from its own state when the window maps, and learns the
+@@ -5481,6 +5651,7 @@
+ 	c->geom.y = y;
+ 
+ 	zoom_update_scene_client(c);
++	queue_pointer_refresh();
+ }
+ 
+ void
+@@ -6080,134 +6251,11 @@
+ }
+ 
+ void
+-popup_zoom_node_destroy(struct wl_listener *listener, void *data)
+-{
+-	PopupZoomData *pzd = wl_container_of(listener, pzd, node_destroy);
+-	pzd->node = NULL;
+-	wl_list_remove(&pzd->node_destroy.link);
+-	wl_list_init(&pzd->node_destroy.link);
+-}
+-
+-void
+-popup_zoom_destroy(struct wl_listener *listener, void *data)
+-{
+-	PopupZoomData *pzd = wl_container_of(listener, pzd, destroy);
+-	wl_list_remove(&pzd->commit.link);
+-	wl_list_remove(&pzd->destroy.link);
+-	wl_list_remove(&pzd->node_destroy.link);
+-	wl_list_remove(&pzd->link);
+-	free(pzd);
+-}
+-
+-/* A window going away (unmap or destroy) must not leave its popups pointing at it. */
+-static void
+-popup_zoom_forget_client(Client *c)
+-{
+-	PopupZoomData *pzd;
+-
+-	wl_list_for_each(pzd, &popup_zoom_list, link)
+-		if (pzd->client == c)
+-			pzd->client = NULL;
+-}
+-
+-void
+-popup_zoom_commit(struct wl_listener *listener, void *data)
+-{
+-	double s, px, py;
+-	Client *c;
+-	Monitor *m;
+-	PopupZoomData *pzd = wl_container_of(listener, pzd, commit);
+-
+-	if (!pzd->client || pzd->client->isfullscreen || !pzd->client->mon || !pzd->node)
+-		return;
+-	if (!pzd->popup->base || !pzd->popup->base->surface->mapped)
+-		return;
+-
+-	c = pzd->client;
+-	m = c->mon;
+-	s = m->zoom_scale;
+-	wlr_xdg_popup_get_position(pzd->popup, &px, &py);
+-
+-	if (fabs(s - 1.0) < 1e-9) {
+-		wlr_scene_node_set_position(pzd->node, (int)llround(px), (int)llround(py));
+-		return;
+-	}
+-
+-	wlr_scene_node_set_position(pzd->node,
+-		(int)llround(px * s),
+-		(int)llround(py * s));
+-}
+-
+-void
+-zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+-{
+-	Client *c = data;
+-	Monitor *m;
+-	struct wlr_scene_surface *ss;
+-	struct wlr_surface *surf;
+-	double s;
+-	int lw, lh;
+-
+-	(void)sx; (void)sy;
+-
+-	if (!c || c->isfullscreen || !(m = c->mon) || !buf->buffer)
+-		return;
+-
+-	wlr_scene_buffer_set_filter_mode(buf,
+-			zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
+-
+-	s = m->zoom_scale;
+-	if (fabs(s - 1.0) < 1e-9) {
+-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+-		return;
+-	}
+-
+-	ss = wlr_scene_surface_try_from_buffer(buf);
+-	if (ss && (surf = ss->surface)) {
+-		if (surf->current.viewport.has_dst) {
+-			lw = surf->current.viewport.dst_width;
+-			lh = surf->current.viewport.dst_height;
+-		} else {
+-			lw = surf->current.width;
+-			lh = surf->current.height;
+-		}
+-		if (lw <= 0 || lh <= 0) {
+-			lw = buf->buffer->width;
+-			lh = buf->buffer->height;
+-		}
+-	} else {
+-		lw = buf->buffer->width;
+-		lh = buf->buffer->height;
+-	}
+-
+-	{
+-		int _bw     = (int)llround((double)c->bw * s);
+-		int gw      = (int)llround((double)c->geom.width  * s);
+-		int gh      = (int)llround((double)c->geom.height * s);
+-		int inner_w = MAX(1, gw - 2 * _bw);
+-		int inner_h = MAX(1, gh - 2 * _bw);
+-
+-		if (ss && ss->surface == client_surface(c)) {
+-			wlr_scene_buffer_set_dest_size(buf, inner_w, inner_h);
+-			return;
+-		}
+-
+-		{
+-			double cw = (double)MAX(1, c->geom.width  - 2 * c->bw);
+-			double ch = (double)MAX(1, c->geom.height - 2 * c->bw);
+-			wlr_scene_buffer_set_dest_size(buf,
+-				MAX(1, (int)llround((double)lw * (double)inner_w / cw)),
+-				MAX(1, (int)llround((double)lh * (double)inner_h / ch)));
+-		}
+-	}
+-}
+-
+-void
+ zoom_update_scene_client(Client *c)
+ {
+ 	Monitor *m = c->mon;
+ 	double s;
+-	int gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos;
++	int gw, gh, w, h, ib_s, ob_s, bw_pos;
+ 
+ 	if (!m || c->isfullscreen || !client_surface(c)->mapped)
+ 		return;
+@@ -6215,19 +6263,18 @@
+ 	s  = m->zoom_scale;
+ 	w  = c->geom.width;
+ 	h  = c->geom.height;
+-	ib = c->ibw;
+-	ob = c->obw;
+-
+ 	gw     = MAX(1, (int)llround((double)w  * s));
+ 	gh     = MAX(1, (int)llround((double)h  * s));
+ 	bw_pos = (int)llround((double)c->bw * s);
+-	ib_s   = (int)llround((double)ib * s);
+-	ob_s   = (int)llround((double)ob * s);
++	ob_s   = (int)llround((double)c->obw * s);
++	ib_s   = bw_pos - ob_s;
+ 
+ 	wlr_scene_node_set_position(&c->scene->node,
+ 			(int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x),
+ 			(int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y));
+-	wlr_scene_node_set_position(&c->scene_surface->node, bw_pos, bw_pos);
++	wlr_scene_node_set_position(&c->content->node, bw_pos, bw_pos);
++	c->scale_x = (double)MAX(1, gw - 2 * bw_pos) / MAX(1, w - 2 * (int)c->bw);
++	c->scale_y = (double)MAX(1, gh - 2 * bw_pos) / MAX(1, h - 2 * (int)c->bw);
+ 
+ 	wlr_scene_rect_set_size(c->inner_border[0], MAX(0, gw - 2*ob_s), ib_s);
+ 	wlr_scene_node_set_position(&c->inner_border[0]->node, ob_s, ob_s);
+@@ -6246,50 +6293,27 @@
+ 	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(1, gh - 2*ob_s));
+ 	wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, gw - ob_s), ob_s);
+ 
+-	/* Returning to 100% must also clear the previous buffer scaling. */
+-	if (fabs(s - 1.0) >= 1e-9 || m->zoom_popups_dirty)
+-		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
++	project_client(c);
+ }
+ 
+ void
+ zoom_apply(Monitor *m)
+ {
+ 	Client *c;
+-	PopupZoomData *pzd;
+ 
+ 	ipc_camera_changed(m);
+ 	wallpaper_update(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+-		if (c->mon == m && !c->isfullscreen && client_surface(c)->mapped)
+-			zoom_update_scene_client(c);
+-	}
+-
+-	wl_list_for_each(pzd, &popup_zoom_list, link) {
+-		if (pzd->client && pzd->client->mon == m)
+-			popup_zoom_commit(&pzd->commit, NULL);
+-	}
+-
+-	if (m->zoom_popups_dirty && m->zoom_anim_t >= 1.0) {
+-		double inv_s = 1.0 / m->zoom_scale;
+-		double vis_x = (m->m.x - m->zoom_pan_x) * inv_s;
+-		double vis_y = (m->m.y - m->zoom_pan_y) * inv_s;
+-		double vis_w = (double)m->m.width  * inv_s;
+-		double vis_h = (double)m->m.height * inv_s;
+-		wl_list_for_each(pzd, &popup_zoom_list, link) {
+-			Client *pc;
+-			struct wlr_box pbox;
+-			if (!pzd->client || pzd->client->isfullscreen || pzd->client->mon != m)
+-				continue;
+-			pc = pzd->client;
+-			pbox.x      = (int)llround(vis_x) - pc->geom.x;
+-			pbox.y      = (int)llround(vis_y) - pc->geom.y;
+-			pbox.width  = MAX(1, (int)llround(vis_w));
+-			pbox.height = MAX(1, (int)llround(vis_h));
+-			wlr_xdg_popup_unconstrain_from_box(pzd->popup, &pbox);
++		if (c->mon != m || c->isfullscreen || !client_surface(c)->mapped)
++			continue;
++		if (c == grabc && cursor_mode == CurMove && !canvas_panning) {
++			c->geom.x = (int)llround(canvas_x(m, cursor->x) - grabcx);
++			c->geom.y = (int)llround(canvas_y(m, cursor->y) - grabcy);
+ 		}
+-		m->zoom_popups_dirty = 0;
++		zoom_update_scene_client(c);
+ 	}
++	queue_pointer_refresh();
+ }
+ 
+ void
+@@ -6339,7 +6363,6 @@
+ 	m->zoom_target = s;
+ 	m->zoom_end_pan_x = px;
+ 	m->zoom_end_pan_y = py;
+-	m->zoom_popups_dirty = 1;
+ 	if (!animatezoom || m->asleep || !m->wlr_output->enabled) {
+ 		m->zoom_scale = s;
+ 		m->zoom_pan_x = px;
+@@ -6531,10 +6554,10 @@
+ 	if (selmon) {
+ 		double s = selmon->zoom_scale;
+ 		if (fabs(s) >= 1e-9) {
+-			double lx1 = (spawnregion_x1 - selmon->zoom_pan_x) / s;
+-			double ly1 = (spawnregion_y1 - selmon->zoom_pan_y) / s;
+-			double lx2 = (spawnregion_x2 - selmon->zoom_pan_x) / s;
+-			double ly2 = (spawnregion_y2 - selmon->zoom_pan_y) / s;
++			double lx1 = canvas_x(selmon, spawnregion_x1);
++			double ly1 = canvas_y(selmon, spawnregion_y1);
++			double lx2 = canvas_x(selmon, spawnregion_x2);
++			double ly2 = canvas_y(selmon, spawnregion_y2);
+ 			x = (int)MIN(lx1, lx2);
+ 			y = (int)MIN(ly1, ly2);
+ 			w = (int)fabs(lx2 - lx1);

@@ -1,0 +1,814 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 11 Dec 2026 22:13:45 -0400
+Subject: [PATCH 01/11] ipc: control socket, runtime palette, wallpaper and
+ window placement
+
+Adds src/ipc.h: a line-based control socket ($XDG_RUNTIME_DIR/lilith.$WAYLAND_DISPLAY.sock,
+exported as LILITH_SOCKET) that streams JSON state to shells and accepts commands (tags,
+focus by app id, canvas, placement of the window waiting for its spawn region, dpms,
+spawn, quit). The palette (src/palette.h) is read from $XDG_CONFIG_HOME/lilith/palette at
+startup and on 'reload-colors', and 'wallpaper PATH' swaps the canvas wallpaper, so theme
+changes need no compositor restart.
+---
+ Makefile      |   4 +-
+ src/ipc.h     | 649 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/lilith.c  |   7 +
+ src/palette.h |  54 +++++
+ 4 files changed, 712 insertions(+), 2 deletions(-)
+ create mode 100644 src/ipc.h
+ create mode 100644 src/palette.h
+
+diff --git a/Makefile b/Makefile
+index 268cc67..b5a21ca 100644
+--- a/Makefile
++++ b/Makefile
+@@ -19,7 +19,7 @@ LDLIBS    = `$(PKG_CONFIG) --libs $(PKGS)` $(WLR_LIBS) -lm $(LIBS)
+ all: lilith
+ lilith: lilith.o util.o
+ 	$(CC) lilith.o util.o $(LILITHCFLAGS) $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c client.h wallpaper.h bar.h stb_image.h config.h config.mk \
++lilith.o: lilith.c client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+@@ -57,7 +57,7 @@ dist: clean
+ 	cp -R LICENSE* Makefile config.h config \
+ 		config.mk protocols lilith.desktop \
+ 		lilith-$(VERSION)
+-	cp -R src/lilith.c src/client.h src/wallpaper.h src/bar.h src/stb_image.h src/util.c src/util.h lilith-$(VERSION)/src/
++	cp -R src/lilith.c src/client.h src/wallpaper.h src/bar.h src/ipc.h src/palette.h src/stb_image.h src/util.c src/util.h lilith-$(VERSION)/src/
+ 	tar -caf lilith-$(VERSION).tar.gz lilith-$(VERSION)
+ 
+ 	rm -rf lilith-$(VERSION)
+diff --git a/src/ipc.h b/src/ipc.h
+new file mode 100644
+index 0000000..a62589e
+--- /dev/null
++++ b/src/ipc.h
+@@ -0,0 +1,649 @@
++/* ipc.h - control socket for desktop shells and scripts.
++ *
++ * Socket: $XDG_RUNTIME_DIR/lilith.$WAYLAND_DISPLAY.sock, exported to children as
++ * LILITH_SOCKET. One request per line; each gets one reply line ("ok", "err <why>"
++ * or a JSON object), except "subscribe", which streams a JSON "state" object now and
++ * after every change, coalesced to one per event-loop pass. Requests:
++ *
++ *   subscribe | state             state stream / one state object
++ *   view N | toggleview N         tag N (1..TAGCOUNT; 0 = all tags)
++ *   tag N | toggletag N           move / toggle the focused window on tag N
++ *   focus APP_ID                  focus the first window with that app id, switching
++ *                                 tag and panning it into view; "err none" if absent
++ *   activewindow                  focused window: app id, title, on-screen box
++ *   place X Y W H                 geometry (layout coordinates) for the window waiting for
++ *                                 its spawn region, or else for the next window to map
++ *   close | fullscreen | center | home | zoomfit | zoomreset | zoom DELTA
++ *   bar show|hide|toggle          the built-in bar
++ *   dpms on|off|toggle            all outputs
++ *   spawn CMD                     /bin/sh -c CMD as a child of the compositor
++ *   reload-colors                 re-read the palette file and recolour the scene
++ *   wallpaper PATH | wallpaper none   canvas wallpaper (decoded once, follows zoom/pan)
++ *   quit                          end the session
++ *
++ * A client that cannot keep up (full socket buffer) is dropped; shells reconnect. */
++
++#include <errno.h>
++#include <stdarg.h>
++#include <strings.h>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#define IPC_LINE_MAX 4096
++
++typedef struct {
++	struct wl_list link;
++	int fd;
++	int subscribed;
++	struct wl_event_source *src;
++	size_t len;
++	char buf[IPC_LINE_MAX];
++} IpcClient;
++
++typedef struct {
++	char *s;
++	size_t len, cap;
++} IpcBuf;
++
++static int ipc_fd = -1;
++static char ipc_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
++static struct wl_event_source *ipc_src;
++static struct wl_event_source *ipc_idle;
++static struct wl_list ipc_clients;
++static int ipc_ready;
++
++static void bringintoview(Client *c);
++static void centerwindow(const Arg *arg);
++static void homecanvas(const Arg *arg);
++static void togglebar(const Arg *arg);
++static void zoom(const Arg *arg);
++static void zoomfit(const Arg *arg);
++static void zoomreset(const Arg *arg);
++static void palette_reload(void);
++static void wallpaper_set(const char *path);
++
++static void
++ipc_buf_add(IpcBuf *b, const char *s, size_t n)
++{
++	if (b->len + n + 1 > b->cap) {
++		size_t cap = b->cap ? b->cap : 1024;
++		char *p;
++		while (cap < b->len + n + 1)
++			cap *= 2;
++		if (!(p = realloc(b->s, cap)))
++			return;
++		b->s = p;
++		b->cap = cap;
++	}
++	memcpy(b->s + b->len, s, n);
++	b->len += n;
++	b->s[b->len] = '\0';
++}
++
++static void
++ipc_buf_printf(IpcBuf *b, const char *fmt, ...)
++{
++	char tmp[512];
++	int n;
++	va_list ap;
++
++	va_start(ap, fmt);
++	n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
++	va_end(ap);
++	if (n > 0)
++		ipc_buf_add(b, tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
++}
++
++static void
++ipc_buf_str(IpcBuf *b, const char *s)
++{
++	const unsigned char *p = (const unsigned char *)(s ? s : "");
++	char esc[8];
++
++	ipc_buf_add(b, "\"", 1);
++	for (; *p; p++) {
++		if (*p == '"' || *p == '\\') {
++			esc[0] = '\\';
++			esc[1] = (char)*p;
++			ipc_buf_add(b, esc, 2);
++		} else if (*p < 0x20) {
++			snprintf(esc, sizeof(esc), "\\u%04x", *p);
++			ipc_buf_add(b, esc, 6);
++		} else {
++			ipc_buf_add(b, (const char *)p, 1);
++		}
++	}
++	ipc_buf_add(b, "\"", 1);
++}
++
++/* On-screen box of a client, following canvas pan and zoom. */
++static void
++ipc_client_box(Client *c, struct wlr_box *box)
++{
++	int x = c->geom.x, y = c->geom.y;
++	double s = c->mon ? c->mon->zoom_scale : 1.0;
++
++	if (c->scene)
++		wlr_scene_node_coords(&c->scene->node, &x, &y);
++	box->x = x;
++	box->y = y;
++	box->width = (int)lround(c->geom.width * s);
++	box->height = (int)lround(c->geom.height * s);
++}
++
++static void
++ipc_client_json(IpcBuf *b, Client *c, Client *focused)
++{
++	struct wlr_box box;
++
++	ipc_client_box(c, &box);
++	ipc_buf_add(b, "{\"app_id\":", 10);
++	ipc_buf_str(b, client_get_appid(c));
++	ipc_buf_add(b, ",\"title\":", 9);
++	ipc_buf_str(b, client_get_title(c));
++	ipc_buf_printf(b, ",\"output\":");
++	ipc_buf_str(b, c->mon ? c->mon->wlr_output->name : "");
++	ipc_buf_printf(b, ",\"tags\":%" PRIu32 ",\"focused\":%s,\"urgent\":%s,\"fullscreen\":%s"
++			",\"x11\":%s,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
++			c->tags, c == focused ? "true" : "false", c->isurgent ? "true" : "false",
++			c->isfullscreen ? "true" : "false", client_is_x11(c) ? "true" : "false",
++			box.x, box.y, box.width, box.height);
++}
++
++static void
++ipc_state_json(IpcBuf *b)
++{
++	Monitor *m;
++	Client *c, *focused = selmon ? focustop(selmon) : NULL;
++	int first = 1;
++
++	ipc_buf_printf(b, "{\"event\":\"state\",\"tagcount\":%d,\"locked\":%s,\"outputs\":[",
++			TAGCOUNT, locked ? "true" : "false");
++	wl_list_for_each(m, &mons, link) {
++		uint32_t occ = 0, urg = 0;
++		wl_list_for_each(c, &clients, link) {
++			if (c->mon != m)
++				continue;
++			occ |= c->tags;
++			if (c->isurgent)
++				urg |= c->tags;
++		}
++		if (!first)
++			ipc_buf_add(b, ",", 1);
++		first = 0;
++		ipc_buf_add(b, "{\"name\":", 8);
++		ipc_buf_str(b, m->wlr_output->name);
++		ipc_buf_printf(b, ",\"focused\":%s,\"active\":%" PRIu32 ",\"occupied\":%" PRIu32
++				",\"urgent\":%" PRIu32 ",\"zoom\":%.3f,\"bar\":%s,\"asleep\":%s"
++				",\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
++				m == selmon ? "true" : "false", m->tagset[m->seltags], occ, urg,
++				m->zoom_scale, m->showbar ? "true" : "false", m->asleep ? "true" : "false",
++				m->m.x, m->m.y, m->m.width, m->m.height);
++	}
++	ipc_buf_add(b, "],\"clients\":[", 13);
++	first = 1;
++	wl_list_for_each(c, &clients, link) {
++		if (!client_surface(c)->mapped)
++			continue;
++		if (!first)
++			ipc_buf_add(b, ",", 1);
++		first = 0;
++		ipc_client_json(b, c, focused);
++	}
++	ipc_buf_add(b, "]}\n", 3);
++}
++
++static void
++ipc_client_free(IpcClient *cl)
++{
++	wl_list_remove(&cl->link);
++	if (cl->src)
++		wl_event_source_remove(cl->src);
++	close(cl->fd);
++	free(cl);
++}
++
++/* Non-blocking write of a whole line; a client whose buffer is full is dropped. */
++static int
++ipc_write(IpcClient *cl, const char *s, size_t n)
++{
++	while (n > 0) {
++		ssize_t w = send(cl->fd, s, n, MSG_NOSIGNAL | MSG_DONTWAIT);
++		if (w < 0 && errno == EINTR)
++			continue;
++		if (w <= 0)
++			return -1;
++		s += w;
++		n -= (size_t)w;
++	}
++	return 0;
++}
++
++static void
++ipc_flush_state(void *data)
++{
++	IpcClient *cl, *tmp;
++	IpcBuf b = {0};
++
++	ipc_idle = NULL;
++	ipc_state_json(&b);
++	if (b.s) {
++		wl_list_for_each_safe(cl, tmp, &ipc_clients, link)
++			if (cl->subscribed && ipc_write(cl, b.s, b.len) < 0)
++				ipc_client_free(cl);
++	}
++	free(b.s);
++}
++
++/* Called from printstatus(): many changes in one dispatch become one event. */
++static void
++ipc_notify(void)
++{
++	IpcClient *cl;
++	int any = 0;
++
++	if (!ipc_ready || ipc_idle)
++		return;
++	wl_list_for_each(cl, &ipc_clients, link)
++		any |= cl->subscribed;
++	if (any)
++		ipc_idle = wl_event_loop_add_idle(event_loop, ipc_flush_state, NULL);
++}
++
++static Client *
++ipc_find_appid(const char *id)
++{
++	Client *c;
++
++	wl_list_for_each(c, &clients, link)
++		if (client_surface(c)->mapped && !strcmp(client_get_appid(c), id))
++			return c;
++	wl_list_for_each(c, &clients, link)
++		if (client_surface(c)->mapped && !strcasecmp(client_get_appid(c), id))
++			return c;
++	return NULL;
++}
++
++static uint32_t
++ipc_tagmask(const char *arg, int *ok)
++{
++	char *end;
++	long n = strtol(arg, &end, 10);
++
++	*ok = end != arg && *end == '\0' && n >= 0 && n <= TAGCOUNT;
++	return n == 0 ? ~0u : 1u << (n - 1);
++}
++
++static void
++ipc_dpms(int mode)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link) {
++		struct wlr_output_state state = {0};
++		int on = mode < 0 ? m->asleep : mode;
++		m->gamma_lut_changed = 1;
++		wlr_output_state_set_enabled(&state, on);
++		wlr_output_commit_state(m->wlr_output, &state);
++		wlr_output_state_finish(&state);
++		m->asleep = !on;
++	}
++	updatemons(NULL, NULL);
++}
++
++/* Runs one request and writes its reply. Returns -1 when the client must go. */
++static int
++ipc_handle(IpcClient *cl, char *line)
++{
++	char *arg = strchr(line, ' ');
++	const char *reply = "ok\n";
++	char err[160];
++	int ok;
++	Arg a = {0};
++
++	if (arg)
++		*arg++ = '\0';
++	else
++		arg = line + strlen(line);
++
++	if (!strcmp(line, "subscribe")) {
++		cl->subscribed = 1;
++		ipc_notify();
++		return 0;
++	} else if (!strcmp(line, "state") || !strcmp(line, "activewindow")) {
++		IpcBuf b = {0};
++		int r;
++		if (!strcmp(line, "state")) {
++			ipc_state_json(&b);
++		} else {
++			Client *c = selmon ? focustop(selmon) : NULL;
++			if (!c)
++				return ipc_write(cl, "err none\n", 9);
++			ipc_client_json(&b, c, c);
++			ipc_buf_add(&b, "\n", 1);
++		}
++		r = b.s ? ipc_write(cl, b.s, b.len) : -1;
++		free(b.s);
++		return r;
++	} else if (!strcmp(line, "view") || !strcmp(line, "toggleview")
++			|| !strcmp(line, "tag") || !strcmp(line, "toggletag")) {
++		a.ui = ipc_tagmask(arg, &ok);
++		if (!ok)
++			reply = "err bad tag\n";
++		else if (line[0] == 'v')
++			view(&a);
++		else if (!strcmp(line, "toggleview"))
++			toggleview(&a);
++		else if (!strcmp(line, "tag"))
++			tag(&a);
++		else
++			toggletag(&a);
++	} else if (!strcmp(line, "focus")) {
++		Client *c = *arg ? ipc_find_appid(arg) : NULL;
++		if (!c) {
++			reply = "err none\n";
++		} else {
++			if (c->mon && !VISIBLEON(c, c->mon)) {
++				selmon = c->mon;
++				a.ui = c->tags;
++				view(&a);
++			}
++			focusclient(c, 1);
++			bringintoview(c);
++		}
++	} else if (!strcmp(line, "place")) {
++		int x, y, w, h;
++		if (sscanf(arg, "%d %d %d %d", &x, &y, &w, &h) != 4 || w < 10 || h < 10) {
++			reply = "err place X Y W H\n";
++		} else {
++			pending_spawn_geo = (struct wlr_box){ x, y, w, h };
++			has_pending_spawn_geo = 1;
++			if (waiting_geo_client) {
++				Client *c = waiting_geo_client;
++				if (selmon)
++					c->tags = selmon->tagset[selmon->seltags];
++				c->isfloating = 1;
++				resize(c, pending_spawn_geo, 0);
++				wlr_scene_node_set_enabled(&c->scene->node, 1);
++				waiting_geo_client = NULL;
++				has_pending_spawn_geo = 0;
++				spawnregion_active = 0;
++				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++				focusclient(c, 1);
++			}
++		}
++	} else if (!strcmp(line, "close")) {
++		killclient(&a);
++	} else if (!strcmp(line, "fullscreen")) {
++		togglefullscreen(&a);
++	} else if (!strcmp(line, "center")) {
++		centerwindow(&a);
++	} else if (!strcmp(line, "home")) {
++		homecanvas(&a);
++	} else if (!strcmp(line, "zoomfit")) {
++		zoomfit(&a);
++	} else if (!strcmp(line, "zoomreset")) {
++		zoomreset(&a);
++	} else if (!strcmp(line, "zoom")) {
++		a.f = strtof(arg, NULL);
++		if (a.f == 0.0f)
++			reply = "err bad delta\n";
++		else
++			zoom(&a);
++	} else if (!strcmp(line, "bar")) {
++		if (!selmon)
++			reply = "err no output\n";
++		else if (!strcmp(arg, "toggle") || (!strcmp(arg, "show") && !selmon->showbar)
++				|| (!strcmp(arg, "hide") && selmon->showbar))
++			togglebar(&a);
++	} else if (!strcmp(line, "dpms")) {
++		if (!strcmp(arg, "on"))
++			ipc_dpms(1);
++		else if (!strcmp(arg, "off"))
++			ipc_dpms(0);
++		else if (!strcmp(arg, "toggle"))
++			ipc_dpms(-1);
++		else
++			reply = "err on|off|toggle\n";
++	} else if (!strcmp(line, "spawn")) {
++		const char *argv[] = { "/bin/sh", "-c", arg, NULL };
++		if (!*arg) {
++			reply = "err empty\n";
++		} else {
++			a.v = argv;
++			spawn(&a);
++		}
++	} else if (!strcmp(line, "reload-colors")) {
++		palette_reload();
++	} else if (!strcmp(line, "wallpaper")) {
++		wallpaper_set(strcmp(arg, "none") ? arg : "");
++	} else if (!strcmp(line, "quit")) {
++		ipc_write(cl, reply, strlen(reply));
++		quit(&a);
++		return 0;
++	} else {
++		snprintf(err, sizeof(err), "err unknown request '%.100s'\n", line);
++		reply = err;
++	}
++	return ipc_write(cl, reply, strlen(reply));
++}
++
++static int
++ipc_readable(int fd, uint32_t mask, void *data)
++{
++	IpcClient *cl = data;
++	char *nl;
++	ssize_t r;
++
++	if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
++		ipc_client_free(cl);
++		return 0;
++	}
++	r = read(fd, cl->buf + cl->len, sizeof(cl->buf) - 1 - cl->len);
++	if (r < 0 && (errno == EAGAIN || errno == EINTR))
++		return 0;
++	if (r <= 0) {
++		ipc_client_free(cl);
++		return 0;
++	}
++	cl->len += (size_t)r;
++	cl->buf[cl->len] = '\0';
++	while ((nl = strchr(cl->buf, '\n'))) {
++		size_t used = (size_t)(nl - cl->buf) + 1;
++		*nl = '\0';
++		if (nl > cl->buf && nl[-1] == '\r')
++			nl[-1] = '\0';
++		if (cl->buf[0] && ipc_handle(cl, cl->buf) < 0) {
++			ipc_client_free(cl);
++			return 0;
++		}
++		memmove(cl->buf, cl->buf + used, cl->len - used + 1);
++		cl->len -= used;
++	}
++	if (cl->len >= sizeof(cl->buf) - 1)
++		ipc_client_free(cl);
++	return 0;
++}
++
++static int
++ipc_accept(int fd, uint32_t mask, void *data)
++{
++	IpcClient *cl;
++	int cfd = accept(fd, NULL, NULL);
++
++	if (cfd < 0)
++		return 0;
++	fcntl(cfd, F_SETFD, FD_CLOEXEC);
++	fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
++	if (!(cl = calloc(1, sizeof(*cl)))) {
++		close(cfd);
++		return 0;
++	}
++	cl->fd = cfd;
++	cl->src = wl_event_loop_add_fd(event_loop, cfd, WL_EVENT_READABLE, ipc_readable, cl);
++	wl_list_insert(&ipc_clients, &cl->link);
++	return 0;
++}
++
++/* After WAYLAND_DISPLAY is known; failure only costs the IPC, never the session. */
++static void
++ipc_init(void)
++{
++	struct sockaddr_un addr = { .sun_family = AF_UNIX };
++	const char *dir = getenv("XDG_RUNTIME_DIR"), *disp = getenv("WAYLAND_DISPLAY");
++
++	wl_list_init(&ipc_clients);
++	ipc_ready = 1;
++	if (!dir || !disp)
++		return;
++	if ((size_t)snprintf(ipc_path, sizeof(ipc_path), "%s/lilith.%s.sock", dir, disp) >= sizeof(ipc_path))
++		return;
++	if ((ipc_fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0)
++		return;
++	fcntl(ipc_fd, F_SETFD, FD_CLOEXEC);
++	fcntl(ipc_fd, F_SETFL, fcntl(ipc_fd, F_GETFL) | O_NONBLOCK);
++	memcpy(addr.sun_path, ipc_path, sizeof(addr.sun_path));
++	unlink(ipc_path);
++	if (bind(ipc_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(ipc_fd, 16) < 0) {
++		fprintf(stderr, "lilith: ipc: %s: %s\n", ipc_path, strerror(errno));
++		close(ipc_fd);
++		ipc_fd = -1;
++		return;
++	}
++	ipc_src = wl_event_loop_add_fd(event_loop, ipc_fd, WL_EVENT_READABLE, ipc_accept, NULL);
++	setenv("LILITH_SOCKET", ipc_path, 1);
++}
++
++static void
++ipc_cleanup(void)
++{
++	IpcClient *cl, *tmp;
++
++	if (!ipc_ready)
++		return;
++	ipc_ready = 0;
++	if (ipc_idle)
++		wl_event_source_remove(ipc_idle);
++	ipc_idle = NULL;
++	wl_list_for_each_safe(cl, tmp, &ipc_clients, link)
++		ipc_client_free(cl);
++	if (ipc_src)
++		wl_event_source_remove(ipc_src);
++	ipc_src = NULL;
++	if (ipc_fd >= 0) {
++		close(ipc_fd);
++		unlink(ipc_path);
++	}
++	ipc_fd = -1;
++}
++
++/* --- runtime palette (palette.h) --- */
++
++static void
++palette_load(void)
++{
++	char path[4096], line[256];
++	const char *env = getenv("LILITH_PALETTE"), *xdg = getenv("XDG_CONFIG_HOME");
++	FILE *f;
++	int i;
++
++	for (i = 0; i < PalCount; i++)
++		palette[i] = palette_defaults[i];
++	if (env && *env)
++		snprintf(path, sizeof(path), "%s", env);
++	else if (xdg && *xdg)
++		snprintf(path, sizeof(path), "%s/lilith/palette", xdg);
++	else
++		snprintf(path, sizeof(path), "%s/.config/lilith/palette", getenv("HOME") ? getenv("HOME") : "");
++	if (!(f = fopen(path, "r")))
++		return;
++	while (fgets(line, sizeof(line), f)) {
++		char *k = line, *v = strchr(line, '='), *e;
++		uint32_t rgba;
++		if (!v || line[0] == '#')
++			continue;
++		*v++ = '\0';
++		while (*k == ' ' || *k == '\t')
++			k++;
++		e = k + strlen(k);
++		while (e > k && (e[-1] == ' ' || e[-1] == '\t'))
++			e--;
++		*e = '\0';
++		while (*v == ' ' || *v == '\t')
++			v++;
++		v[strcspn(v, " \t\r\n")] = '\0';
++		if (!palette_parse_hex(v, &rgba))
++			continue;
++		for (i = 0; i < PalCount; i++)
++			if (!strcmp(k, palette_names[i]))
++				palette[i] = rgba;
++	}
++	fclose(f);
++}
++
++static void
++palette_reload(void)
++{
++	Monitor *m;
++	Client *c, *focused;
++
++	palette_load();
++	palette_apply();
++	if (!root_bg)
++		return;
++	wlr_scene_rect_set_color(root_bg, rootcolor);
++	wl_list_for_each(m, &mons, link) {
++		wlr_scene_rect_set_color(m->fullscreen_bg, fullscreen_bg);
++		if (m->wp_bg)
++			wlr_scene_rect_set_color(m->wp_bg, wallpaper_bgcolor);
++	}
++	focused = selmon ? focustop(selmon) : NULL;
++	wl_list_for_each(c, &clients, link) {
++		if (!c->inner_border[0])
++			continue;
++		if (c->isurgent)
++			client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
++		else if (c == focused)
++			client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
++		else
++			client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
++	}
++#if SPAWNREGION_STYLE == 2
++	{
++		int i;
++		for (i = 0; i < 8; i++)
++			if (spawnregion_border[i])
++				wlr_scene_rect_set_color(spawnregion_border[i], i < 4
++						? spawnregion_outer_border_color : spawnregion_inner_border_color);
++	}
++#endif
++	bar_draw_all();
++}
++
++/* --- runtime wallpaper (wallpaper.h) --- */
++
++static void
++wallpaper_set(const char *path)
++{
++	Monitor *m;
++	struct wlr_buffer *img = NULL, *old = wp_image;
++
++	if (path && *path && !(img = wp_load(path)))
++		return;
++	/* wallpaper_update() reads wp_image for its size, so swap it in first. */
++	wp_image = img;
++	wl_list_for_each(m, &mons, link) {
++		if (m->wp_img)
++			wlr_scene_node_destroy(&m->wp_img->node);
++		m->wp_img = NULL;
++		if (img && (m->wp_img = wlr_scene_buffer_create(wallpaper_layer, img)))
++			wlr_scene_buffer_set_filter_mode(m->wp_img, WLR_SCALE_FILTER_BILINEAR);
++		m->wp_valid = 0;
++		m->wp_warned = 0;
++		wallpaper_update(m);
++		wlr_output_schedule_frame(m->wlr_output);
++	}
++	if (old)
++		wlr_buffer_drop(old);
++}
+diff --git a/src/lilith.c b/src/lilith.c
+index 7f80322..f462e6b 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -645,6 +645,7 @@ static struct wlr_xwayland *xwayland;
+ #define SCROLL_UP 0x14b
+ #define SCROLL_DOWN 0x14c
+ 
++#include "palette.h"
+ #include "config.h"
+ 
+ #if SPAWNREGION_STYLE == 2
+@@ -665,6 +666,7 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
+ #include "client.h"
+ #include "wallpaper.h"
+ #include "bar.h"
++#include "ipc.h"
+ 
+ void
+ applybounds(Client *c, struct wlr_box *bbox)
+@@ -1002,6 +1004,7 @@ checkidleinhibitor(struct wlr_surface *exclude)
+ void
+ cleanup(void)
+ {
++	ipc_cleanup();
+ 	cleanuplisteners();
+ 	bar_cleanup();
+ #ifdef XWAYLAND
+@@ -3266,6 +3269,7 @@ printstatus(void)
+ 	}
+ 	fflush(stdout);
+ 	bar_draw_all();
++	ipc_notify();
+ }
+ 
+ void
+@@ -3397,6 +3401,7 @@ run(char *startup_cmd)
+ 	if (!socket)
+ 		die("startup: display_add_socket_auto");
+ 	setenv("WAYLAND_DISPLAY", socket, 1);
++	ipc_init();
+ 
+ 	if (!wlr_backend_start(backend))
+ 		die("startup: backend_start");
+@@ -3549,6 +3554,8 @@ setup(void)
+ 		sigaction(sig[i], &sa, NULL);
+ 
+ 	wlr_log_init(log_level, NULL);
++	palette_load();
++	palette_apply();
+ 
+ 	dpy = wl_display_create();
+ 	event_loop = wl_display_get_event_loop(dpy);
+diff --git a/src/palette.h b/src/palette.h
+new file mode 100644
+index 0000000..3e58746
+--- /dev/null
++++ b/src/palette.h
+@@ -0,0 +1,54 @@
++/* palette.h - runtime colour palette.
++ *
++ * Included before config.h. The config declares the palette slots (enum Pal*,
++ * palette_names[], palette_defaults[]) and palette_apply(), which copies palette[]
++ * into every colour the compositor draws with. palette_reload() (ipc.h) reads
++ * $LILITH_PALETTE, else $XDG_CONFIG_HOME/lilith/palette, made of lines
++ *
++ *     name = #rrggbb        or  #rrggbbaa  or  0xrrggbbaa
++ *
++ * re-applies it and recolours the live scene, so a theme change needs no restart.
++ * Unknown names and malformed lines are ignored; missing names keep their default. */
++
++#define PALETTE_MAX 32
++
++static uint32_t palette[PALETTE_MAX];
++
++/* 0xRRGGBBAA into the float[4] RGBA layout wlroots expects. */
++static void
++palette_set(float dst[4], uint32_t rgba)
++{
++	dst[0] = (float)((rgba >> 24) & 0xff) / 255.0f;
++	dst[1] = (float)((rgba >> 16) & 0xff) / 255.0f;
++	dst[2] = (float)((rgba >> 8) & 0xff) / 255.0f;
++	dst[3] = (float)(rgba & 0xff) / 255.0f;
++}
++
++/* Same colour with another alpha (0-255). */
++static uint32_t
++palette_alpha(uint32_t rgba, uint32_t alpha)
++{
++	return (rgba & 0xffffff00u) | (alpha & 0xffu);
++}
++
++/* Parses "#rrggbb", "#rrggbbaa" or "0xrrggbbaa"; returns 0 on failure. */
++static int
++palette_parse_hex(const char *s, uint32_t *out)
++{
++	char *end;
++	unsigned long v;
++	size_t n;
++
++	if (s[0] == '#')
++		s++;
++	else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
++		s += 2;
++	n = strspn(s, "0123456789abcdefABCDEF");
++	if (n != 6 && n != 8)
++		return 0;
++	v = strtoul(s, &end, 16);
++	if (end != s + n)
++		return 0;
++	*out = n == 6 ? (uint32_t)((v << 8) | 0xffu) : (uint32_t)v;
++	return 1;
++}
+-- 
+2.56.1
+

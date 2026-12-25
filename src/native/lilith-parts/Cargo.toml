@@ -1,0 +1,18 @@
+[package]
+name = "lilith-parts"
+version = "0.1.0"
+description = "The one static library of Lilith's Rust parts: two would each bring their own std"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "lilith_parts"
+crate-type = ["staticlib"]
+
+[dependencies]
+black-hole = { path = "../black-hole" }
+limb = { path = "../limb" }
+real-wall = { path = "../real-wall" }
+spatial = { path = "../spatial" }

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Wed, 23 Dec 2026 12:00:00 -0400
+Subject: [PATCH] drm: leave a disabled cursor plane out of the commit
+
+With the cursor hidden every commit disabled its plane again. The kernel counts a plane without a CRTC as
+done only when the worker of the commit gets to it, after the event of the frame went out. A compositor
+that answers that event at once was refused with EBUSY and had to draw the frame a second time. Said once,
+and again with every modeset, which may follow another DRM master. No change of the ABI.
+---
+diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
+index 037c3c2..04a7a24 100644
+--- a/backend/drm/atomic.c
++++ b/backend/drm/atomic.c
+@@ -312,6 +312,7 @@ void drm_atomic_connector_apply_commit(struct wlr_drm_connector_state *state) {
+ 		crtc->mode_id = 0; // don't try to delete previous master's blobs
+ 	}
+ 	crtc->own_mode_id = true;
++	crtc->cursor_off = !state->active || !drm_connector_is_cursor_visible(conn);
+ 	commit_blob(drm, &crtc->mode_id, state->mode_id);
+ 	commit_blob(drm, &crtc->gamma_lut, state->gamma_lut);
+ 
+@@ -470,7 +471,11 @@ static void atomic_connector_add(struct atomic *atom,
+ 					atomic_add(atom, crtc->cursor->id,
+ 						crtc->cursor->props.hotspot_y, conn->cursor_hotspot_y);
+ 				}
+-			} else {
++			} else if (modeset || !crtc->cursor_off) {
++				// A plane without a CRTC has no page-flip of its own: the kernel
++				// calls it done only after it has sent the event of the frame.
++				// Disabling it again in every commit makes a prompt next one
++				// fail with EBUSY. A modeset may follow another DRM master.
+ 				plane_disable(atom, crtc->cursor);
+ 			}
+ 		}
+diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
+index 9409b7b..fc0b5a7 100644
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -74,6 +74,7 @@ struct wlr_drm_crtc {
+ 	bool own_mode_id;
+ 	uint32_t mode_id;
+ 	uint32_t gamma_lut;
++	bool cursor_off; // our last commit left the cursor plane disabled
+ 
+ 	// Legacy only
+ 	int legacy_gamma_size;

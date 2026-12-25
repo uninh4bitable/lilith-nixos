@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 04:40:00 -0400
+Subject: [PATCH] lifetimes: what outlives a window, and an output
+
+Three ways to lose the whole session. A window that keeps the session awake hides, and any window opens: its
+surface still pointed to a scene that was gone. A client takes the decoration from its window, hides it and shows
+it again: the decoration was gone. Super+. while no output is on. And when a client died, its decoration was
+unlinked from a window that had been freed before it.
+
+A hidden window with an idle inhibitor kept the session awake for ever. It no longer counts.
+
+When an output went away, windows of another one moved, or its own ended outside every screen: a window moves
+only with its own output now. When none is left, as with one monitor that sleeps or is unplugged, the windows
+were piled up in the middle once it was back. They keep their place in what was in view, also if another monitor
+comes instead, and the focus stays where it was.
+---
+diff -ruN a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -198,6 +198,7 @@
+ 	int was_vis;
+ 	struct wlr_scene_tree *open_tree;
+ 	struct wlr_box early_region;
++	bool adrift; /* no output is left: geom counts from the middle of what was in view */
+ 	uint64_t mapped_serial;
+ 	uint64_t id; /* chronos.h; 0 while not on the canvas */
+ 	uint32_t group; /* nexus.h; 0 for none */
+@@ -1405,8 +1406,9 @@
+ 	wl_list_for_each(inhibitor, &idle_inhibit_mgr->inhibitors, link) {
+ 		struct wlr_surface *surface = wlr_surface_get_root_surface(inhibitor->surface);
+ 		struct wlr_scene_tree *tree = surface->data;
+-		if (exclude != surface && (bypass_surface_visibility || (!tree
+-				|| wlr_scene_node_coords(&tree->node, &unused_lx, &unused_ly)))) {
++		/* No tree: one without a role counts, one that is not mapped (any more) does not. */
++		if (exclude != surface && (bypass_surface_visibility || (!tree ? !surface->role
++				: wlr_scene_node_coords(&tree->node, &unused_lx, &unused_ly)))) {
+ 			inhibited = 1;
+ 			break;
+ 		}
+@@ -1569,20 +1571,29 @@
+ #endif
+ }
+ 
++/* The middle of what an output shows. Of all of it: when one comes back, its bar has not taken its strip yet. */
++static void
++view_middle(Monitor *m, int *x, int *y)
++{
++	*x = (int)llround((m->m.x + m->m.width / 2.0 - m->zoom_pan_x) / m->zoom_scale);
++	*y = (int)llround((m->m.y + m->m.height / 2.0 - m->zoom_pan_y) / m->zoom_scale);
++}
++
+ void
+ closemon(Monitor *m)
+ {
+ 	Client *c;
+-	int i = 0, nmons = wl_list_length(&mons);
+-	if (!nmons) {
+-		selmon = NULL;
+-	} else if (m == selmon) {
+-		do
+-			selmon = wl_container_of(mons.next, selmon, link);
+-		while (!selmon->wlr_output->enabled && i++ < nmons);
++	Monitor *o;
++	int x, y;
+ 
+-		if (!selmon->wlr_output->enabled)
+-			selmon = NULL;
++	if (m == selmon) {
++		selmon = NULL;
++		wl_list_for_each(o, &mons, link) {
++			if (o->wlr_output->enabled) {
++				selmon = o;
++				break;
++			}
++		}
+ 	}
+ 
+ 	if (special_top() && special_top()->mon == m) {
+@@ -1591,11 +1602,21 @@
+ 		special_layout(selmon);
+ 	}
+ 	wl_list_for_each(c, &clients, link) {
+-		if (c->isfloating && c->geom.x > m->m.width)
+-			resize(c, (struct wlr_box){.x = c->geom.x - m->w.width, .y = c->geom.y,
+-					.width = c->geom.width, .height = c->geom.height}, 0);
+-		if (c->mon == m)
++		if (c->mon != m)
++			continue;
++		if (selmon) {
+ 			nexus_setmon(c, selmon, c->tags);
++		} else {
++			/* No output is left. It keeps its place in the view for the next one (updatemons). */
++			struct wlr_box box = *canvas_box(c);
++
++			setmon(c, NULL, 0);
++			view_middle(m, &x, &y);
++			box.x -= x;
++			box.y -= y;
++			*(c->isfullscreen ? &c->prev : &c->geom) = box;
++			c->adrift = true;
++		}
+ 	}
+ 	focusclient(focustop(selmon), 1);
+ 	printstatus();
+@@ -1728,6 +1749,7 @@
+ {
+ 	Popup *p = wl_container_of(listener, p, destroy);
+ 
++	p->popup->base->surface->data = NULL;
+ 	wl_list_remove(&p->commit.link);
+ 	wl_list_remove(&p->reposition.link);
+ 	wl_list_remove(&p->destroy.link);
+@@ -2420,6 +2442,7 @@
+ {
+ 	Client *c = wl_container_of(listener, c, destroy_decoration);
+ 
++	c->decoration = NULL;
+ 	wl_list_remove(&c->destroy_decoration.link);
+ 	wl_list_remove(&c->set_decoration_mode.link);
+ }
+@@ -2452,6 +2475,7 @@
+ 	wl_list_remove(&l->surface_commit.link);
+ 	wlr_scene_node_destroy(&l->scene->node);
+ 	wlr_scene_node_destroy(&l->popups->node);
++	l->layer_surface->surface->data = NULL;
+ 	free(l);
+ }
+ 
+@@ -2484,6 +2508,7 @@
+ 	struct wlr_session_lock_surface_v1 *surface, *lock_surface = m->lock_surface;
+ 
+ 	m->lock_surface = NULL;
++	lock_surface->surface->data = NULL;
+ 	wl_list_remove(&m->destroy_lock_surface.link);
+ 
+ 	if (lock_surface->surface != seat->keyboard_state.focused_surface)
+@@ -2522,6 +2547,9 @@
+ 		wl_list_remove(&c->map.link);
+ 		wl_list_remove(&c->unmap.link);
+ 		wl_list_remove(&c->maximize.link);
++		/* When its client goes away, the window is destroyed before its decoration. */
++		if (c->decoration)
++			destroydecoration(&c->destroy_decoration, NULL);
+ 	}
+ 	free(c);
+ }
+@@ -2696,7 +2724,8 @@
+ focusmon(const Arg *arg)
+ {
+ 	int i = 0, nmons = wl_list_length(&mons);
+-	if (nmons) {
++	/* None while every output is off. */
++	if (nmons && selmon) {
+ 		do
+ 			selmon = dirtomon(arg->i);
+ 		while (!selmon->wlr_output->enabled && i++ < nmons);
+@@ -6011,6 +6040,7 @@
+ {
+ 	Client *c = wl_container_of(listener, c, unmap);
+ 	c->inertia = c->evict = 0;
++	c->adrift = false;
+ 	/* A window unmapped before its first placement was never placed: no push on a later map. */
+ 	if (c->spawn == 1)
+ 		c->spawn = 2;
+@@ -6058,6 +6088,9 @@
+ 	wl_list_remove(&c->output_sample.link);
+ 	wl_list_remove(&c->output_sample_destroy.link);
+ 	wlr_scene_node_destroy(&c->scene->node);
++	/* The surface can outlive its tree, and so can its idle inhibitor. */
++	client_surface(c)->data = NULL;
++	checkidleinhibitor(NULL);
+ 	printstatus();
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+ }
+@@ -6119,6 +6152,18 @@
+ 		config_head = wlr_output_configuration_head_v1_create(config, m->wlr_output);
+ 
+ 		wlr_output_layout_get_box(output_layout, m->wlr_output, &m->w);
++		if (m->m.width && (m->w.x != m->m.x || m->w.y != m->m.y)) {
++			/* The output has another place in the layout: its windows go with it. */
++			wl_list_for_each(c, &clients, link) {
++				struct wlr_box *box = c->isfullscreen ? &c->prev : &c->geom;
++
++				if (c->mon != m)
++					continue;
++				box->x += m->w.x - m->m.x;
++				box->y += m->w.y - m->m.y;
++			}
++			tether_loosen();
++		}
+ 		camera_layout(m, m->w);
+ 		wlr_scene_output_set_position(m->scene_output, m->m.x, m->m.y);
+ 		bar_mon_layout(m);
+@@ -6150,11 +6195,36 @@
+ 	if (special_top())
+ 		special_layout(special_top()->mon ? special_top()->mon : selmon);
+ 	if (selmon && selmon->wlr_output->enabled) {
++		Client *front = NULL;
++		int x, y;
++
++		/* Each one that comes back takes the focus: the last one that had it is to keep it. */
++		wl_list_for_each(c, &fstack, flink) {
++			if (c->adrift) {
++				front = c;
++				break;
++			}
++		}
++		view_middle(selmon, &x, &y);
+ 		wl_list_for_each(c, &clients, link) {
+-			if (!c->mon && client_surface(c)->mapped)
++			struct wlr_box box = *canvas_box(c);
++
++			if (c->mon || !client_surface(c)->mapped)
++				continue;
++			if (!c->adrift) {
+ 				nexus_setmon(c, selmon, c->tags);
++				continue;
++			}
++			c->adrift = false;
++			setmon(c, selmon, c->tags);
++			box.x += x;
++			box.y += y;
++			if (c->isfullscreen)
++				c->prev = box;
++			else
++				resize(c, box, 0);
+ 		}
+-		focusclient(focustop(selmon), 1);
++		focusclient(front && VISIBLEON(front, selmon) ? front : focustop(selmon), 1);
+ 		if (selmon->lock_surface) {
+ 			client_notify_enter(selmon->lock_surface->surface,
+ 					wlr_seat_get_keyboard(seat));

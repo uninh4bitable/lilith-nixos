@@ -1,0 +1,1684 @@
+Birthday Parasite: a living 24 px cursor, drawn from indexed sprites.
+
+cursor_flesh.h holds the sprites and the metamorphosis between any two
+forms. cursor_theme.h owns the clock, the grabs and the client requests.
+Client artwork, hidden cursors, output scale, damage and the hardware
+plane stay with wlroots. Other themes keep the previous path.
+
+--- a/src/cursor_flesh.h
++++ b/src/cursor_flesh.h
+@@ -0,0 +1,506 @@
++/* Birthday Parasite: sprites and metamorphosis. Plain C over static storage,
++ * without wlroots, so tests/parasite/flesh.c can build this file alone.
++ *
++ * native/birthday-parasite writes the two inputs. The pack holds 4 bit sprites
++ * on a 24 px grid. The inks are nine colours, so a palette change never
++ * touches a sprite. */
++#define FLESH_N 24
++#define FLESH_ROOM 48 /* any form fits around a hotspot in the middle */
++#define FLESH_INKS 9
++#define FLESH_CELLS (FLESH_N * FLESH_N)
++#define FLESH_STEPS 10 /* ticks until the new form is at rest: 417 ms at 24 fps */
++#define FLESH_FULL 256 /* density at which matter shows */
++
++enum { FleshNone, FleshEdge, FleshTar, FleshRoot, FleshVein, FleshBlood, FleshLit, FleshGlint, FleshBone };
++
++struct flesh_shape {
++	char name[28];
++	uint8_t hx, hy;
++	uint16_t frames;
++	uint32_t first; /* in the order table */
++	uint32_t unused;
++};
++
++static struct {
++	const uint8_t *data;
++	size_t size;
++	const struct flesh_shape *shapes;
++	const uint16_t *order;
++	const uint8_t *sprites;
++	uint32_t count;
++	uint64_t pattern[4][64]; /* of these sprites, and of those they replaced */
++	uint32_t ink[FLESH_INKS];
++	bool moves;
++} flesh;
++
++/* Matter in transit: drops of a thick fluid. Coordinates are in the room. */
++static struct {
++	uint16_t from[FLESH_CELLS], to[FLESH_CELLS];
++	uint16_t w0[FLESH_CELLS], w1[FLESH_CELLS]; /* weight that keeps thin limbs whole */
++	uint8_t goal[FLESH_ROOM * FLESH_ROOM];
++	uint16_t string[4]; /* drops that stay tied to the body */
++	int count, step;
++	float x0, y0, x1, y1; /* centres of mass */
++	float twist;
++} melt;
++static uint8_t flesh_room[FLESH_ROOM * FLESH_ROOM];
++
++/* Label colours by first appearance: the same drawing gives the same hash in
++ * every palette. More colours than a sprite can hold mean foreign artwork. */
++static uint64_t
++flesh_hash(uint32_t (*at)(const void *, int, int), const void *image)
++{
++	uint32_t seen[FLESH_INKS];
++	uint64_t hash = 0xcbf29ce484222325u;
++	int x, y, i, n = 0;
++
++	for (y = 0; y < FLESH_N; y++) {
++		for (x = 0; x < FLESH_N; x++) {
++			uint32_t c = at(image, x, y);
++			for (i = 0; i < n && seen[i] != c; i++)
++				;
++			if (i == n) {
++				if (n == FLESH_INKS)
++					return 0;
++				seen[n++] = c;
++			}
++			hash = (hash ^ (uint64_t)i) * 0x100000001b3u;
++		}
++	}
++	return n > 2 ? hash : 0;
++}
++
++static uint32_t
++flesh_nibble(const void *sprite, int x, int y)
++{
++	int i = y * FLESH_N + x;
++	return ((const uint8_t *)sprite)[i / 2] >> (i % 2 * 4) & 15;
++}
++
++static const uint8_t *
++flesh_sprite(const struct flesh_shape *shape, unsigned frame)
++{
++	return flesh.sprites + flesh.order[shape->first + frame % shape->frames] * (FLESH_CELLS / 2);
++}
++
++/* Take ownership of a mapped pack, or refuse it and change nothing. */
++static bool
++flesh_open(const uint8_t *data, size_t size)
++{
++	uint32_t head[4], i;
++	const struct flesh_shape *shapes = (const void *)(data + 16);
++	const uint16_t *order;
++	size_t need;
++
++	if (size < 16)
++		return false;
++	memcpy(head, data, 16);
++	if (memcmp(data, "MPK5", 4) || !head[1] || head[1] > 64 || head[2] > 65536 || head[3] > 65536)
++		return false;
++	need = 16 + head[1] * sizeof(*shapes) + head[2] * 2 + (size_t)head[3] * (FLESH_CELLS / 2);
++	if (size != need)
++		return false;
++	order = (const void *)(shapes + head[1]);
++	for (i = 0; i < head[1]; i++) {
++		if (shapes[i].name[27] || !shapes[i].frames || shapes[i].hx >= FLESH_N || shapes[i].hy >= FLESH_N
++				|| (uint64_t)shapes[i].first + shapes[i].frames > head[2])
++			return false;
++	}
++	for (i = 0; i < head[2]; i++) {
++		if (order[i] >= head[3])
++			return false;
++	}
++	/* Reading every sprite now also keeps page faults out of the animation. */
++	for (i = 0; i < head[3] * (FLESH_CELLS / 2); i++) {
++		uint8_t pair = ((const uint8_t *)(order + head[2]))[i];
++		if ((pair & 15) >= FLESH_INKS || pair >> 4 >= FLESH_INKS)
++			return false;
++	}
++	/* Every version lists the same shapes in the same order. */
++	memmove(flesh.pattern[1], flesh.pattern[0], sizeof(flesh.pattern) - sizeof(flesh.pattern[0]));
++	flesh.data = data;
++	flesh.size = size;
++	flesh.shapes = shapes;
++	flesh.count = head[1];
++	flesh.order = order;
++	flesh.sprites = (const uint8_t *)(order + head[2]);
++	for (i = 0; i < flesh.count; i++)
++		flesh.pattern[0][i] = flesh_hash(flesh_nibble, flesh_sprite(&shapes[i], 0));
++	return true;
++}
++
++static const struct flesh_shape *
++flesh_find(const char *name)
++{
++	uint32_t i;
++
++	if (!strcmp(name, "dnd-ask"))
++		name = "help";
++	else if (!strcmp(name, "all-resize"))
++		name = "move";
++	for (i = 0; i < flesh.count; i++) {
++		if (!strcmp(flesh.shapes[i].name, name))
++			return &flesh.shapes[i];
++	}
++	return NULL;
++}
++
++static const struct flesh_shape *
++flesh_recognise(uint64_t hash)
++{
++	uint32_t i, past;
++
++	for (past = 0; hash && past < 4; past++) {
++		for (i = 0; i < flesh.count; i++) {
++			if (flesh.pattern[past][i] == hash)
++				return &flesh.shapes[i];
++		}
++	}
++	return NULL;
++}
++
++/* Put a sprite into the room with its hotspot in the middle. */
++static void
++flesh_place(uint8_t *room, const struct flesh_shape *shape, unsigned frame)
++{
++	const uint8_t *sprite = flesh_sprite(shape, frame);
++	int x, y;
++
++	memset(room, 0, FLESH_ROOM * FLESH_ROOM);
++	for (y = 0; y < FLESH_N; y++) {
++		for (x = 0; x < FLESH_N; x++)
++			room[(y + FLESH_ROOM / 2 - shape->hy) * FLESH_ROOM + x + FLESH_ROOM / 2 - shape->hx]
++					= (uint8_t)flesh_nibble(sprite, x, y);
++	}
++}
++
++static int
++flesh_axis(uint16_t cell, int vertical)
++{
++	return vertical ? cell / FLESH_ROOM : cell % FLESH_ROOM;
++}
++
++static void
++flesh_sort(uint16_t *v, int n, int vertical)
++{
++	static uint16_t tmp[FLESH_CELLS];
++	int at[FLESH_ROOM + 1] = {0}, i;
++
++	for (i = 0; i < n; i++)
++		at[flesh_axis(v[i], vertical) + 1]++;
++	for (i = 0; i < FLESH_ROOM; i++)
++		at[i + 1] += at[i];
++	memcpy(tmp, v, (size_t)n * sizeof(*v));
++	for (i = 0; i < n; i++)
++		v[at[flesh_axis(tmp[i], vertical)]++] = tmp[i];
++}
++
++/* Halve both crowds along their longer side until every cell has a partner.
++ * Neighbours stay neighbours, which is what makes it flow. */
++static void
++flesh_pair(uint16_t *a, uint16_t *b, int n)
++{
++	int lo[2] = {FLESH_ROOM, FLESH_ROOM}, hi[2] = {0, 0}, i, k, v, vertical;
++
++	if (n < 2)
++		return;
++	for (i = 0; i < 2 * n; i++) {
++		for (k = 0; k < 2; k++) {
++			v = flesh_axis(i < n ? a[i] : b[i - n], k);
++			lo[k] = v < lo[k] ? v : lo[k];
++			hi[k] = v > hi[k] ? v : hi[k];
++		}
++	}
++	vertical = hi[1] - lo[1] > hi[0] - lo[0];
++	flesh_sort(a, n, vertical);
++	flesh_sort(b, n, vertical);
++	flesh_pair(a, b, n / 2);
++	flesh_pair(a + n / 2, b + n / 2, n - n / 2);
++}
++
++static int
++flesh_gather(const uint8_t *room, uint16_t *out, float *cx, float *cy)
++{
++	int i, n = 0;
++
++	*cx = *cy = FLESH_ROOM / 2;
++	for (i = 0; i < FLESH_ROOM * FLESH_ROOM && n < FLESH_CELLS; i++) {
++		if (room[i] > FleshEdge)
++			out[n++] = (uint16_t)i;
++	}
++	if (n) {
++		float x = 0, y = 0;
++		for (i = 0; i < n; i++) {
++			x += (float)(out[i] % FLESH_ROOM);
++			y += (float)(out[i] / FLESH_ROOM);
++		}
++		*cx = x / (float)n;
++		*cy = y / (float)n;
++	} else {
++		/* Nothing of ours on screen: grow out of the point itself. */
++		out[n++] = FLESH_ROOM / 2 * FLESH_ROOM + FLESH_ROOM / 2;
++	}
++	return n;
++}
++
++/* A drop spread over 5x5 cells: (1 - d2 / 6.76)^2, 32 in the middle. Placed on
++ * quarters of a cell, so slow matter creeps instead of jumping. */
++static uint8_t flesh_drop[4][4][5][5];
++
++static void
++flesh_drops(void)
++{
++	int fx, fy, x, y;
++
++	for (fy = 0; fy < 4; fy++) {
++		for (fx = 0; fx < 4; fx++) {
++			for (y = 0; y < 5; y++) {
++				for (x = 0; x < 5; x++) {
++					float dx = (float)(x - 2) - (float)fx / 4 + 0.375f, dy = (float)(y - 2) - (float)fy / 4 + 0.375f;
++					float k = 1 - (dx * dx + dy * dy) / 6.76f;
++					flesh_drop[fy][fx][y][x] = k > 0 ? (uint8_t)(32 * k * k + 0.5f) : 0;
++				}
++			}
++		}
++	}
++}
++
++/* Weight of each resting drop, 256 = 1, so that its own cell just fills. */
++static void
++flesh_weigh(const uint16_t *cells, uint16_t *room, int n)
++{
++	static uint16_t sum[FLESH_ROOM * FLESH_ROOM];
++	int i, x, y;
++
++	memset(sum, 0, sizeof(sum));
++	for (i = 0; i < n; i++) {
++		if (i && cells[i] == cells[i - 1])
++			continue;
++		for (y = 0; y < 5; y++) {
++			for (x = 0; x < 5; x++)
++				sum[cells[i] + (y - 2) * FLESH_ROOM + x - 2] = (uint16_t)(sum[cells[i] + (y - 2) * FLESH_ROOM + x - 2]
++						+ flesh_drop[1][1][y][x] * 4);
++		}
++	}
++	for (i = 0; i < n; i++) {
++		int w = FLESH_FULL * 272 / (sum[cells[i]] ? sum[cells[i]] : 1);
++		room[cells[i]] = (uint16_t)(w < 190 ? 190 : w > 640 ? 640 : w);
++	}
++}
++/* Start from whatever the room shows, be it a finished form or another
++ * metamorphosis half way, and head for the frame due on arrival. */
++static void
++flesh_melt(const struct flesh_shape *to, unsigned arrival)
++{
++	uint16_t a[FLESH_CELLS], b[FLESH_CELLS];
++	static uint16_t weight[2][FLESH_ROOM * FLESH_ROOM];
++	int i, k, na, nb, n;
++
++	if (!flesh_drop[1][1][2][2])
++		flesh_drops();
++	flesh_place(melt.goal, to, arrival);
++	na = flesh_gather(flesh_room, a, &melt.x0, &melt.y0);
++	nb = flesh_gather(melt.goal, b, &melt.x1, &melt.y1);
++	flesh_weigh(a, weight[0], na);
++	flesh_weigh(b, weight[1], nb);
++	n = na > nb ? na : nb;
++	for (i = 0; i < n; i++) {
++		melt.from[i] = a[i * na / n];
++		melt.to[i] = b[i * nb / n];
++	}
++	flesh_pair(melt.from, melt.to, n);
++	/* Matter which one side has in excess lies several drops deep there. */
++	for (i = 0; i < n; i++) {
++		melt.w0[i] = (uint16_t)((weight[0][melt.from[i]] * na + n - 1) / n);
++		melt.w1[i] = (uint16_t)((weight[1][melt.to[i]] * nb + n - 1) / n);
++	}
++	/* The ends of the old limbs, one per quadrant. */
++	for (k = 0; k < 4; k++) {
++		float far = -1;
++		melt.string[k] = 0;
++		for (i = 0; i < n; i++) {
++			float x = (float)(melt.from[i] % FLESH_ROOM) - melt.x0, y = (float)(melt.from[i] / FLESH_ROOM) - melt.y0;
++			if ((x > 0) == (k & 1) && (y > 0) == (k >> 1) && x * x + y * y > far) {
++				far = x * x + y * y;
++				melt.string[k] = (uint16_t)i;
++			}
++		}
++	}
++	/* Stirred the other way each time. */
++	melt.twist = melt.twist > 0 ? -0.55f : 0.55f;
++	melt.count = n;
++	melt.step = 0;
++}
++
++static int
++flesh_around(const uint8_t *g, int i, bool corners)
++{
++	int n = (g[i - 1] > FleshEdge) + (g[i + 1] > FleshEdge)
++			+ (g[i - FLESH_ROOM] > FleshEdge) + (g[i + FLESH_ROOM] > FleshEdge);
++	if (corners)
++		n += (g[i - FLESH_ROOM - 1] > FleshEdge) + (g[i - FLESH_ROOM + 1] > FleshEdge)
++				+ (g[i + FLESH_ROOM - 1] > FleshEdge) + (g[i + FLESH_ROOM + 1] > FleshEdge);
++	return n;
++}
++
++/* Where drop i is at time t. It clings, lets go, swings past its place and
++ * comes back. The point forms first and the far limbs follow late. */
++static float
++flesh_at(int i, float t, float *x, float *y)
++{
++	const int mid = FLESH_ROOM / 2;
++	int fx = melt.from[i] % FLESH_ROOM, fy = melt.from[i] / FLESH_ROOM;
++	int tx = melt.to[i] % FLESH_ROOM, ty = melt.to[i] / FLESH_ROOM;
++	float lag = (float)(abs(tx - mid) + abs(ty - mid)) / 34, u, p, knot, dx, dy;
++
++	lag = lag > 1 ? 1 : lag;
++	u = (t - 0.28f * lag) / (0.5f + 0.1f * lag);
++	u = u < 0 ? 0 : u;
++	p = u < 1 ? u * u * (3 - 2 * u) : 1;
++	knot = 4 * p * (1 - p) * (lag < 0.2f ? 5 * lag : 1);
++	if (u > 1 && u < 2)
++		p += 1.6f * lag * (u - 1) * (2 - u) * (2 - u);
++	*x = (float)fx + (float)(tx - fx) * p;
++	*y = (float)fy + (float)(ty - fy) * p;
++	/* Half way everything is drawn into the core and stirred by it. */
++	dx = melt.x0 + (melt.x1 - melt.x0) * t - *x;
++	dy = melt.y0 + (melt.y1 - melt.y0) * t - *y;
++	*x += knot * (0.42f * dx - melt.twist * dy);
++	*y += knot * (0.42f * dy + melt.twist * dx);
++	/* It lands like jelly: wide and flat, then long and thin. */
++	if (t > 0.55f) {
++		float jelly = 0.34f * (1 - t) * sinf(14 * (t - 0.55f));
++		*x += jelly * (*x - (float)mid);
++		*y -= jelly * (*y - (float)mid);
++	}
++	return p > 1 ? 1 : p;
++}
++
++/* One tick. Returns false once the form is complete; the room is then stale
++ * and the caller goes back to sprites. */
++static bool
++flesh_flow(void)
++{
++	static uint16_t sum[FLESH_ROOM * FLESH_ROOM];
++	static uint8_t deep[FLESH_ROOM * FLESH_ROOM];
++	const int mid = FLESH_ROOM / 2;
++	float t, x, y;
++	int i, k, n, cx, cy;
++
++	if (++melt.step >= FLESH_STEPS)
++		return false;
++	t = (float)melt.step / FLESH_STEPS;
++	memset(sum, 0, sizeof(sum));
++	for (i = 0; i < melt.count; i++) {
++		float p = flesh_at(i, t, &x, &y);
++		int w = melt.w0[i] + (int)((float)(melt.w1[i] - melt.w0[i]) * p) + (int)(220 * p * (1 - p));
++		int qx = (int)(x * 4 + 1.5f), qy = (int)(y * 4 + 1.5f);
++		uint16_t *at;
++		const uint8_t (*drop)[5];
++
++		cx = qx >> 2;
++		cy = qy >> 2;
++		if (cx < 4 || cy < 4 || cx > FLESH_ROOM - 5 || cy > FLESH_ROOM - 5)
++			continue;
++		drop = flesh_drop[qy & 3][qx & 3];
++		at = sum + (cy - 2) * FLESH_ROOM + cx - 2;
++		for (k = 0; k < 5; k++, at += FLESH_ROOM) {
++			for (n = 0; n < 5; n++)
++				at[n] = (uint16_t)(at[n] + drop[k][n] * w / 64);
++		}
++	}
++	/* What is left behind hangs on by a string of slime until it snaps. */
++	for (k = 0; k < 4 && t < 0.75f; k++) {
++		float p = flesh_at(melt.string[k], t, &x, &y);
++		float gx = melt.x0 + (melt.x1 - melt.x0) * t, gy = melt.y0 + (melt.y1 - melt.y0) * t;
++		if (p > 0.95f)
++			continue;
++		for (i = 0; i <= 24; i++) {
++			float u = (float)i / 24;
++			cx = (int)(x + (gx - x) * u + 0.5f);
++			cy = (int)(y + (gy - y) * u + 2 * u * (1 - u) + 0.5f);
++			if (cx > 3 && cy > 3 && cx < FLESH_ROOM - 4 && cy < FLESH_ROOM - 4 && sum[cy * FLESH_ROOM + cx] < FLESH_FULL)
++				sum[cy * FLESH_ROOM + cx] = FLESH_FULL;
++		}
++	}
++	/* Whatever the body does, the tool around the point is ready early. */
++	for (cy = mid - 9; cy <= mid + 9 && t > 0.55f; cy++) {
++		for (cx = mid - 9; cx <= mid + 9; cx++) {
++			i = cy * FLESH_ROOM + cx;
++			if (melt.goal[i] > FleshEdge)
++				sum[i] = FLESH_FULL;
++		}
++	}
++	for (i = 0; i < FLESH_ROOM * FLESH_ROOM; i++)
++		flesh_room[i] = sum[i] >= FLESH_FULL ? FleshTar : 0;
++	/* Drop spray, then count how deep each cell lies: 1 skin, 2 wall, 3 lumen. */
++	memcpy(deep, flesh_room, sizeof(deep));
++	for (i = FLESH_ROOM + 1; i < FLESH_ROOM * (FLESH_ROOM - 1) - 1; i++) {
++		if (deep[i] && !flesh_around(deep, i, true))
++			flesh_room[i] = 0;
++	}
++	for (i = FLESH_ROOM + 1; i < FLESH_ROOM * (FLESH_ROOM - 1) - 1; i++)
++		deep[i] = !flesh_room[i] ? 0 : flesh_around(flesh_room, i, false) < 4 ? 1 : 3;
++	for (i = FLESH_ROOM + 1; i < FLESH_ROOM * (FLESH_ROOM - 1) - 1; i++) {
++		if (deep[i] == 3 && (deep[i - 1] == 1 || deep[i + 1] == 1 || deep[i - FLESH_ROOM] == 1 || deep[i + FLESH_ROOM] == 1))
++			deep[i] = 2;
++	}
++	for (i = FLESH_ROOM + 1; i < FLESH_ROOM * (FLESH_ROOM - 1) - 1; i++) {
++		/* A fold of black oil runs from the point to the ends. */
++		int dx = i % FLESH_ROOM - mid, dy = i / FLESH_ROOM - mid;
++		float fold = sqrtf((float)(dx * dx + dy * dy)) - 26 * t;
++		bool lit = !flesh_room[i - 1] || !flesh_room[i - FLESH_ROOM];
++
++		if (!deep[i]) {
++			flesh_room[i] = 0;
++			continue;
++		}
++		/* Arrived: the sprite's own surface takes over. */
++		if (t > 0.65f && melt.goal[i] > FleshEdge && (deep[i] > 1 || (abs(dx) < 10 && abs(dy) < 10))) {
++			flesh_room[i] = melt.goal[i];
++			continue;
++		}
++		if (deep[i] == 1)
++			flesh_room[i] = fabsf(fold) < 2 && (deep[i - 1] == 2 || deep[i + 1] == 2 || deep[i - FLESH_ROOM] == 2
++					|| deep[i + FLESH_ROOM] == 2) ? FleshGlint : lit ? FleshLit : FleshBlood;
++		else if (deep[i] == 2)
++			flesh_room[i] = fabsf(fold) < 3 ? FleshBlood : (i % FLESH_ROOM + i / FLESH_ROOM) & 1 ? FleshVein : FleshRoot;
++		else
++			flesh_room[i] = FleshTar;
++	}
++	memcpy(deep, flesh_room, sizeof(deep));
++	for (i = FLESH_ROOM + 1; i < FLESH_ROOM * (FLESH_ROOM - 1) - 1; i++) {
++		if (!deep[i] && flesh_around(deep, i, false))
++			flesh_room[i] = FleshEdge;
++	}
++	/* The place that clicks is marked in every frame. */
++	i = mid * FLESH_ROOM + mid;
++	flesh_room[i] = FleshBone;
++	for (k = 0; k < 4; k++) {
++		int j = i + (k == 0) - (k == 1) + (k == 2) * FLESH_ROOM - (k == 3) * FLESH_ROOM;
++		if (!flesh_room[j])
++			flesh_room[j] = FleshEdge;
++	}
++	return true;
++}
++
++/* Colour the room, or a sprite when shape is set, k device pixels per cell.
++ * The stride counts pixels. */
++static void
++flesh_paint(uint32_t *out, int stride, const struct flesh_shape *shape, unsigned frame, int k)
++{
++	const uint8_t *sprite = shape ? flesh_sprite(shape, frame) : NULL;
++	int n = shape ? FLESH_N : FLESH_ROOM, x, y, i;
++
++	for (y = 0; y < n; y++) {
++		uint32_t *row = out + y * k * stride;
++		for (x = 0; x < n; x++) {
++			uint32_t ink = sprite ? flesh_nibble(sprite, x, y) : flesh_room[y * n + x];
++			uint32_t c = ink < FLESH_INKS ? flesh.ink[ink] : 0;
++			for (i = 0; i < k; i++)
++				row[x * k + i] = c;
++		}
++		for (i = 1; i < k; i++)
++			memcpy(row + i * stride, row, (size_t)(n * k) * sizeof(*row));
++	}
++}
+--- a/src/cursor_theme.h
++++ b/src/cursor_theme.h
+@@ -0,0 +1,753 @@
++#include <limits.h>
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <wlr/interfaces/wlr_output.h>
++#include "cursor_flesh.h"
++
++/* The client theme includes legacy aliases which wlroots would decode
++ * separately. Both views switch in a single symlink rename. */
++#define PARASITE_VIEW "Birthday-Parasite/lilith"
++#define PARASITE_FPS 24
++#define PARASITE_SETTLE_MS 40 /* a client may still be changing its mind */
++#define PARASITE_SLEEP_MS 90000 /* without any input, like the shell's ambience */
++
++static uint64_t lilith_monotonic_ms(void);
++
++/* A surface some client has used as its cursor, for as long as it exists. */
++typedef struct {
++	struct wlr_surface *surface;
++	struct wlr_buffer *held;
++	uint64_t drawing; /* what it shows, 0 for foreign artwork */
++	struct wl_listener commit, destroy;
++} CursorSurface;
++
++/* What the focused client or the desktop asked for. A NULL name means the
++ * client's surface, and no surface a hidden cursor. All names are string
++ * literals or wlroots' static cursor-shape table. */
++static struct {
++	const char *name;
++	CursorSurface *client;
++	int hx, hy;
++	struct wl_event_source *settle;
++	bool settling; /* the image is still on its way */
++	const char *grip; /* a grab of the compositor's covers it meanwhile */
++} cursor_want;
++
++/* What Lilith draws itself. Without a shape, wlroots owns the image. */
++typedef struct {
++	struct wlr_buffer base;
++	uint32_t *pixels;
++	int side;
++} CursorBuffer;
++static struct {
++	const struct flesh_shape *shape;
++	unsigned frame;
++	bool melting, ticking;
++	const uint8_t *shown;
++	const void *image; /* the form wlroots holds a picture of */
++	Monitor *mon;
++	float scale;
++	CursorBuffer *buf[2][2]; /* sprite or room, front and back */
++	int flip;
++	struct wl_event_source *clock;
++	uint64_t started, ticks, last_input;
++	unsigned long born, drawn, late; /* born: forms with none to grow out of */
++} parasite;
++
++/* Images for the cursor plane, written by the CPU. No texture and no render
++ * pass, so the creature never wakes the GPU. One is on screen, one queued,
++ * one is wlroots' front buffer and one is free. */
++struct cursor_plane {
++	struct wlr_allocator *allocator;
++	int side;
++	bool refused;
++	struct {
++		struct wlr_buffer *buffer;
++		uint8_t *map;
++		size_t size;
++		int fd, stride, offset;
++	} image[4];
++};
++
++static void
++cursor_buffer_destroy(struct wlr_buffer *base)
++{
++	CursorBuffer *b = wl_container_of(base, b, base);
++	free(b->pixels);
++	free(b);
++}
++
++static bool
++cursor_buffer_begin(struct wlr_buffer *base, uint32_t flags, void **data, uint32_t *format, size_t *stride)
++{
++	CursorBuffer *b = wl_container_of(base, b, base);
++	if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE)
++		return false;
++	*data = b->pixels;
++	*format = DRM_FORMAT_ARGB8888;
++	*stride = (size_t)b->side * sizeof(*b->pixels);
++	return true;
++}
++
++static void
++cursor_buffer_end(struct wlr_buffer *base)
++{
++}
++
++static const struct wlr_buffer_impl cursor_buffer_impl = {
++	.destroy = cursor_buffer_destroy,
++	.begin_data_ptr_access = cursor_buffer_begin,
++	.end_data_ptr_access = cursor_buffer_end,
++};
++
++/* The back buffer of a pair. Allocated once per size, then reused. */
++static CursorBuffer *
++cursor_buffer(int room, int side)
++{
++	CursorBuffer **slot = &parasite.buf[room][parasite.flip ^= 1], *b = *slot;
++
++	if (b && b->side == side)
++		return b;
++	if (b)
++		wlr_buffer_drop(&b->base);
++	b = *slot = ecalloc(1, sizeof(*b));
++	b->pixels = ecalloc((size_t)side * (size_t)side, sizeof(*b->pixels));
++	b->side = side;
++	wlr_buffer_init(&b->base, &cursor_buffer_impl, side, side);
++	return b;
++}
++
++static float
++cursor_scale(void)
++{
++	Monitor *m = xytomon(cursor->x, cursor->y);
++	return m && m->wlr_output->scale > 0 ? m->wlr_output->scale : 1;
++}
++
++static void
++cursor_plane_drop(Monitor *m)
++{
++	struct cursor_plane *p;
++	size_t i, k;
++
++	for (k = 0; k < LENGTH(m->cursor_plane); k++) {
++		p = m->cursor_plane[k];
++		for (i = 0; p && i < LENGTH(p->image); i++) {
++			if (p->image[i].map)
++				munmap(p->image[i].map, p->image[i].size);
++			if (p->image[i].buffer)
++				wlr_buffer_drop(p->image[i].buffer);
++		}
++		free(p);
++		m->cursor_plane[k] = NULL;
++	}
++}
++
++/* Linear buffers of the size wlroots chose for this plane. Any refusal is
++ * remembered, and wlroots goes on drawing the cursor by itself. */
++static struct cursor_plane *
++cursor_plane_get(Monitor *m, int room)
++{
++	struct wlr_output *output = m->wlr_output;
++	int side = output->cursor_swapchain ? output->cursor_swapchain->width : 0;
++	uint64_t linear = DRM_FORMAT_MOD_LINEAR;
++	const struct wlr_drm_format format = {.format = DRM_FORMAT_ARGB8888, .len = 1, .capacity = 1, .modifiers = &linear};
++	const struct wlr_drm_format_set *formats = NULL;
++	struct cursor_plane *p = m->cursor_plane[room];
++	size_t i;
++
++	if (p && p->side == side && p->allocator == output->allocator)
++		return p->refused ? NULL : p;
++	if (p)
++		cursor_plane_drop(m);
++	p = m->cursor_plane[room] = ecalloc(1, sizeof(*p));
++	p->allocator = output->allocator;
++	p->side = side;
++	p->refused = true;
++	if (!side || output->cursor_swapchain->height != side || output->transform != WL_OUTPUT_TRANSFORM_NORMAL
++			|| !(output->allocator->buffer_caps & WLR_BUFFER_CAP_DMABUF))
++		return NULL;
++	if (output->impl->get_cursor_formats
++			&& (!(formats = output->impl->get_cursor_formats(output, output->allocator->buffer_caps))
++				|| !wlr_drm_format_set_has(formats, DRM_FORMAT_ARGB8888, linear)))
++		return NULL;
++	for (i = 0; i < LENGTH(p->image); i++) {
++		struct wlr_dmabuf_attributes dmabuf;
++		void *map;
++		if (!(p->image[i].buffer = wlr_allocator_create_buffer(output->allocator, side, side, &format))
++				|| !wlr_buffer_get_dmabuf(p->image[i].buffer, &dmabuf) || dmabuf.n_planes != 1)
++			return NULL;
++		p->image[i].fd = dmabuf.fd[0];
++		p->image[i].stride = (int)(dmabuf.stride[0] / sizeof(uint32_t));
++		p->image[i].offset = (int)dmabuf.offset[0];
++		p->image[i].size = dmabuf.offset[0] + (size_t)dmabuf.stride[0] * (size_t)side;
++		map = mmap(NULL, p->image[i].size, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf.fd[0], 0);
++		if (map == MAP_FAILED)
++			return NULL;
++		p->image[i].map = map;
++	}
++	p->refused = false;
++	return p;
++}
++
++static bool
++cursor_plane_sync(int fd, uint64_t flags)
++{
++	struct dma_buf_sync sync = {.flags = flags | DMA_BUF_SYNC_WRITE};
++	int r;
++
++	while ((r = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) < 0 && (errno == EINTR || errno == EAGAIN))
++		;
++	return r == 0;
++}
++
++/* The next frame of a form whose geometry wlroots already knows. */
++static bool
++cursor_plane_draw(Monitor *m, const struct flesh_shape *shape, int k)
++{
++	struct wlr_output *output = m->wlr_output;
++	struct cursor_plane *p = cursor_plane_get(m, !shape);
++	uint32_t *px;
++	size_t i;
++
++	if (!p || (shape ? FLESH_N : FLESH_ROOM) * k > p->side)
++		return false;
++	for (i = 0; i < LENGTH(p->image) && p->image[i].buffer->n_locks; i++)
++		;
++	if (i == LENGTH(p->image) || !cursor_plane_sync(p->image[i].fd, DMA_BUF_SYNC_START))
++		return false;
++	px = (uint32_t *)(void *)(p->image[i].map + p->image[i].offset);
++	memset(px, 0, p->image[i].size - (size_t)p->image[i].offset);
++	flesh_paint(px, p->image[i].stride, shape, parasite.frame, k);
++	if (!cursor_plane_sync(p->image[i].fd, DMA_BUF_SYNC_END)
++			|| !output->impl->set_cursor(output, p->image[i].buffer,
++				output->hardware_cursor->hotspot_x, output->hardware_cursor->hotspot_y))
++		return false;
++	wlr_output_update_needs_frame(output);
++	wlr_buffer_unlock(output->cursor_front_buffer);
++	output->cursor_front_buffer = wlr_buffer_lock(p->image[i].buffer);
++	return true;
++}
++
++/* Screen capture and outputs without the plane get their cursor from wlroots. */
++static bool
++cursor_planes_draw(const struct flesh_shape *shape, int k)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link) {
++		struct wlr_output *output = m->wlr_output;
++		if (!output->enabled)
++			continue;
++		if (!output->hardware_cursor || output->software_cursor_locks > 0)
++			return false;
++		if (output->hardware_cursor->visible && !cursor_plane_draw(m, shape, k))
++			return false;
++	}
++	return true;
++}
++
++/* Put the current frame on screen. wlroots gets a picture of every new form,
++ * with its hotspot, and keeps damage, position and the software fallback.
++ * Cells are whole device pixels at any scale. */
++static void
++cursor_draw(void)
++{
++	const struct flesh_shape *shape = parasite.melting ? NULL : parasite.shape;
++	const void *image = shape ? (const void *)shape : flesh_room;
++	int k = MAX(1, (int)lroundf(parasite.scale * (float)cursor_mgr->size / FLESH_N));
++	int side = (shape ? FLESH_N : FLESH_ROOM) * k;
++	int hx = shape ? shape->hx : FLESH_ROOM / 2, hy = shape ? shape->hy : FLESH_ROOM / 2;
++	const uint8_t *sprite = shape ? flesh_sprite(shape, parasite.frame) : NULL;
++	CursorBuffer *b;
++
++	/* Equal neighbours share a sprite: then there is nothing to present. */
++	if (image == parasite.image && sprite && sprite == parasite.shown)
++		return;
++	parasite.shown = sprite;
++	parasite.drawn++;
++	if (image == parasite.image && cursor_planes_draw(shape, k))
++		return;
++	parasite.image = image;
++	b = cursor_buffer(!shape, side);
++	flesh_paint(b->pixels, side, shape, parasite.frame, k);
++	wlr_cursor_set_buffer(cursor, &b->base, (int)((float)(hx * k + k / 2) / parasite.scale),
++			(int)((float)(hy * k + k / 2) / parasite.scale), parasite.scale);
++}
++
++/* Everything that must hold for another frame to be worth a wakeup. */
++static bool
++cursor_alive(void)
++{
++	Monitor *m;
++
++	return parasite.shape && flesh.moves && animations
++			&& lilith_monotonic_ms() - parasite.last_input < PARASITE_SLEEP_MS
++			&& !(active_constraint && active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED)
++			&& (!session || session->active)
++			&& (m = xytomon(cursor->x, cursor->y)) && !m->asleep && m->wlr_output->enabled
++			&& !m->async_hint; /* a cursor frame cannot tear, it would hold the game back */
++}
++
++static void
++cursor_stop(void)
++{
++	if (parasite.ticking)
++		wl_event_source_timer_update(parasite.clock, 0);
++	parasite.ticking = false;
++}
++
++/* Deadlines come from the start of the run: 24 fps without drift. */
++static void
++cursor_schedule(void)
++{
++	uint64_t now = lilith_monotonic_ms(), due = parasite.started + (parasite.ticks + 1) * 1000 / PARASITE_FPS;
++
++	if (due + 1000 / PARASITE_FPS < now) {
++		parasite.late += (unsigned long)((now - due) * PARASITE_FPS / 1000);
++		parasite.started = now;
++		parasite.ticks = 0;
++		due = now + 1000 / PARASITE_FPS;
++	}
++	parasite.ticks++;
++	parasite.ticking = wl_event_source_timer_update(parasite.clock, due > now ? (int)(due - now) : 1) == 0;
++}
++
++static int
++cursor_tick(void *unused)
++{
++	parasite.ticking = false;
++	if (!cursor_alive()) {
++		if (parasite.melting) {
++			parasite.melting = false;
++			cursor_draw();
++		}
++		return 0;
++	}
++	parasite.frame = (parasite.frame + 1) % parasite.shape->frames;
++	if (parasite.melting)
++		parasite.melting = flesh_flow();
++	cursor_draw();
++	cursor_schedule();
++	return 0;
++}
++
++/* Called on every input event. Costs one clock read while the clock runs. */
++static void
++cursor_awake(void)
++{
++	Monitor *m;
++
++	parasite.last_input = lilith_monotonic_ms();
++	if (!parasite.shape)
++		return;
++	if (parasite.mon != (m = xytomon(cursor->x, cursor->y)) || parasite.scale != cursor_scale()) {
++		parasite.mon = m;
++		parasite.scale = cursor_scale();
++		parasite.image = NULL;
++		cursor_draw();
++	}
++	if (parasite.ticking || !cursor_alive())
++		return;
++	if (!parasite.clock && !(parasite.clock = wl_event_loop_add_timer(event_loop, cursor_tick, NULL)))
++		return;
++	parasite.started = parasite.last_input;
++	parasite.ticks = 0;
++	cursor_schedule();
++}
++
++/* Game Mode: no transition, no timer, one still image. */
++static void
++cursor_freeze(void)
++{
++	cursor_stop();
++	parasite.melting = false;
++	parasite.frame = 0;
++	parasite.image = NULL;
++	if (parasite.shape)
++		cursor_draw();
++}
++
++static void
++cursor_show(const char *name)
++{
++	const struct flesh_shape *old = parasite.shape, *shape = flesh.data ? flesh_find(name) : NULL;
++
++	if (!shape) {
++		cursor_stop();
++		parasite.shape = NULL;
++		wlr_cursor_set_xcursor(cursor, cursor_mgr, name);
++		return;
++	}
++	if (shape == old)
++		return;
++	/* Function first: the new hotspot applies with this very image. */
++	parasite.shape = shape;
++	parasite.mon = xytomon(cursor->x, cursor->y);
++	parasite.scale = cursor_scale();
++	parasite.image = NULL;
++	if (cursor_alive()) {
++		/* The room already holds an interrupted metamorphosis. */
++		if (!old) {
++			memset(flesh_room, 0, sizeof(flesh_room));
++			parasite.born++;
++		} else if (!parasite.melting) {
++			flesh_place(flesh_room, old, parasite.frame);
++		}
++		parasite.frame = 0;
++		flesh_melt(shape, FLESH_STEPS - 1);
++		parasite.melting = flesh_flow();
++	} else {
++		parasite.melting = false;
++		parasite.frame = 0;
++	}
++	cursor_draw();
++	cursor_awake();
++}
++
++static uint32_t
++cursor_pixel(const void *image, int x, int y)
++{
++	const CursorBuffer *b = image;
++	int k = b->side / FLESH_N;
++	return b->pixels[(y * k + k / 2) * b->side + x * k + k / 2];
++}
++
++/* Toolkits that draw their own pointer load it from this same theme. The
++ * drawing identifies itself, in any palette, so those clients get the live
++ * form too. Anything else is the client's own artwork and stays untouched. */
++static const struct flesh_shape *
++cursor_adoptable(void)
++{
++	CursorSurface *c = cursor_want.client;
++	const struct flesh_shape *shape;
++	int side = (int)cursor_mgr->size / FLESH_N;
++
++	if (!flesh.data || !c || !side || c->surface->current.width != (int)cursor_mgr->size
++			|| c->surface->current.height != c->surface->current.width)
++		return NULL;
++	shape = flesh_recognise(c->drawing);
++	return shape && shape->hx == cursor_want.hx / side && shape->hy == cursor_want.hy / side ? shape : NULL;
++}
++
++static void
++cursor_apply(void)
++{
++	const struct flesh_shape *shape;
++	struct timespec now;
++	Monitor *m;
++
++	if (cursor_want.settling)
++		wl_event_source_timer_update(cursor_want.settle, 0);
++	cursor_want.settling = false;
++	if (cursor_want.grip) {
++		cursor_show(cursor_want.grip);
++	} else if (cursor_want.name) {
++		cursor_show(cursor_want.name);
++	} else if ((shape = cursor_adoptable())) {
++		cursor_show(shape->name);
++		/* The surface is not shown, but its client may wait for either. */
++		if ((m = xytomon(cursor->x, cursor->y)))
++			wlr_surface_send_enter(cursor_want.client->surface, m->wlr_output);
++		clock_gettime(CLOCK_MONOTONIC, &now);
++		wlr_surface_send_frame_done(cursor_want.client->surface, &now);
++	} else {
++		cursor_stop();
++		parasite.shape = NULL;
++		wlr_cursor_set_surface(cursor, cursor_want.client ? cursor_want.client->surface : NULL,
++				cursor_want.hx, cursor_want.hy);
++	}
++}
++
++/* Identify each image when it arrives. wlroots writes an image of the same
++ * size into the texture it has, and then keeps naming the first buffer as the
++ * source. X11 programs would be judged by the cursor before. Holding the
++ * buffer makes wlroots start a new one instead. */
++static void
++cursor_surface_read(CursorSurface *c)
++{
++	struct wlr_client_buffer *b = c->surface->buffer;
++	CursorBuffer view = {0};
++	void *data;
++	uint32_t format;
++	size_t stride;
++	int side = b ? b->base.width : 0;
++
++	if (b && &b->base == c->held)
++		return;
++	wlr_buffer_unlock(c->held);
++	c->held = b ? wlr_buffer_lock(&b->base) : NULL;
++	c->drawing = 0;
++	if (!flesh.data || !side || side % FLESH_N || side > 4 * FLESH_N || b->base.height != side || !b->source
++			|| !wlr_buffer_begin_data_ptr_access(b->source, WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &format, &stride))
++		return;
++	if (format == DRM_FORMAT_ARGB8888 && stride == (size_t)side * 4) {
++		view.pixels = data;
++		view.side = side;
++		c->drawing = flesh_hash(cursor_pixel, &view);
++	}
++	wlr_buffer_end_data_ptr_access(b->source);
++}
++
++static void
++cursor_surface_commit(struct wl_listener *listener, void *data)
++{
++	CursorSurface *c = wl_container_of(listener, c, commit);
++
++	cursor_surface_read(c);
++	/* wlroots follows the surfaces it shows; only a change of owner matters. */
++	if (c == cursor_want.client && !cursor_want.grip && (parasite.shape || cursor_adoptable()))
++		cursor_apply();
++}
++
++static void
++cursor_surface_destroy(struct wl_listener *listener, void *data)
++{
++	CursorSurface *c = wl_container_of(listener, c, destroy);
++
++	wl_list_remove(&c->commit.link);
++	wl_list_remove(&c->destroy.link);
++	wlr_buffer_unlock(c->held);
++	if (c == cursor_want.client) {
++		cursor_want.client = NULL;
++		cursor_apply();
++	}
++	free(c);
++}
++
++static CursorSurface *
++cursor_surface(struct wlr_surface *surface)
++{
++	struct wl_listener *known = wl_signal_get(&surface->events.commit, cursor_surface_commit);
++	CursorSurface *c;
++
++	if (known)
++		return wl_container_of(known, c, commit);
++	c = ecalloc(1, sizeof(*c));
++	c->surface = surface;
++	LISTEN(&surface->events.commit, &c->commit, cursor_surface_commit);
++	LISTEN(&surface->events.destroy, &c->destroy, cursor_surface_destroy);
++	cursor_surface_read(c);
++	return c;
++}
++
++static void
++cursor_named(const char *name)
++{
++	if (name && cursor_want.name && !strcmp(name, cursor_want.name))
++		return;
++	cursor_want.client = NULL;
++	cursor_want.name = name;
++	cursor_apply();
++}
++
++static int
++cursor_settled(void *data)
++{
++	cursor_apply();
++	return 0;
++}
++
++/* A client surface, or NULL for a hidden cursor. Xwayland and older toolkits
++ * name the new hotspot first and commit its image right after. In between, the
++ * surface matches no form. Others hide the cursor for a moment as the pointer
++ * enters. Keep the creature meanwhile, or the next form would have nothing to
++ * grow out of. Repeated requests do not extend the wait. */
++static void
++cursor_client(struct wlr_surface *surface, int hx, int hy)
++{
++	cursor_want.client = surface ? cursor_surface(surface) : NULL;
++	cursor_want.name = NULL;
++	cursor_want.hx = hx;
++	cursor_want.hy = hy;
++	if (parasite.shape && !cursor_want.grip && !cursor_adoptable()
++			&& (cursor_want.settle || (cursor_want.settle = wl_event_loop_add_timer(event_loop, cursor_settled, NULL)))) {
++		if (!cursor_want.settling)
++			cursor_want.settling = wl_event_source_timer_update(cursor_want.settle, PARASITE_SETTLE_MS) == 0;
++		if (cursor_want.settling)
++			return;
++	}
++	cursor_apply();
++}
++
++/* Cover the client's cursor during a grab, then give it back. */
++static void
++cursor_grip(const char *name)
++{
++	if (name == cursor_want.grip)
++		return;
++	cursor_want.grip = name;
++	cursor_apply();
++}
++
++/* A drag of the client's: the claw holds until a target takes a copy. */
++static void
++cursor_drag(void)
++{
++	struct wlr_data_source *source = seat->drag ? seat->drag->source : NULL;
++
++	if (!seat->drag || seat->drag->grab_type != WLR_DRAG_GRAB_KEYBOARD_POINTER)
++		return;
++	cursor_grip(source && source->accepted
++			&& source->current_dnd_action == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY ? "copy" : "grabbing");
++}
++
++static void
++cursor_drag_end(struct wl_listener *listener, void *data)
++{
++	wl_list_remove(&listener->link);
++	free(listener);
++	cursor_grip(NULL);
++	queue_pointer_refresh();
++}
++
++/* Map a file of the published theme. Renames replace it, nobody truncates it.
++ * With an identity, only a file other than the last one is mapped. */
++static const void *
++cursor_map(const char *file, size_t *size, struct stat *last)
++{
++	const char *base = getenv("XDG_DATA_HOME"), *tail = "";
++	char path[PATH_MAX];
++	struct stat st;
++	void *data = MAP_FAILED;
++	int fd;
++
++	if (!base || *base != '/') {
++		base = getenv("HOME");
++		tail = "/.local/share";
++	}
++	if (!base || snprintf(path, sizeof(path), "%s%s/icons/" PARASITE_VIEW "/%s", base, tail, file) >= (int)sizeof(path)
++			|| (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
++		return NULL;
++	if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < 1 << 22
++			&& !(last && last->st_ino == st.st_ino && last->st_dev == st.st_dev)) {
++		*size = (size_t)st.st_size;
++		data = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0);
++		if (last && data != MAP_FAILED)
++			*last = st;
++	}
++	close(fd);
++	return data == MAP_FAILED ? NULL : data;
++}
++
++/* A palette change reads 44 bytes. The sprites are only replaced by another
++ * version of the generator, and then the creature starts over. */
++static bool
++cursor_load(void)
++{
++	static struct stat pack;
++	const uint8_t *old = flesh.data;
++	size_t size = 0, old_size = flesh.size;
++	char name[sizeof(parasite.shape->name)] = "";
++	const void *data;
++	bool ok = false;
++
++	if ((data = cursor_map("inks", &size, NULL))) {
++		uint32_t words[2 + FLESH_INKS];
++		if (size == sizeof(words)) {
++			memcpy(words, data, size);
++			if (!memcmp(words, "MPI5", 4)) {
++				flesh.moves = words[1] & 1;
++				memcpy(flesh.ink, words + 2, sizeof(flesh.ink));
++				ok = true;
++			}
++		}
++		munmap((void *)data, size);
++	}
++	if (ok && (data = cursor_map("pack", &size, &pack))) {
++		if (parasite.shape)
++			memcpy(name, parasite.shape->name, sizeof(name));
++		if (!flesh_open(data, size)) {
++			munmap((void *)data, size);
++		} else if (old) {
++			parasite.shape = *name ? flesh_find(name) : NULL;
++			parasite.melting = false;
++			parasite.shown = NULL;
++			parasite.frame = 0;
++			munmap((void *)old, old_size);
++		}
++	}
++	return ok && flesh.data;
++}
++
++static const char *
++cursor_theme(void)
++{
++	const char *theme = getenv("XCURSOR_THEME");
++
++	if (!theme || strcmp(theme, "Birthday-Parasite"))
++		return theme;
++	if (!cursor_load())
++		wlr_log(WLR_ERROR, "Birthday Parasite: no sprites, using still cursors");
++	return PARASITE_VIEW;
++}
++
++static void
++cursor_finish(void)
++{
++	int i;
++
++	cursor_want.client = NULL;
++	if (cursor_want.settle)
++		wl_event_source_remove(cursor_want.settle);
++	cursor_want.settle = NULL;
++	cursor_want.settling = false;
++	if (parasite.clock)
++		wl_event_source_remove(parasite.clock);
++	parasite.clock = NULL;
++	parasite.ticking = false;
++	parasite.shape = NULL;
++	for (i = 0; i < 4; i++) {
++		if (parasite.buf[i / 2][i % 2])
++			wlr_buffer_drop(&parasite.buf[i / 2][i % 2]->base);
++		parasite.buf[i / 2][i % 2] = NULL;
++	}
++}
++
++static int
++cursor_reload(void)
++{
++	struct wlr_xcursor_manager *old = cursor_mgr, *next;
++	struct wlr_xcursor_manager_theme *scale;
++	struct wlr_xcursor *arrow;
++
++	if (!old->name || strcmp(old->name, PARASITE_VIEW))
++		return -1;
++	next = wlr_xcursor_manager_create(old->name, old->size);
++	if (!next || !next->name || !wlr_xcursor_manager_load(next, 1)
++			|| !(arrow = wlr_xcursor_manager_get_xcursor(next, "default", 1))
++			|| !wlr_xcursor_manager_get_xcursor(next, "zoom-in", 1))
++		goto fail;
++	wl_list_for_each(scale, &old->scaled_themes, link) {
++		if (!wlr_xcursor_manager_load(next, scale->scale))
++			goto fail;
++	}
++	cursor_load();
++	cursor_mgr = next;
++	parasite.image = NULL;
++	if (!parasite.shape) {
++		/* Without sprites wlroots still points into the old manager. */
++		if (cursor_want.grip || cursor_want.name)
++			cursor_apply();
++	} else if (!flesh.moves) {
++		cursor_freeze();
++	} else {
++		cursor_draw();
++		cursor_awake();
++	}
++#ifdef XWAYLAND
++	/* In lazy mode wlroots would borrow the pixels until XWM starts.
++	 * xwaylandready already installs the then-current image in that case. */
++	if (xwayland && xwayland->xwm) {
++		struct wlr_xcursor_image *i = arrow->images[0];
++		wlr_xwayland_set_cursor(xwayland, i->buffer, i->width * 4,
++				i->width, i->height, i->hotspot_x, i->hotspot_y);
++	}
++#endif
++	wlr_xcursor_manager_destroy(old);
++	return 0;
++fail:
++	wlr_xcursor_manager_destroy(next);
++	return -1;
++}
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -23,6 +23,7 @@
+  *   animations on|off|toggle      tag, open/close, canvas and zoom animations (Game Mode);
+  *                                 needs a config that maps animate* to `animations`
+  *   spawn CMD                     /bin/sh -c CMD as a child of the compositor
++ *   reload-cursor                 refresh Birthday Parasite after a palette switch
+  *   reload-colors                 re-read the palette file and recolour the scene
+  *   wallpaper PATH | wallpaper none   canvas wallpaper (decoded once, follows zoom/pan)
+  *   quit                          end the session
+@@ -424,6 +425,9 @@
+ 	if (special.root)
+ 		ipc_buf_printf(b, "special shown=%d pending=%d effect=%d glide=%d\n",
+ 				special.shown, special.pending, specialfx_state() != 0, special.glide.client != NULL);
++	ipc_buf_printf(b, "cursor_shape=%s cycle=%d melting=%d born=%lu drawn=%lu late=%lu\n",
++			parasite.shape ? parasite.shape->name : cursor_want.name ? cursor_want.name : "client",
++			parasite.ticking, parasite.melting, parasite.born, parasite.drawn, parasite.late);
+ 	ipc_buf_printf(b, "cursor_mode=%u locked=%d waiting_geo=%s pending_geo=%d spawnregion=%d "
+ 			"resize_skips=%lu\n", cursor_mode, locked,
+ 			waiting_geo_client ? client_get_appid(waiting_geo_client) : "-",
+@@ -442,11 +446,11 @@
+ 	}
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
+-				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d tearing=%d "
++				"commit_seq=%" PRIu32 " cursor_commits=%lu commit_failures=%lu direct_scanout=%d tearing=%d "
+ 				"foreign=%d exporter=%s scanout=%s inertia=%d\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
+-				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout, m->tearing,
++				m->wlr_output->commit_seq, m->cursor_commits, m->commit_failures, m->direct_scanout, m->tearing,
+ 				m->foreign, m->exporter[0] ? m->exporter : "-",
+ 				scanout_policy == ScanoutAll ? "on" : scanout_policy == ScanoutOff ? "off" : "native",
+ 				m->inertia_ms != 0);
+@@ -616,7 +620,7 @@
+ 				waiting_geo_client = NULL;
+ 				has_pending_spawn_geo = 0;
+ 				spawnregion_active = 0;
+-				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++				cursor_grip(NULL);
+ 				focusclient(c, 1);
+ 				inertia_spawn(c);
+ 			}
+@@ -682,6 +686,10 @@
+ 			reply = "err on|off|toggle\n";
+ 		if (!animations)
+ 			closeanim_flush(NULL);
++		if (animations)
++			cursor_awake();
++		else
++			cursor_freeze();
+ #else
+ 		reply = "err unsupported\n";
+ #endif
+@@ -693,6 +701,9 @@
+ 			a.v = argv;
+ 			spawn(&a);
+ 		}
++	} else if (!strcmp(line, "reload-cursor")) {
++		if (cursor_reload())
++			reply = "err cursor theme unavailable\n";
+ 	} else if (!strcmp(line, "reload-colors")) {
+ 		palette_reload();
+ 	} else if (!strcmp(line, "wallpaper")) {
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -270,7 +270,10 @@
+ 	bool foreign; /* last frame had a full-output buffer from another GPU */
+ 	bool scanout_locked; /* we hold a wlr_output_lock_attach_render on it */
+ 	bool async_hint, tearing;
+-	unsigned long commit_failures;
++	struct wlr_buffer *shown; /* our last composed frame, while it is on screen */
++	uint32_t shown_seq;
++	unsigned long commit_failures, cursor_commits;
++	struct cursor_plane *cursor_plane[2]; /* forms, metamorphoses */
+ 	struct wl_listener destroy;
+ 	struct wl_listener request_state;
+ 	struct wl_listener destroy_lock_surface;
+@@ -794,6 +797,7 @@
+ static int scanout_policy = ScanoutNative;
+ 
+ #include "special.h"
++#include "cursor_theme.h"
+ #include "region.h"
+ #include "ipc.h"
+ 
+@@ -1004,6 +1008,7 @@
+ 	const Button *b;
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
++	cursor_awake();
+ 	if (selection.right)
+ 		return;
+ 
+@@ -1070,6 +1075,7 @@
+ 	size_t idx;
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
++	cursor_awake();
+ 	/* A release can arrive after the last fragment disappeared. Consume
+ 	 * only the buttons for which we swallowed the corresponding press. */
+ 	for (idx = 0; idx < nshielded; ++idx) {
+@@ -1165,7 +1171,7 @@
+ 		if (!locked && cursor_mode != CurNormal && cursor_mode != CurPressed) {
+ 			if (canvas_panning) {
+ 				canvas_panning = 0;
+-				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++				cursor_grip(NULL);
+ 				cursor_mode = CurNormal;
+ 				canvas_inertia_release(selmon);
+ 				queue_pointer_refresh();
+@@ -1176,7 +1182,7 @@
+ 				return;
+ 			}
+ 			inertia_go = (cursor_mode == CurMove);
+-			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++			cursor_grip(NULL);
+ 			cursor_mode = CurNormal;
+ 			if (grabc && grabc->mon && !grabc->special) {
+ 				int tagidx = getcurrenttag(grabc->mon);
+@@ -1246,6 +1252,7 @@
+ 		kill(-child_pid, SIGTERM);
+ 		waitpid(child_pid, NULL, 0);
+ 	}
++	cursor_finish();
+ 	wlr_xcursor_manager_destroy(cursor_mgr);
+ 	wallpaper_cleanup();
+ 
+@@ -1257,6 +1264,14 @@
+ 	wlr_scene_node_destroy(&scene->tree.node);
+ }
+ 
++static void
++shown_drop(Monitor *m)
++{
++	if (m->shown)
++		wlr_buffer_unlock(m->shown);
++	m->shown = NULL;
++}
++
+ void
+ cleanupmon(struct wl_listener *listener, void *data)
+ {
+@@ -1279,6 +1294,8 @@
+ 	wl_list_remove(&m->request_state.link);
+ 	if (m->lock_surface)
+ 		destroylocksurface(&m->destroy_lock_surface, NULL);
++	shown_drop(m);
++	cursor_plane_drop(m);
+ 	m->wlr_output->data = NULL;
+ 	wlr_output_layout_remove(output_layout, m->wlr_output);
+ 	wlr_scene_output_destroy(m->scene_output);
+@@ -2637,7 +2654,9 @@
+ 
+ 	wl_list_for_each(m, &mons, link) {
+ 		wlr_output_init_render(m->wlr_output, alloc, drw);
++		cursor_plane_drop(m);
+ 	}
++	parasite.image = NULL;
+ 
+ 	wlr_allocator_destroy(old_alloc);
+ 	wlr_renderer_destroy(old_drw);
+@@ -2751,6 +2770,7 @@
+ 	uint32_t mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
++	cursor_awake();
+ 
+ 	if (!locked && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+ 		for (i = 0; i < nsyms; i++) {
+@@ -3851,6 +3871,7 @@
+ 		}
+ 
+ 		wlr_cursor_move(cursor, device, dx, dy);
++		cursor_awake();
+ 		wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
+ 		if (sloppyfocus && !special.shown && !selection.right)
+@@ -3877,7 +3898,7 @@
+ 			if (!selmon) {
+ 				canvas_panning = 0;
+ 				cursor_mode = CurNormal;
+-				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++				cursor_grip(NULL);
+ 				return;
+ 			}
+ 			tagidx = getcurrenttag(selmon);
+@@ -3968,9 +3989,10 @@
+ 				relative_pointer_mgr, seat, (uint64_t)time * 1000,
+ 				input_dx, input_dy, dx_unaccel, dy_unaccel);
+ 	if (!surface && !seat->drag && !spawnregion_active)
+-		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++		cursor_named("default");
+ 
+ 	pointerfocus(c, surface, sx, sy, time);
++	cursor_drag();
+ }
+ 
+ void
+@@ -4009,7 +4031,7 @@
+ 		drag_shove = !grabc->special;
+ 		if (drag_shove)
+ 			drag_view = inertia_view(m);
+-		wlr_cursor_set_xcursor(cursor, cursor_mgr, "all-scroll");
++		cursor_grip("grabbing");
+ 		break;
+ 	}
+ 	case CurResize: {
+@@ -4022,7 +4044,7 @@
+ 		ex = grabc->scene->node.x + (int)llround(grabc->geom.width * (grabc->special ? 1.0 : m->zoom_scale));
+ 		ey = grabc->scene->node.y + (int)llround(grabc->geom.height * (grabc->special ? 1.0 : m->zoom_scale));
+ 		wlr_cursor_warp_closest(cursor, NULL, ex, ey);
+-		wlr_cursor_set_xcursor(cursor, cursor_mgr, "se-resize");
++		cursor_grip("se-resize");
+ 		break;
+ 	}
+ 	}
+@@ -4421,6 +4443,36 @@
+ 	cache[i].foreign = fs->foreign;
+ }
+ 
++/* The cursor lives on its own plane, yet moving or redrawing it asks for a
++ * whole frame. When nothing else changed, submit the frame on screen again:
++ * no scene walk, no render pass, no new buffer. */
++static bool
++cursor_commit(Monitor *m)
++{
++	struct wlr_output *output = m->wlr_output;
++	struct wlr_scene_output *so = m->scene_output;
++	struct wlr_output_state state;
++	pixman_region32_t none;
++	bool ok;
++
++	if (!m->shown || m->shown_seq != output->commit_seq || m->retrying || m->retry_gamma
++			|| so->WLR_PRIVATE.gamma_lut_changed
++			|| !pixman_region32_empty(&so->WLR_PRIVATE.pending_commit_damage)
++			|| !output->swapchain || !wlr_swapchain_has_buffer(output->swapchain, m->shown))
++		return false;
++	pixman_region32_init(&none);
++	wlr_output_state_init(&state);
++	wlr_output_state_set_buffer(&state, m->shown);
++	wlr_output_state_set_damage(&state, &none);
++	if ((ok = wlr_output_commit_state(output, &state))) {
++		m->shown_seq = output->commit_seq;
++		m->cursor_commits++;
++	}
++	wlr_output_state_finish(&state);
++	pixman_region32_fini(&none);
++	return ok;
++}
++
+ void
+ rendermon(struct wl_listener *listener, void *data)
+ {
+@@ -4451,7 +4503,7 @@
+ 
+ 	/* A flip completion is also a frame event. Don't submit the same frame
+ 	 * forever. Animation steps above can request another frame themselves. */
+-	if (!wlr_scene_output_needs_frame(m->scene_output))
++	if (!wlr_scene_output_needs_frame(m->scene_output) || cursor_commit(m))
+ 		goto skip;
+ 
+ 	wl_list_for_each(c, &clients, link) {
+@@ -4523,6 +4575,11 @@
+ 				!wlr_swapchain_has_buffer(output->swapchain, pending.buffer));
+ 		m->tearing = pending.tearing_page_flip;
+ 		m->retry_gamma = false;
++		shown_drop(m);
++		if (pending.buffer && !m->direct_scanout) {
++			m->shown = wlr_buffer_lock(pending.buffer);
++			m->shown_seq = output->commit_seq;
++		}
+ 	}
+ 
+ skip:
+@@ -4662,7 +4719,7 @@
+ 	selmon = xytomon(cursor->x, cursor->y);
+ 
+ 	wlr_cursor_warp_closest(cursor, NULL, cursor->x, cursor->y);
+-	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++	cursor_named("default");
+ 
+ 	wl_display_run(dpy);
+ }
+@@ -4671,13 +4728,9 @@
+ setcursor(struct wl_listener *listener, void *data)
+ {
+ 	struct wlr_seat_pointer_request_set_cursor_event *event = data;
+-	if (spawnregion_active)
+-		return;
+-	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+-		return;
++	/* A grab of ours keeps covering this until it ends. */
+ 	if (event->seat_client == seat->pointer_state.focused_client)
+-		wlr_cursor_set_surface(cursor, event->surface,
+-				event->hotspot_x, event->hotspot_y);
++		cursor_client(event->surface, event->hotspot_x, event->hotspot_y);
+ }
+ 
+ void
+@@ -4685,13 +4738,8 @@
+ {
+ 	struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
+ 
+-	if (spawnregion_active)
+-		return;
+-	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+-		return;
+ 	if (event->seat_client == seat->pointer_state.focused_client)
+-		wlr_cursor_set_xcursor(cursor, cursor_mgr,
+-				wlr_cursor_shape_v1_name(event->shape));
++		cursor_named(wlr_cursor_shape_v1_name(event->shape));
+ }
+ 
+ void
+@@ -4906,7 +4954,7 @@
+ 	cursor = wlr_cursor_create();
+ 	wlr_cursor_attach_output_layout(cursor, output_layout);
+ 
+-	cursor_mgr = wlr_xcursor_manager_create(getenv("XCURSOR_THEME"),
++	cursor_mgr = wlr_xcursor_manager_create(cursor_theme(),
+ 			getenv("XCURSOR_SIZE") ? atoi(getenv("XCURSOR_SIZE")) : 24);
+ 	setenv("XCURSOR_SIZE", getenv("XCURSOR_SIZE") ? getenv("XCURSOR_SIZE") : "24", 1);
+ 
+@@ -4975,6 +5023,9 @@
+ startdrag(struct wl_listener *listener, void *data)
+ {
+ 	struct wlr_drag *drag = data;
++
++	LISTEN_STATIC(&drag->events.destroy, cursor_drag_end);
++	cursor_drag();
+ 	if (!drag->icon)
+ 		return;
+ 
+@@ -5548,8 +5599,7 @@
+ 	if (c->spawn == 1)
+ 		c->spawn = 2;
+ 	if (c == grabc) {
+-		if (c->special)
+-			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++		cursor_grip(NULL);
+ 		cursor_mode = CurNormal;
+ 		grabc = NULL;
+ 	}
+@@ -5696,6 +5746,7 @@
+ 	wlr_cursor_move(cursor, NULL, 0, 0);
+ 
+ 	wlr_output_manager_v1_set_configuration(output_mgr, config);
++	cursor_awake();
+ }
+ 
+ void
+@@ -6241,7 +6292,11 @@
+ 	/* Xwayland may have restarted (lazy mode): reconnect for maprequestx11. */
+ 	xconnect_start();
+ 
+-	if ((xcursor = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", 1)))
++	/* Nothing else may have loaded the theme: Lilith draws its own creature.
++	 * Without this the X root keeps the server's cross, and Xwayland shows it
++	 * whenever the pointer enters a window. */
++	if (wlr_xcursor_manager_load(cursor_mgr, 1)
++			&& (xcursor = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", 1)))
+ 		wlr_xwayland_set_cursor(xwayland,
+ 				xcursor->images[0]->buffer, xcursor->images[0]->width * 4,
+ 				xcursor->images[0]->width, xcursor->images[0]->height,
+@@ -6381,7 +6436,7 @@
+ 	canvas_pan_accum_x = 0.0f;
+ 	canvas_pan_accum_y = 0.0f;
+ 
+-	wlr_cursor_set_xcursor(cursor, cursor_mgr, "all-scroll");
++	cursor_grip("all-scroll");
+ 	cursor_mode = CurMove;
+ 	grabc = NULL;
+ 	canvas_panning = 1;
+@@ -7451,7 +7506,7 @@
+ 
+ 	spawnregion_active = 0;
+ 	cursor_mode = CurNormal;
+-	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++	cursor_grip(NULL);
+ 	queue_pointer_refresh();
+ 	if (m && m->zoom_scale > 0) {
+ 		x = lround(canvas_x(m, x));
+@@ -7525,7 +7580,7 @@
+ 
+ 	spawnregion_active = 1;
+ 	has_pending_spawn_geo = 0;
+-	wlr_cursor_set_xcursor(cursor, cursor_mgr, "crosshair");
++	cursor_grip("crosshair");
+ }
+ 
+ void
+--- a/src/region.h
++++ b/src/region.h
+@@ -50,7 +50,7 @@
+ 		selection.right = false;
+ 		spawnregion_active = 0;
+ 		cursor_mode = CurNormal;
+-		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++		cursor_grip(NULL);
+ 		queue_pointer_refresh();
+ 	}
+ 	region_drop_outline();
+@@ -310,7 +310,7 @@
+ 	spawnregion_x1 = spawnregion_x2 = round(cursor->x);
+ 	spawnregion_y1 = spawnregion_y2 = round(cursor->y);
+ 	cursor_mode = CurSpawnRegion;
+-	wlr_cursor_set_xcursor(cursor, cursor_mgr, "crosshair");
++	cursor_grip("crosshair");
+ }
+ 
+ /* Sibling of the input layers, below fullscreen and special. Only exists while visible. */

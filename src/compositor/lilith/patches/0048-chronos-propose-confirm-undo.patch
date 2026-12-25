@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:00:00 -0400
+Subject: [PATCH] canvas: propose, confirm and undo a layout
+
+One gesture, up to the last window it pushed coming to rest, is one step of a bounded history. The logic is native/spatial; docs/CHRONOS.md.
+---
+diff --git a/Makefile b/Makefile
+index ca9d00d..0412fa0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -17,10 +17,10 @@ LILITHCFLAGS = `$(PKG_CONFIG) --cflags $(PKGS)` $(WLR_INCS) $(LILITHCPPFLAGS) $(
+ LDLIBS    = `$(PKG_CONFIG) --libs $(PKGS)` $(WLR_LIBS) -lm $(LIBS)
+ 
+ all: lilith
+-# native/real-wall, built and copied here with its header by scripts/lilith/build.sh.
+-lilith: lilith.o util.o libreal_wall.a
+-	$(CC) lilith.o util.o libreal_wall.a $(LILITHCFLAGS) -Wl,--gc-sections $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++# native/lilith-parts, built and copied here with the headers of its parts by scripts/lilith/build.sh.
++lilith: lilith.o util.o liblilith_parts.a
++	$(CC) lilith.o util.o liblilith_parts.a $(LILITHCFLAGS) -Wl,--gc-sections $(LDFLAGS) $(LDLIBS) -o $@
++lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h spatial.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+diff --git a/src/chronos.h b/src/chronos.h
+new file mode 100644
+index 0000000..95c9127
+--- /dev/null
++++ b/src/chronos.h
+@@ -0,0 +1,377 @@
++/* Chronos: a layout can be proposed, confirmed and undone (native/spatial, docs/CHRONOS.md).
++ * This file reads and places the windows; what is remembered lives in the library.
++ *
++ * A gesture opens when something is about to move windows and closes by itself, once no window
++ * is held and none glides. Nothing here has a timer or runs while no gesture is open. */
++static struct {
++	Spatial *spatial;
++	struct wl_array places, views;
++	struct wlr_scene_tree *outline;
++	struct wl_array rects; /* four per outlined window, in the order of the plan */
++} chronos;
++
++#define CHRONOS_BORDER 2
++
++/* The connector's name, so that a plan still finds an output plugged in again. */
++static uint32_t
++chronos_output_id(Monitor *m)
++{
++	uint32_t h = 2166136261u;
++	const char *s;
++
++	for (s = m->wlr_output->name; *s; s++)
++		h = (h ^ (unsigned char)*s) * 16777619u;
++	return h;
++}
++
++static Monitor *
++chronos_output(uint32_t id)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link)
++		if (m->wlr_output->enabled && chronos_output_id(m) == id)
++			return m;
++	return NULL;
++}
++
++static Client *
++chronos_client(uint64_t id)
++{
++	Client *c;
++
++	if (id)
++		wl_list_for_each(c, &clients, link)
++			if (c->id == id)
++				return c;
++	return NULL;
++}
++
++/* geom carries the offset of the canvas a window was last shown on. */
++static CanvasOffset *
++chronos_canvas(Client *c)
++{
++	return &c->mon->canvas[VISIBLEON(c, c->mon) || !(c->tags & TAGMASK)
++			? getcurrenttag(c->mon) : __builtin_ctz(c->tags & TAGMASK)];
++}
++
++/* A window that Chronos may place: on the canvas, whatever its state there. */
++static bool
++chronos_member(Client *c)
++{
++	return c->id && c->mon && c != waiting_geo_client && !c->special && !c->isfakefullscreen
++			&& client_surface(c)->mapped;
++}
++
++/* Where the camera is going, not a point of its flight there. */
++static Camera
++chronos_camera(Monitor *m)
++{
++	CanvasOffset *c = &m->canvas[getcurrenttag(m)];
++	bool flying = m->zoom_anim_t < 1.0;
++	double s = flying ? m->zoom_target : m->zoom_scale;
++	double px = flying ? m->zoom_end_pan_x : m->zoom_pan_x;
++	double py = flying ? m->zoom_end_pan_y : m->zoom_pan_y;
++	double fx = m->m.x + m->m.width / 2.0;
++	double fy = m->m.y + m->m.height / 2.0;
++
++	return (Camera){(fx * (1.0 - s) - px) / s - (c->cx + (m->pan_anim ? c->frac_x : m->pan_off_x)),
++		(fy * (1.0 - s) - py) / s - (c->cy + (m->pan_anim ? c->frac_y : m->pan_off_y)), s};
++}
++
++/* Out of memory gives an incomplete scene: then no gesture opens and no request is served. */
++static bool
++chronos_scene(SpScene *s)
++{
++	Client *c, *focus = selmon ? focustop(selmon) : NULL;
++	Monitor *m;
++
++	if (!chronos.spatial)
++		return false;
++	chronos.places.size = chronos.views.size = 0;
++	wl_list_for_each(c, &clients, link) {
++		const struct wlr_box *b = canvas_box(c);
++		CanvasOffset *o;
++		SpPlace *p;
++
++		if (!chronos_member(c))
++			continue;
++		if (!(p = wl_array_add(&chronos.places, sizeof(*p))))
++			return false;
++		o = chronos_canvas(c);
++		*p = (SpPlace){c->id, chronos_output_id(c->mon), c->tags,
++			b->x - o->cx, b->y - o->cy, b->width, b->height};
++	}
++	wl_list_for_each(m, &mons, link) {
++		Camera cam;
++		SpView *v;
++
++		if (!m->wlr_output->enabled || !m->m.width)
++			continue;
++		if (!(v = wl_array_add(&chronos.views, sizeof(*v))))
++			return false;
++		cam = chronos_camera(m);
++		*v = (SpView){chronos_output_id(m), (uint32_t)getcurrenttag(m), cam.x, cam.y, cam.zoom};
++	}
++	*s = (SpScene){chronos.places.data, chronos.places.size / sizeof(SpPlace),
++		chronos.views.data, chronos.views.size / sizeof(SpView),
++		focus && chronos_member(focus) ? focus->id : 0};
++	return true;
++}
++
++static void
++chronos_close(void)
++{
++	SpScene s;
++
++	if (chronos_scene(&s))
++		sp_end(chronos.spatial, &s);
++}
++
++/* The gesture ends when nothing is held and nothing glides. */
++static void
++chronos_rest(void)
++{
++	Monitor *m;
++
++	if (!chronos.spatial || !sp_active(chronos.spatial) || grabc)
++		return;
++	wl_list_for_each(m, &mons, link)
++		if (m->inertia_ms)
++			return;
++	chronos_close();
++}
++
++/* Windows are about to move. What an earlier gesture still has in flight counts as its result. */
++static void
++chronos_open(void)
++{
++	SpScene s;
++
++	if (!chronos.spatial)
++		return;
++	if (sp_active(chronos.spatial)) {
++		if (grabc)
++			return;
++		chronos_close();
++	}
++	if (chronos_scene(&s))
++		sp_begin(chronos.spatial, &s);
++}
++
++static void
++chronos_place(const SpPlace *p)
++{
++	Client *c = chronos_client(p->window);
++	Monitor *m = chronos_output(p->output);
++	CanvasOffset *o;
++	struct wlr_box box;
++
++	if (!c || !chronos_member(c))
++		return;
++	/* An output that is gone leaves the window where it was taken. */
++	if (m && m != c->mon)
++		setmon(c, m, p->tags);
++	o = chronos_canvas(c);
++	box = (struct wlr_box){p->x + o->cx, p->y + o->cy, p->width, p->height};
++	c->inertia = c->evict = 0;
++	if (c->isfullscreen) {
++		c->prev = box;
++	} else if (!wlr_box_equal(&c->geom, &box)) {
++		setfloating(c, 1);
++		resize(c, box, 0);
++	}
++}
++
++/* Whether any window of the plan can be seen on m. */
++static bool
++chronos_in_view(Monitor *m, const SpPlan *plan)
++{
++	size_t i;
++
++	for (i = 0; i < plan->places_len; i++) {
++		Client *c = chronos_client(plan->places[i].window);
++		struct wlr_box b, hit;
++
++		if (!c || c->mon != m || !VISIBLEON(c, m))
++			continue;
++		if (c->isfullscreen)
++			return true;
++		b = (struct wlr_box){
++			(int)llround((c->geom.x + m->canvas[getcurrenttag(m)].frac_x) * m->zoom_scale + m->zoom_pan_x),
++			(int)llround((c->geom.y + m->canvas[getcurrenttag(m)].frac_y) * m->zoom_scale + m->zoom_pan_y),
++			(int)llround(c->geom.width * m->zoom_scale), (int)llround(c->geom.height * m->zoom_scale)};
++		if (wlr_box_intersection(&hit, &b, &m->w))
++			return true;
++	}
++	return false;
++}
++
++static void
++chronos_apply(const SpPlan *plan)
++{
++	Client *focus;
++	size_t i;
++
++	for (i = 0; i < plan->places_len; i++)
++		chronos_place(&plan->places[i]);
++	for (i = 0; i < plan->views_len; i++) {
++		const SpView *v = &plan->views[i];
++		Monitor *m = chronos_output(v->output);
++
++		if (!m || m->asleep || (m != selmon && (int)v->tag != getcurrenttag(m)))
++			continue;
++		/* The change must not happen out of sight, but a camera that shows it stays. */
++		if (!plan->views_moved && (m != selmon || chronos_in_view(m, plan)))
++			continue;
++		if ((int)v->tag != getcurrenttag(m))
++			view(&(Arg){.ui = 1u << v->tag});
++		camera_goto(m, (Camera){v->x, v->y, v->zoom});
++	}
++	focus = chronos_client(plan->focus);
++	if (focus && !exclusive_focus && VISIBLEON(focus, selmon))
++		focusclient(focus, 1);
++	queue_pointer_refresh();
++	printstatus();
++}
++
++static void
++chronos_outline_drop(void)
++{
++	if (chronos.outline)
++		wlr_scene_node_destroy(&chronos.outline->node);
++	chronos.outline = NULL;
++	chronos.rects.size = 0;
++}
++
++/* Put the outlines of m where the camera shows their boxes. */
++static void
++chronos_project(Monitor *m)
++{
++	struct wlr_scene_rect **r = chronos.rects.data;
++	uint32_t id = chronos_output_id(m);
++	double s = m->zoom_scale;
++	SpPlan plan;
++	size_t i;
++
++	if (!chronos.outline || !sp_preview(chronos.spatial, &plan))
++		return;
++	for (i = 0; i < plan.places_len; i++, r += 4) {
++		const SpPlace *p = &plan.places[i];
++		CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++		const int b = CHRONOS_BORDER;
++		int x, y, w, h, k;
++
++		if (p->output != id)
++			continue;
++		x = (int)llround((p->x + o->cx + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x);
++		y = (int)llround((p->y + o->cy + m->pan_off_y) * s + m->zoom_pan_y);
++		w = MAX(2 * b, (int)llround(p->width * s));
++		h = MAX(2 * b, (int)llround(p->height * s));
++		for (k = 0; k < 4; k++)
++			wlr_scene_node_set_enabled(&r[k]->node, p->tags & m->tagset[m->seltags]);
++		wlr_scene_rect_set_size(r[0], w, b);
++		wlr_scene_rect_set_size(r[1], w, b);
++		wlr_scene_rect_set_size(r[2], b, h - 2 * b);
++		wlr_scene_rect_set_size(r[3], b, h - 2 * b);
++		wlr_scene_node_set_position(&r[0]->node, x, y);
++		wlr_scene_node_set_position(&r[1]->node, x, y + h - b);
++		wlr_scene_node_set_position(&r[2]->node, x, y + b);
++		wlr_scene_node_set_position(&r[3]->node, x + w - b, y + b);
++	}
++}
++
++/* Outlines of the proposal, if it was asked to be shown, in the accent of the palette. Like the
++ * region selector's they are no part of the input layers: nothing can be clicked on them. */
++static void
++chronos_outline(void)
++{
++	struct wlr_scene_rect **r;
++	Monitor *m;
++	SpPlan plan;
++	size_t i;
++
++	chronos_outline_drop();
++	if (!chronos.spatial || !sp_preview(chronos.spatial, &plan))
++		return;
++	if (!(r = wl_array_add(&chronos.rects, plan.places_len * 4 * sizeof(*r)))
++			|| !(chronos.outline = wlr_scene_tree_create(&scene->tree)))
++		return;
++	wlr_scene_node_place_below(&chronos.outline->node, &layers[LyrFS]->node);
++	for (i = 0; i < plan.places_len * 4; i++) {
++		if (!(r[i] = wlr_scene_rect_create(chronos.outline, 0, 0, spawnregion_inner_border_color))) {
++			chronos_outline_drop();
++			return;
++		}
++	}
++	wl_list_for_each(m, &mons, link)
++		chronos_project(m);
++}
++
++/* Serve one request. The reply is valid until the next. */
++static void
++chronos_request(const char *line, const char **reply, size_t *len)
++{
++	SpScene s;
++	SpPlan plan;
++	Monitor *m;
++	Client *c;
++	uint32_t action;
++
++	if (!chronos.spatial)
++		chronos.spatial = sp_new();
++	*reply = "err locked\n";
++	*len = 11;
++	if (locked && *line)
++		return;
++	/* A request does not wait for a glide: the windows rest where they are now. */
++	if (*line && !grabc && chronos.spatial && sp_active(chronos.spatial)) {
++		wl_list_for_each(c, &clients, link)
++			c->inertia = c->evict = 0;
++		wl_list_for_each(m, &mons, link)
++			m->inertia_ms = 0;
++	}
++	chronos_rest();
++	if (!chronos_scene(&s)) {
++		*reply = "err memory\n";
++		return;
++	}
++	action = sp_command(chronos.spatial, line, &s, &plan, reply, len);
++	if (action == SP_GESTURE)
++		chronos_open();
++	if (action != SP_NOTHING) {
++		chronos_apply(&plan);
++		chronos_rest();
++	}
++	if (*line)
++		chronos_outline();
++}
++
++/* A key: undo or redo the last gesture. */
++static void
++chronos_key(const Arg *arg)
++{
++	const char *reply;
++	size_t len;
++
++	chronos_request(arg->v, &reply, &len);
++}
++
++static void
++chronos_map(Client *c)
++{
++	if (!chronos.spatial)
++		chronos.spatial = sp_new();
++	c->id = sp_window_new(chronos.spatial);
++}
++
++static void
++chronos_unmap(Client *c)
++{
++	if (!c->id)
++		return;
++	sp_window_gone(chronos.spatial, c->id);
++	c->id = 0;
++	if (chronos.outline)
++		chronos_outline();
++}
+diff --git a/src/ipc.h b/src/ipc.h
+index cd35e7a..31f92a6 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -148,7 +148,7 @@ ipc_client_json(IpcBuf *b, Client *c, Client *focused)
+ 	struct wlr_box box;
+ 
+ 	ipc_client_box(c, &box);
+-	ipc_buf_add(b, "{\"app_id\":", 10);
++	ipc_buf_printf(b, "{\"id\":%" PRIu64 ",\"app_id\":", c->id);
+ 	ipc_buf_str(b, client_get_appid(c));
+ 	ipc_buf_add(b, ",\"title\":", 9);
+ 	ipc_buf_str(b, client_get_title(c));
+@@ -586,6 +586,11 @@ ipc_handle(IpcClient *cl, char *line)
+ 		r = b.s ? ipc_write(cl, b.s, b.len) : -1;
+ 		free(b.s);
+ 		return r;
++	} else if (!strcmp(line, "chronos")) {
++		size_t len;
++
++		chronos_request(arg, &reply, &len);
++		return ipc_write(cl, reply, len);
+ 	} else if (!strcmp(line, "debug")) {
+ 		IpcBuf b = {0};
+ 		int r;
+@@ -928,6 +933,7 @@ palette_reload(void)
+ 						? spawnregion_outer_border_color : spawnregion_inner_border_color);
+ 	}
+ #endif
++	chronos_outline();
+ 	bar_draw_all();
+ }
+ 
+diff --git a/src/lilith.c b/src/lilith.c
+index de866d3..1b02048 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -86,6 +86,7 @@
+ 
+ #include "util.h"
+ #include "inertia.h"
++#include "spatial.h"
+ 
+ #define MAX(A, B)               ((A) > (B) ? (A) : (B))
+ #define MIN(A, B)               ((A) < (B) ? (A) : (B))
+@@ -190,6 +191,7 @@ typedef struct Client {
+ 	struct wlr_scene_tree *open_tree;
+ 	struct wlr_box early_region;
+ 	uint64_t mapped_serial;
++	uint64_t id; /* chronos.h; 0 while not on the canvas */
+ } Client;
+ 
+ typedef struct {
+@@ -528,6 +530,15 @@ static void restore_canvas_positions(Monitor *m);
+ static void camera_layout(Monitor *m, struct wlr_box box);
+ static void camera_stop(Monitor *m);
+ static void camera_goto(Monitor *m, Camera cam);
++static const struct wlr_box *canvas_box(Client *c);
++static void chronos_key(const Arg *arg);
++static void chronos_map(Client *c);
++static void chronos_open(void);
++static void chronos_outline(void);
++static void chronos_project(Monitor *m);
++static void chronos_request(const char *line, const char **reply, size_t *len);
++static void chronos_rest(void);
++static void chronos_unmap(Client *c);
+ static void camera_focus(Monitor *m);
+ static void zoom(const Arg *arg);
+ static void zoomreset(const Arg *arg);
+@@ -3040,6 +3051,7 @@ closeanim_push(CloseAnim *a)
+ }
+ 
+ #include "window_glitch.h"
++#include "chronos.h"
+ 
+ static int
+ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
+@@ -3795,6 +3807,7 @@ mapnotify(struct wl_listener *listener, void *data)
+ 
+ 	wl_list_insert(&clients, &c->link);
+ 	wl_list_insert(special.shown ? fstack.prev : &fstack, &c->flink);
++	chronos_map(c);
+ 
+ 	if ((p = client_get_parent(c))) {
+ 		c->isfloating = 1;
+@@ -4084,6 +4097,8 @@ motionrelative(struct wl_listener *listener, void *data)
+ void
+ moveresize(const Arg *arg)
+ {
++	Client *c;
++
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+ 	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL, false);
+@@ -4095,8 +4110,13 @@ moveresize(const Arg *arg)
+ 
+ 	if (grabc->special)
+ 		special.glide.client = NULL;
+-	else
++	else {
+ 		camera_stop(grabc->mon);
++		c = grabc;
++		grabc = NULL; /* a glide still under way ends its gesture here */
++		chronos_open();
++		grabc = c;
++	}
+ 	setfloating(grabc, 1);
+ 	resize_snap_x_target = 0;
+ 	resize_snap_y_target = 0;
+@@ -4577,6 +4597,7 @@ rendermon(struct wl_listener *listener, void *data)
+ 
+ 	inertia_step(m);
+ 	canvas_inertia_step(m);
++	chronos_rest();
+ 
+ 	zoom_frame(m);
+ 	realwall_frame(m);
+@@ -5151,8 +5172,11 @@ void
+ tagmon(const Arg *arg)
+ {
+ 	Client *sel = focustop(selmon);
+-	if (sel)
++	if (sel) {
++		chronos_open();
+ 		setmon(sel, dirtomon(arg->i), 0);
++		chronos_rest();
++	}
+ }
+ 
+ #ifndef MAGNET_SNAP_DIST
+@@ -5710,6 +5734,7 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 		wl_list_remove(&c->link);
+ 		setmon(c, NULL, 0);
+ 		wl_list_remove(&c->flink);
++		chronos_unmap(c);
+ 	}
+ 
+ 	detached:
+@@ -7097,7 +7122,10 @@ inertia_spawn(Client *c)
+ 		last = most;
+ 		prev = k;
+ 	}
+-	if (moved && inertia_publish(m, n))
++	if (!moved)
++		return;
++	chronos_open();
++	if (inertia_publish(m, n))
+ 		inertia_wake(m);
+ }
+ 
+@@ -7313,6 +7341,7 @@ zoom_apply(Monitor *m)
+ 	realwall_camera(m);
+ 	if (selection.ready && selection.mon == m)
+ 		region_project(m);
++	chronos_project(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->mon != m || c->isfullscreen || !client_surface(c)->mapped)

@@ -1,0 +1,1327 @@
+--- a/Makefile
++++ b/Makefile
+@@ -19,7 +19,7 @@
+ all: lilith
+ lilith: lilith.o util.o
+ 	$(CC) lilith.o util.o $(LILITHCFLAGS) $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++lilith.o: lilith.c special.h inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -3,6 +3,7 @@
+ #include <linux/input-event-codes.h>
+ #include <math.h>
+ #include <string.h>
++#include <strings.h>
+ #include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -99,7 +100,7 @@
+ enum { SnapLeft, SnapRight, SnapTop, SnapBottom,
+ 	SnapTopLeft, SnapTopRight, SnapBottomLeft, SnapBottomRight };
+ enum { XDGShell, LayerShell, X11 };
+-enum { LyrBg, LyrBottom, LyrTile, LyrFloat, LyrTop, LyrFS, LyrOverlay, LyrBlock, NUM_LAYERS };
++enum { LyrBg, LyrBottom, LyrTile, LyrFloat, LyrTop, LyrFS, LyrSpecial, LyrOverlay, LyrBlock, NUM_LAYERS };
+ enum { ClkClient, ClkLayerShell, ClkRoot, ClkTagBar, ClkTitle, ClkStatus };
+ enum { SchemeNorm, SchemeSel, SchemeUrg };
+ typedef union {
+@@ -166,6 +167,7 @@
+ 	unsigned int ibw;
+ 	unsigned int obw;
+ 	uint32_t tags;
++	bool special;
+ 	int isfloating, isurgent, isfullscreen, isfakefullscreen;
+ 	uint32_t resize;
+ 	int saved_cx, saved_cy;
+@@ -464,6 +466,11 @@
+ static void setpsel(struct wl_listener *listener, void *data);
+ static void setsel(struct wl_listener *listener, void *data);
+ static void setup(void);
++static uint64_t lilith_monotonic_ms(void);
++static void special_toggle(const Arg *arg);
++static void special_transfer(const Arg *arg);
++static void ipc_notify(void);
++static void ipc_client_box(Client *c, struct wlr_box *box);
+ static void spawn(const Arg *arg);
+ static void startdrag(struct wl_listener *listener, void *data);
+ static void tag(const Arg *arg);
+@@ -772,6 +779,7 @@
+ enum { ScanoutNative, ScanoutAll, ScanoutOff };
+ static int scanout_policy = ScanoutNative;
+ 
++#include "special.h"
+ #include "ipc.h"
+ 
+ void
+@@ -856,6 +864,7 @@
+ pointer_refresh(void *data)
+ {
+ 	pointer_idle = NULL;
++	special_sync();
+ 	if (locked || cursor_mode != CurNormal || seat->drag || seat->pointer_state.button_count
+ 			|| (active_constraint && active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED))
+ 		return;
+@@ -981,6 +990,10 @@
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
++#ifdef XWAYLAND
++	if (special_watch && !locked && !seat->drag && cursor_mode == CurNormal && !exclusive_focus)
++		return;
++#endif
+ 	click = ClkRoot;
+ 	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+ 	if (cursor_mode == CurNormal && !seat->drag
+@@ -1035,6 +1048,10 @@
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
++#ifdef XWAYLAND
++	if (special_watch && !locked && !seat->drag && cursor_mode == CurNormal && !exclusive_focus)
++		return;
++#endif
+ 	click = ClkRoot;
+ 	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+ 	if (cursor_mode == CurNormal && !seat->drag
+@@ -1050,7 +1067,8 @@
+ 	switch (event->state) {
+ 	case WL_POINTER_BUTTON_STATE_PRESSED:
+ 		cursor_mode = CurPressed;
+-		selmon = xytomon(cursor->x, cursor->y);
++		if (!special.shown)
++			selmon = xytomon(cursor->x, cursor->y);
+ 		if (locked || (wlr_seat_pointer_has_grab(seat) && !seat->drag
+ 				&& !seat->pointer_state.focused_surface))
+ 			break;
+@@ -1103,6 +1121,8 @@
+ 			return;
+ 		}
+ 
++		if (special.shown && click == ClkRoot)
++			break;
+ 		if (click == ClkClient && (!client_is_unmanaged(c) || client_wants_focus(c)))
+ 			focusclient(c, 1);
+ 
+@@ -1133,13 +1153,15 @@
+ 			inertia_go = (cursor_mode == CurMove);
+ 			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+ 			cursor_mode = CurNormal;
+-			if (grabc && grabc->mon) {
++			if (grabc && grabc->mon && !grabc->special) {
+ 				int tagidx = getcurrenttag(grabc->mon);
+ 				grabc->home_cx = grabc->mon->canvas[tagidx].cx;
+ 				grabc->home_cy = grabc->mon->canvas[tagidx].cy;
+ 			}
+-			selmon = xytomon(cursor->x, cursor->y);
+-			setmon(grabc, selmon, 0);
++			if (grabc && !grabc->special) {
++				selmon = xytomon(cursor->x, cursor->y);
++				setmon(grabc, selmon, 0);
++			}
+ 			if (inertia_go)
+ 				inertia_release(grabc);
+ 			grabc = NULL;
+@@ -1186,6 +1208,7 @@
+ 	cleanuplisteners();
+ 	bar_cleanup();
+ #ifdef XWAYLAND
++	special_unwatch();
+ 	if (xc)
+ 		xcb_disconnect(xc);
+ 	xc = NULL;
+@@ -1300,6 +1323,8 @@
+ 	wl_list_remove(&request_set_cursor_shape.link);
+ 	wl_list_remove(&request_start_drag.link);
+ 	wl_list_remove(&start_drag.link);
++	wl_list_remove(&special.pointer_end.link);
++	wl_list_remove(&special.keyboard_end.link);
+ 	wl_list_remove(&new_session_lock.link);
+ #ifdef XWAYLAND
+ 	wl_list_remove(&new_xwayland_surface.link);
+@@ -1323,6 +1348,11 @@
+ 			selmon = NULL;
+ 	}
+ 
++	if (special_top() && special_top()->mon == m) {
++		if (!selmon)
++			special_display(false);
++		special_layout(selmon);
++	}
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->isfloating && c->geom.x > m->m.width)
+ 			resize(c, (struct wlr_box){.x = c->geom.x - m->w.width, .y = c->geom.y,
+@@ -1378,7 +1408,10 @@
+ 	Client *c = wl_container_of(listener, c, commit);
+ 
+ 	if (c->surface.xdg->initial_commit) {
+-		applyrules(c);
++		if (!equibop(c) && !special_member(client_get_parent(c)))
++			applyrules(c);
++		else if (selmon)
++			client_set_scale(client_surface(c), selmon->wlr_output->scale);
+ 		if (c->mon) {
+ 			client_set_scale(client_surface(c), c->mon->wlr_output->scale);
+ 		}
+@@ -1392,6 +1425,8 @@
+ 		return;
+ 	}
+ 
++	if (c->special && !special.shown)
++		return;
+ 	if (!c->isfullscreen) {
+ 		resize(c, c->geom, c->isfloating);
+ 	} else if (c->mon && client_surface(c)->mapped) {
+@@ -1959,6 +1994,8 @@
+ 	struct wlr_box clip = content_box(c);
+ 	int x = 0, y = 0;
+ 
++	if (c->special && !special.shown)
++		return;
+ 	/* wlroots restores native positions and destination sizes on commit,
+ 	 * including on desynchronized children. Repair them before the next
+ 	 * input event, not just before submitting the next frame. */
+@@ -2276,7 +2313,11 @@
+ 
+ 	if (locked)
+ 		return;
++	if (special.pending && !exclusive_focus)
++		queue_pointer_refresh();
+ 
++	if (special.shown && c && !special_member(c))
++		c = special_top();
+ 	if (c && lift)
+ 		wlr_scene_node_raise_to_top(&c->scene->node);
+ 
+@@ -2289,7 +2330,12 @@
+ 			wlr_xdg_popup_destroy(popup);
+ 	}
+ 
+-	if (c && !client_is_unmanaged(c)) {
++	if (c && c->special) {
++		wl_list_remove(&c->link);
++		wl_list_insert(&special.windows, &c->link);
++		c->isurgent = 0;
++		client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
++	} else if (c && !client_is_unmanaged(c)) {
+ 		wl_list_remove(&c->flink);
+ 		wl_list_insert(&fstack, &c->flink);
+ 		selmon = c->mon;
+@@ -2313,7 +2359,8 @@
+ 		} else if (old_c && !client_is_unmanaged(old_c) && (!c || !client_wants_focus(c))) {
+ 			client_set_border_color(old_c, unfocused_inner_border_color, unfocused_outer_border_color);
+ 
+-			client_activate_surface(old, 0);
++			if (!old_c->special || old->mapped)
++				client_activate_surface(old, 0);
+ 		}
+ 	}
+ 	/* A button held through a fullscreen switch would otherwise keep
+@@ -2561,8 +2608,12 @@
+ void
+ handlesig(int signo)
+ {
+-	if (signo == SIGCHLD)
+-		while (waitpid(-1, NULL, WNOHANG) > 0);
++	if (signo == SIGCHLD) {
++		pid_t pid;
++		while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
++			if (pid == equibop_pid)
++				equibop_pid = 0;
++	}
+ 	else if (signo == SIGINT || signo == SIGTERM)
+ 		quit(NULL);
+ }
+@@ -2608,6 +2659,11 @@
+ 		if (CLEANMASK(mods) == CLEANMASK(k->mod)
+ 				&& xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(k->keysym)
+ 				&& k->func) {
++			if (special.shown && (k->func == focusdir || k->func == focusstackcenter)) {
++				if (special_busy())
++					return 1;
++				special_display(false);
++			}
+ 			k->func(&k->arg);
+ 			return 1;
+ 		}
+@@ -2703,7 +2759,10 @@
+ 			1000 / group->wlr_group->keyboard.repeat_info.rate);
+ 
+ 	for (i = 0; i < group->nsyms; i++)
+-		keybinding(group->mods, group->keysyms[i]);
++		if (!(CLEANMASK(group->mods) == MODKEY && xkb_keysym_to_lower(group->keysyms[i]) == XKB_KEY_d)
++				&& !(CLEANMASK(group->mods) == (MODKEY|WLR_MODIFIER_SHIFT)
++					&& group->keysyms[i] == XKB_KEY_exclam))
++			keybinding(group->mods, group->keysyms[i]);
+ 
+ 	return 0;
+ }
+@@ -2711,7 +2770,7 @@
+ void
+ killclient(const Arg *arg)
+ {
+-	Client *sel = focustop(selmon);
++	Client *sel = selected(selmon);
+ 	if (sel)
+ 		client_send_close(sel);
+ }
+@@ -3083,6 +3142,8 @@
+ 	uint64_t now;
+ 	int busy = 0;
+ 
++	if (glitch.tree)
++		glitch_step(m);
+ 	if (wl_list_empty(&closeanims))
+ 		return;
+ 
+@@ -3413,7 +3474,7 @@
+ #ifdef XWAYLAND
+ 		mapoverride(c);
+ #endif
+-		if (client_wants_focus(c)) {
++		if (client_wants_focus(c) && special_member(c) == special.shown) {
+ 			focusclient(c, 1);
+ 			exclusive_focus = c;
+ 		}
+@@ -3438,8 +3499,11 @@
+ 	c->geom.width += 2 * c->bw;
+ 	c->geom.height += 2 * c->bw;
+ 
++	if (special_map(c))
++		return;
++
+ 	wl_list_insert(&clients, &c->link);
+-	wl_list_insert(&fstack, &c->flink);
++	wl_list_insert(special.shown ? fstack.prev : &fstack, &c->flink);
+ 
+ 	if ((p = client_get_parent(c))) {
+ 		c->isfloating = 1;
+@@ -3563,7 +3627,7 @@
+ 		wlr_cursor_move(cursor, device, dx, dy);
+ 		wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
+-		if (sloppyfocus)
++		if (sloppyfocus && !special.shown)
+ 			selmon = xytomon(cursor->x, cursor->y);
+ 	}
+ 
+@@ -3614,14 +3678,15 @@
+ 			zoom_apply(selmon);
+ 		} else if (grabc && grabc->mon) {
+ 			Monitor *m = grabc->mon;
+-			int x = (int)llround(canvas_x(m, cursor->x) - grabcx);
+-			int y = (int)llround(canvas_y(m, cursor->y) - grabcy);
++			int x = (int)llround((grabc->special ? cursor->x : canvas_x(m, cursor->x)) - grabcx);
++			int y = (int)llround((grabc->special ? cursor->y : canvas_y(m, cursor->y)) - grabcy);
+ 
+ 			inertia_sample(x, y);
+ 			if (shoving() && m->inertia_ms)
+ 				inertia_step(m);
+ 			snap_edges(grabc, m, &x, &y);
+-			inertia_shove(grabc, x, y);
++			if (!grabc->special)
++				inertia_shove(grabc, x, y);
+ 			canvas_move_window(grabc, x, y);
+ 		}
+ 		return;
+@@ -3629,8 +3694,8 @@
+ 		if (grabc && grabc->mon) {
+ 			int new_w, new_h;
+ 			struct wlr_box geo;
+-			new_w = (int)llround(canvas_x(grabc->mon, cursor->x) - resize_grab_world_x);
+-			new_h = (int)llround(canvas_y(grabc->mon, cursor->y) - resize_grab_world_y);
++			new_w = (int)llround((grabc->special ? cursor->x : canvas_x(grabc->mon, cursor->x)) - resize_grab_world_x);
++			new_h = (int)llround((grabc->special ? cursor->y : canvas_y(grabc->mon, cursor->y)) - resize_grab_world_y);
+ 			geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
+ 				.width = new_w, .height = new_h};
+ 			resize_magnetically(grabc, grabc->mon, &geo);
+@@ -3662,6 +3727,11 @@
+ 			surface = NULL;
+ 		}
+ 	}
++#ifdef XWAYLAND
++	if (special_watch && surface && surface == seat->pointer_state.focused_surface
++			&& special_member(c))
++		return;
++#endif
+ 	/* Enter already supplies absolute coordinates. A relative delta from
+ 	 * the previous focus in the same frame moves Xwayland twice. */
+ 	if (device && surface && surface == seat->pointer_state.focused_surface)
+@@ -3694,18 +3764,22 @@
+ 		return;
+ 	}
+ 
+-	camera_stop(grabc->mon);
++	if (grabc->special)
++		special.glide.client = NULL;
++	else
++		camera_stop(grabc->mon);
+ 	setfloating(grabc, 1);
+ 	resize_snap_x_target = 0;
+ 	resize_snap_y_target = 0;
+ 	switch (cursor_mode = arg->ui) {
+ 	case CurMove: {
+ 		Monitor *m = grabc->mon;
+-		grabcx = canvas_x(m, cursor->x) - grabc->geom.x;
+-		grabcy = canvas_y(m, cursor->y) - grabc->geom.y;
++		grabcx = (grabc->special ? cursor->x : canvas_x(m, cursor->x)) - grabc->geom.x;
++		grabcy = (grabc->special ? cursor->y : canvas_y(m, cursor->y)) - grabc->geom.y;
+ 		inertia_grab_begin(grabc);
+-		drag_shove = 1;
+-		drag_view = inertia_view(m);
++		drag_shove = !grabc->special;
++		if (drag_shove)
++			drag_view = inertia_view(m);
+ 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "all-scroll");
+ 		break;
+ 	}
+@@ -3716,8 +3790,8 @@
+ 		drag_shove = 0;
+ 		resize_grab_world_x = grabc->geom.x;
+ 		resize_grab_world_y = grabc->geom.y;
+-		ex = grabc->scene->node.x + (int)llround(grabc->geom.width * m->zoom_scale);
+-		ey = grabc->scene->node.y + (int)llround(grabc->geom.height * m->zoom_scale);
++		ex = grabc->scene->node.x + (int)llround(grabc->geom.width * (grabc->special ? 1.0 : m->zoom_scale));
++		ey = grabc->scene->node.y + (int)llround(grabc->geom.height * (grabc->special ? 1.0 : m->zoom_scale));
+ 		wlr_cursor_warp_closest(cursor, NULL, ex, ey);
+ 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "se-resize");
+ 		break;
+@@ -3894,7 +3968,7 @@
+ 
+ 	dx = xs->x - (c->geom.x + (int)c->bw);
+ 	dy = xs->y - (c->geom.y + (int)c->bw);
+-	wl_list_for_each(w, &clients, link) {
++	wl_list_for_each(w, c->special && !seat->drag ? &special.windows : &clients, link) {
+ 		if (w == c || !client_is_x11(w) || client_is_unmanaged(w) || w->isfullscreen
+ 				|| !client_surface(w) || !client_surface(w)->mapped || !w->scene->node.enabled
+ 				|| (w != over && !x11covers(w, &box)))
+@@ -4273,7 +4347,9 @@
+ 
+ 	client_set_bounds(c, geo.width, geo.height);
+ 	c->geom = geo;
+-	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
++	if (c->special)
++		special_clamp(&c->geom, c->mon);
++	else if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
+ 		c->geom.width  = MAX(1 + 2 * (int)c->bw, c->geom.width);
+ 		c->geom.height = MAX(1 + 2 * (int)c->bw, c->geom.height);
+ 	} else
+@@ -4301,10 +4377,12 @@
+ 		}
+ 	}
+ 
++	if (c->special && client_is_x11(c))
++		special_origin(c);
+ 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
+ 			c->geom.height - 2 * c->bw);
+ 	/* This moved the X origin to the layout position: let x11pointer check it. */
+-	if (client_is_x11(c))
++	if (client_is_x11(c) && (!c->special || special.shown))
+ 		queue_pointer_refresh();
+ 	client_get_clip(c, &clip);
+ 	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
+@@ -4394,7 +4472,7 @@
+ void
+ setfullscreen(Client *c, int fullscreen)
+ {
+-	if (c->isfakefullscreen)
++	if (c->special || c->isfakefullscreen)
+ 		return;
+ 	/* On initial fullscreen map setmon already prepared the centred prev.
+ 	 * Repeated client requests must not replace it with the output box. */
+@@ -4555,6 +4633,8 @@
+ 	wl_list_init(&savedstates);
+ 	wl_signal_add(&backend->events.new_output, &new_output);
+ 
++	wl_list_init(&special.windows);
++	wlr_scene_node_set_enabled(&layers[LyrSpecial]->node, false);
+ 	wl_list_init(&clients);
+ 	wl_list_init(&fstack);
+ 
+@@ -4620,6 +4700,8 @@
+ 			&new_virtual_pointer);
+ 
+ 	seat = wlr_seat_create(dpy, "seat0");
++	LISTEN(&seat->events.pointer_grab_end, &special.pointer_end, special_grab_end);
++	LISTEN(&seat->events.keyboard_grab_end, &special.keyboard_end, special_grab_end);
+ 	wl_signal_add(&seat->pointer_state.events.focus_change, &pointer_focus_change);
+ 	wl_signal_add(&seat->keyboard_state.events.focus_change, &keyboard_focus_change);
+ 	wl_signal_add(&seat->events.request_set_cursor, &request_cursor);
+@@ -4754,10 +4836,10 @@
+ 		return;
+ 
+ 	thresh = MAGNET_SNAP_DIST;
+-	if (m->zoom_scale > 1e-9)
++	if (!c->special && m->zoom_scale > 1e-9)
+ 		thresh = (int)llround(MAGNET_SNAP_DIST / m->zoom_scale);
+ 	align_tol = ALIGN_SNAP_DIST;
+-	if (m->zoom_scale > 1e-9)
++	if (!c->special && m->zoom_scale > 1e-9)
+ 		align_tol = (int)llround(ALIGN_SNAP_DIST / m->zoom_scale);
+ 
+ 	cand.x = *nx;
+@@ -4768,10 +4850,10 @@
+ 	{
+ 		/* Snap to the visible work area, not the output's unprojected
+ 		 * rectangle in the middle of a zoomed-out canvas. */
+-		int left = (int)llround(canvas_x(m, m->w.x));
+-		int right = (int)llround(canvas_x(m, m->w.x + m->w.width));
+-		int top = (int)llround(canvas_y(m, m->w.y));
+-		int bottom = (int)llround(canvas_y(m, m->w.y + m->w.height));
++		int left = c->special ? m->w.x : (int)llround(canvas_x(m, m->w.x));
++		int right = c->special ? m->w.x + m->w.width : (int)llround(canvas_x(m, m->w.x + m->w.width));
++		int top = c->special ? m->w.y : (int)llround(canvas_y(m, m->w.y));
++		int bottom = c->special ? m->w.y + m->w.height : (int)llround(canvas_y(m, m->w.y + m->w.height));
+ 		int d = abs(cand.x - left);
+ 
+ 		if (d <= thresh) { best_dx = left - cand.x; have_dx = 1; }
+@@ -4783,6 +4865,12 @@
+ 		if (d <= thresh && (!have_dy || d < abs(best_dy))) { best_dy = bottom - cand.y - cand.height; have_dy = 1; }
+ 	}
+ 
++	if (c->special) {
++		*nx = MAX(m->w.x, MIN(*nx + best_dx, m->w.x + m->w.width - cand.width));
++		*ny = MAX(m->w.y, MIN(*ny + best_dy, m->w.y + m->w.height - cand.height));
++		return;
++	}
++
+ 	wl_list_for_each(o, &clients, link) {
+ 		int d;
+ 		if (o == c || o->isfullscreen || !VISIBLEON(o, m) || snap_yields(c, o, &cand))
+@@ -4850,6 +4938,14 @@
+ 		return;
+ 
+ 	thresh = RESIZE_MAGNET_SNAP_DIST;
++	if (c->special) {
++		int w = m->w.x + m->w.width - geo->x, h = m->w.y + m->w.height - geo->y;
++		if (geo->width >= w - thresh)
++			geo->width = w;
++		if (geo->height >= h - thresh)
++			geo->height = h;
++		return;
++	}
+ 	release = RESIZE_MAGNET_RELEASE_DIST;
+ 	if (m->zoom_scale > 1e-9) {
+ 		thresh = (int)llround((double)RESIZE_MAGNET_SNAP_DIST / m->zoom_scale);
+@@ -4979,7 +5075,7 @@
+ void
+ togglefullscreen(const Arg *arg)
+ {
+-	Client *sel = focustop(selmon);
++	Client *sel = selected(selmon);
+ 	if (sel)
+ 		setfullscreen(sel, !sel->isfullscreen);
+ }
+@@ -5224,11 +5320,19 @@
+ 	if (c->spawn == 1)
+ 		c->spawn = 2;
+ 	if (c == grabc) {
++		if (c->special)
++			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+ 		cursor_mode = CurNormal;
+ 		grabc = NULL;
+ 	}
+ 
+ 	openanim_abort(c);
++	if (c->special) {
++		special_unmap(c);
++		goto detached;
++	}
++	if (c == special.root)
++		special.root = NULL;
+ 	closeanim_start(c);
+ 
+ 	if (client_is_unmanaged(c)) {
+@@ -5248,6 +5352,7 @@
+ 		wl_list_remove(&c->flink);
+ 	}
+ 
++	detached:
+ 	if (c == waiting_geo_client)
+ 		waiting_geo_client = NULL;
+ 
+@@ -5341,6 +5446,8 @@
+ 		}
+ 	}
+ 
++	if (special_top())
++		special_layout(special_top()->mon ? special_top()->mon : selmon);
+ 	if (selmon && selmon->wlr_output->enabled) {
+ 		wl_list_for_each(c, &clients, link) {
+ 			if (!c->mon && client_surface(c)->mapped)
+@@ -5482,6 +5589,10 @@
+ 	for (layer = NUM_LAYERS - 1; !surface && layer >= 0; layer--) {
+ 		/* While locked only the lock screen takes the pointer: its background is a rect,
+ 		 * which would let the search fall through to a game below it. */
++		if (layer == LyrSpecial && !special.shown)
++			continue;
++		if (layer < LyrSpecial && special.shown && !seat->drag)
++			break;
+ 		if (locked && layer != LyrBlock)
+ 			continue;
+ 		if (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, nx, ny)))
+@@ -5517,6 +5628,10 @@
+ 			break;
+ 	}
+ 
++#ifdef XWAYLAND
++	if (special_ack.id && c && client_is_x11(c))
++		surface = NULL;
++#endif
+ 	if (psurface) *psurface = surface;
+ 	if (pc) *pc = c;
+ 	if (pl) *pl = l;
+@@ -5529,7 +5644,8 @@
+ 	Client *c = wl_container_of(listener, c, activate);
+ 
+ 	/* Do not hand the X keyboard back to a hidden fullscreen window. */
+-	if (!client_is_unmanaged(c) && (!c->isfullscreen || c == focustop(c->mon)))
++	if (!client_is_unmanaged(c) && c->special == special.shown
++			&& (!c->isfullscreen || c == focustop(c->mon)))
+ 		wlr_xwayland_surface_activate(c->surface.xwayland, 1);
+ }
+ 
+@@ -5554,6 +5670,10 @@
+ 	if (p && p != c && p->scene && client_surface(p)->mapped)
+ 		return client_is_unmanaged(p) ? p->owner : p;
+ 
++	wl_list_for_each(p, &special.windows, link)
++		if (same_x11_process(c, p))
++			return p;
++
+ 	/* Standalone fullscreen override-redirect games stay output-local. */
+ 	if (selmon && xs->width >= selmon->m.width && xs->height >= selmon->m.height)
+ 		return NULL;
+@@ -5569,7 +5689,7 @@
+ 				&& xs->y >= parent->y && xs->y < parent->y + parent->height)
+ 			return p;
+ 	}
+-	p = selmon ? focustop(selmon) : NULL;
++	p = selmon ? selected(selmon) : NULL;
+ 	if (p && client_is_x11(p) && (same_x11_process(c, p)
+ 			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_MENU)
+ 			|| wlr_xwayland_surface_has_window_type(xs, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DROPDOWN_MENU)
+@@ -5598,6 +5718,8 @@
+ 	Client *c = wl_container_of(listener, c, owner_destroy);
+ 
+ 	wl_list_remove(&c->owner_destroy.link);
++	if (c->owner->special)
++		wlr_scene_node_set_enabled(&c->scene->node, false);
+ 	c->owner = NULL;
+ 	wlr_scene_node_reparent(&c->scene->node, layers[LyrFloat]);
+ 	positionx11(c);
+@@ -5798,6 +5920,7 @@
+ 	pthread_attr_t attr;
+ 	sigset_t all, old;
+ 
++	special_unwatch();
+ 	if (xc)
+ 		xcb_disconnect(xc);
+ 	xc = NULL;
+@@ -6453,10 +6576,20 @@
+ 	double vx, vy;
+ 	Monitor *m;
+ 
+-	if (!animateinertia || !c || !(m = c->mon) || !inertia_candidate(c, m)
++	if (!animateinertia || !c || !(m = c->mon) || (!c->special && !inertia_candidate(c, m))
+ 			|| !inertia_movable(c) || !inertia_velocity(&vx, &vy, inertiaminstart))
+ 		return;
+ 
++	if (c->special) {
++		special.glide = (Glide){
++			.axis = {{c->geom.x, c->geom.width, vx, 0}, {c->geom.y, c->geom.height, vy, 0}},
++			.mass = (double)c->geom.width * c->geom.height, .client = c,
++		};
++		special.glide_ms = lilith_monotonic_ms();
++		wlr_output_schedule_frame(m->wlr_output);
++		return;
++	}
++
+ 	/* Bring any earlier throw to the release instant before adding this one. */
+ 	if (m->inertia_ms)
+ 		inertia_step(m);
+@@ -6474,6 +6607,8 @@
+ 	uint64_t now;
+ 	size_t n;
+ 
++	if (special.glide.client && special.glide.client->mon == m)
++		special_glide(m);
+ 	if (!m->inertia_ms)
+ 		return;
+ 	now = lilith_monotonic_ms();
+@@ -6742,7 +6877,7 @@
+ 	if (!m || c->isfullscreen || !client_surface(c)->mapped)
+ 		return;
+ 
+-	s  = m->zoom_scale;
++	s  = c->special ? 1.0 : m->zoom_scale;
+ 	w  = c->geom.width;
+ 	h  = c->geom.height;
+ 	gw     = MAX(1, (int)llround((double)w  * s));
+@@ -6751,7 +6886,10 @@
+ 	ob_s   = (int)llround((double)c->obw * s);
+ 	ib_s   = bw_pos - ob_s;
+ 
+-	wlr_scene_node_set_position(&c->scene->node,
++	if (c->special)
++		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
++	else
++		wlr_scene_node_set_position(&c->scene->node,
+ 			(int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x),
+ 			(int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y));
+ 	wlr_scene_node_set_position(&c->content->node, bw_pos, bw_pos);
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -127,7 +127,7 @@
+ ipc_client_box(Client *c, struct wlr_box *box)
+ {
+ 	int x = c->geom.x, y = c->geom.y;
+-	double s = c->mon && !c->isfullscreen ? c->mon->zoom_scale : 1.0;
++	double s = c->mon && !c->special && !c->isfullscreen ? c->mon->zoom_scale : 1.0;
+ 
+ 	if (c->scene)
+ 		wlr_scene_node_coords(&c->scene->node, &x, &y);
+@@ -162,7 +162,7 @@
+ ipc_state_json(IpcBuf *b)
+ {
+ 	Monitor *m;
+-	Client *c, *focused = selmon ? focustop(selmon) : NULL;
++	Client *c, *focused = selmon ? selected(selmon) : NULL;
+ 	int first = 1;
+ 
+ 	ipc_buf_printf(b, "{\"event\":\"state\",\"tagcount\":%d,\"locked\":%s,\"outputs\":[",
+@@ -200,7 +200,12 @@
+ 		first = 0;
+ 		ipc_client_json(b, c, focused);
+ 	}
+-	ipc_buf_add(b, "]}\n", 3);
++	ipc_buf_add(b, "]", 1);
++	if (special.root && special.root->special) {
++		ipc_buf_printf(b, ",\"special_visible\":%s,\"special\":", special.shown ? "true" : "false");
++		ipc_client_json(b, special.root, focused);
++	}
++	ipc_buf_add(b, "}\n", 2);
+ }
+ 
+ static void
+@@ -398,6 +403,9 @@
+ 	Client *c;
+ 	Monitor *m;
+ 
++	if (special.root)
++		ipc_buf_printf(b, "special shown=%d pending=%d effect=%d glide=%d\n",
++				special.shown, special.pending, glitch.tree != NULL, special.glide.client != NULL);
+ 	ipc_buf_printf(b, "cursor_mode=%u locked=%d waiting_geo=%s pending_geo=%d spawnregion=%d "
+ 			"resize_skips=%lu\n", cursor_mode, locked,
+ 			waiting_geo_client ? client_get_appid(waiting_geo_client) : "-",
+@@ -517,7 +525,7 @@
+ 		if (!strcmp(line, "state")) {
+ 			ipc_state_json(&b);
+ 		} else {
+-			Client *c = selmon ? focustop(selmon) : NULL;
++			Client *c = selmon ? selected(selmon) : NULL;
+ 			if (!c)
+ 				return ipc_write(cl, "err none\n", 9);
+ 			ipc_client_json(&b, c, c);
+@@ -640,6 +648,8 @@
+ 			animations = !animations;
+ 		else
+ 			reply = "err on|off|toggle\n";
++		if (!animations && glitch.tree)
++			glitch_step(special_top()->mon);
+ #else
+ 		reply = "err unsupported\n";
+ #endif
+@@ -834,7 +844,7 @@
+ 		if (m->wp_bg)
+ 			wlr_scene_rect_set_color(m->wp_bg, wallpaper_bgcolor);
+ 	}
+-	focused = selmon ? focustop(selmon) : NULL;
++	focused = selmon ? selected(selmon) : NULL;
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (!c->inner_border[0])
+ 			continue;
+--- a/src/client.h
++++ b/src/client.h
+@@ -348,7 +348,8 @@
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c)) {
+ 		wlr_xwayland_surface_configure(c->surface.xwayland,
+-				c->geom.x + c->bw, c->geom.y + c->bw, width, height);
++				c->special ? c->surface.xwayland->x : c->geom.x + (int)c->bw,
++				c->special ? c->surface.xwayland->y : c->geom.y + (int)c->bw, width, height);
+ 		return 0;
+ 	}
+ #endif
+--- /dev/null
++++ b/src/special.h
+@@ -0,0 +1,567 @@
++/* The special group borrows the real client trees. Only canvas clients have
++ * a place in clients/fstack, including the fullscreen still being presented. */
++static struct {
++	struct wl_list windows; /* head = most recently focused, link reused */
++	Client *root;           /* also tracks Equibop after a transfer */
++	struct wlr_box output;
++	Glide glide;
++	uint64_t glide_ms;
++	bool shown, wanted, pending, restore_cursor;
++	double x, y;
++	struct wl_listener pointer_end, keyboard_end;
++} special;
++
++static volatile sig_atomic_t equibop_pid;
++
++#ifdef XWAYLAND
++static void x11move(Client *w, int dx, int dy);
++
++/* Xwayland can consume the pointer enter before a ConfigureWindow in
++ * the same dispatch. In particular a parked X origin would clamp to the
++ * rightmost pixel of the game. Observe the real ConfigureNotify (even
++ * when wlroots already knows the position), without consuming it. */
++static struct { xcb_window_t id; int x, y; } special_ack;
++
++static bool
++special_configured(struct wlr_xwayland *xw, xcb_generic_event_t *event)
++{
++	xcb_configure_notify_event_t *e = (xcb_configure_notify_event_t *)event;
++	if (event->response_type == XCB_CONFIGURE_NOTIFY && e->window == special_ack.id
++			&& e->x == special_ack.x && e->y == special_ack.y) {
++		special_ack.id = 0;
++		xw->user_event_handler = NULL;
++		queue_pointer_refresh();
++	}
++	return false;
++}
++
++
++/* Two X windows share a Wayland seat client. An X game can keep an
++ * explicit XGrabPointer even after losing activation. For that crossing,
++ * require the X server's own enter before forwarding buttons or deltas.
++ * xc is the existing secondary X connection, never the xwm event queue. */
++static struct wl_event_source *special_watch;
++static xcb_window_t special_target;
++
++static void
++special_unwatch(void)
++{
++	uint32_t mask = 0;
++	if (!special_watch)
++		return;
++	wl_event_source_remove(special_watch);
++	special_watch = NULL;
++	if (xc && !xcb_connection_has_error(xc)) {
++		xcb_change_window_attributes(xc, special_target, XCB_CW_EVENT_MASK, &mask);
++		xcb_flush(xc);
++	}
++}
++
++static int
++special_enter(int fd, uint32_t events, void *data)
++{
++	xcb_generic_event_t *ev;
++	if (events & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
++		special_unwatch();
++		return 0;
++	}
++	while ((ev = xcb_poll_for_event(xc))) {
++		if (ev->response_type == XCB_ENTER_NOTIFY &&
++				((xcb_enter_notify_event_t *)ev)->event == special_target) {
++			special_unwatch();
++			queue_pointer_refresh();
++		}
++		free(ev);
++	}
++	return 0;
++}
++
++static void
++special_cross(Client *top, Client *old)
++{
++	uint32_t mask = XCB_EVENT_MASK_ENTER_WINDOW;
++	special_unwatch();
++	if (!xc || xcb_connection_has_error(xc) || !old || !old->isfullscreen
++			|| !client_is_x11(old) || !client_is_x11(top))
++		return;
++	special_target = top->surface.xwayland->window_id;
++	special_watch = wl_event_loop_add_fd(event_loop, xcb_get_file_descriptor(xc),
++			WL_EVENT_READABLE, special_enter, NULL);
++	if (special_watch) {
++		xcb_change_window_attributes(xc, special_target, XCB_CW_EVENT_MASK, &mask);
++		xcb_flush(xc);
++	}
++}
++
++static void
++special_forget_x(Client *c)
++{
++	if (client_is_x11(c) && special_target == c->surface.xwayland->window_id)
++		special_unwatch();
++	if (client_is_x11(c) && special_ack.id == c->surface.xwayland->window_id) {
++		special_ack.id = 0;
++		if (xwayland)
++			xwayland->user_event_handler = NULL;
++	}
++}
++#endif
++
++static Client *
++special_top(void)
++{
++	Client *c;
++	return wl_list_empty(&special.windows) ? NULL
++			: wl_container_of(special.windows.next, c, link);
++}
++
++static Client *
++selected(Monitor *m)
++{
++	Client *c = special.shown ? special_top() : NULL;
++	return c && c->mon == m ? c : focustop(m);
++}
++
++static bool
++special_member(Client *c)
++{
++#ifdef XWAYLAND
++	if (c && c->owner)
++		c = c->owner;
++#endif
++	return c && c->special;
++}
++
++static bool
++equibop(Client *c)
++{
++	pid_t pid;
++	if (!strcasecmp(client_get_appid(c), "equibop"))
++		return true;
++#ifdef XWAYLAND
++	if (client_is_x11(c)) {
++		struct wlr_xwayland_surface *xs = c->surface.xwayland;
++		if (xs->instance && !strcasecmp(xs->instance, "equibop"))
++			return true;
++		pid = xs->pid;
++	} else
++#endif
++		wl_client_get_credentials(wl_resource_get_client(client_surface(c)->resource),
++				&pid, NULL, NULL);
++	return pid > 0 && pid == equibop_pid;
++}
++
++static void
++special_clamp(struct wlr_box *g, Monitor *m)
++{
++	struct wlr_box b = m->w;
++	g->width = MIN(g->width, b.width);
++	g->height = MIN(g->height, b.height);
++	g->x = MAX(b.x, MIN(g->x, b.x + b.width - g->width));
++	g->y = MAX(b.y, MIN(g->y, b.y + b.height - g->height));
++}
++
++/* Disabling a scene node alone cannot remove it from Xwayland's root
++ * hit test. Park it with its menus, and restore its origin before enter. */
++static void
++special_origin(Client *c)
++{
++#ifdef XWAYLAND
++	if (client_is_x11(c) && c->mon && client_surface(c)->mapped) {
++		struct wlr_xwayland_surface *xs = c->surface.xwayland;
++		int x = special.shown ? c->geom.x + (int)c->bw : INT16_MAX - MAX(xs->width, c->geom.width);
++		int y = c->geom.y + (int)c->bw;
++		if (xwayland && (xs->x != x || xs->y != y)) {
++			special_ack.id = xs->window_id;
++			special_ack.x = x;
++			special_ack.y = y;
++			xwayland->user_event_handler = special_configured;
++		}
++		x11move(c, x - xs->x, y - xs->y);
++	}
++#endif
++}
++
++static void
++special_layout(Monitor *m)
++{
++	Client *c;
++	special.glide.client = NULL;
++	wl_list_for_each(c, &special.windows, link) {
++		struct wlr_box g = c->geom;
++		c->mon = m;
++		if (!m)
++			continue;
++		g.x += m->w.x - special.output.x;
++		g.y += m->w.y - special.output.y;
++		client_set_scale(client_surface(c), m->wlr_output->scale);
++		resize(c, g, 1);
++	}
++	if (m)
++		special.output = m->w;
++}
++
++static bool
++special_busy(void)
++{
++	return locked || seat->drag || exclusive_focus || cursor_mode != CurNormal
++			|| seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat)
++			|| wlr_seat_keyboard_has_grab(seat);
++}
++
++/* Sibling of the interactive layers: these thin palette cuts never take
++ * input, even on the first frame. Only the real client supplies pixels. */
++static struct {
++	struct wlr_scene_tree *tree;
++	struct wlr_scene_rect *cut[6];
++	uint64_t start;
++	bool closing;
++} glitch;
++
++static void
++glitch_stop(void)
++{
++	if (glitch.tree) {
++		wlr_scene_node_destroy(&glitch.tree->node);
++		memset(&glitch, 0, sizeof(glitch));
++	}
++}
++
++static void special_display(bool show);
++
++static void
++glitch_step(Monitor *m)
++{
++	Client *c = special_top();
++	struct wlr_box b;
++	uint64_t elapsed;
++	int i, phase;
++	double t;
++	bool closing = glitch.closing;
++
++	if (!c || c->mon != m)
++		return;
++	elapsed = lilith_monotonic_ms() - glitch.start;
++	t = (double)elapsed / (closing ? 116 : 174);
++	if (!animations || t >= 1) {
++		glitch_stop();
++		if (closing) {
++			if (special_busy())
++				special.pending = true;
++			else
++				special_display(false);
++		}
++		return;
++	}
++	b = c->geom;
++	phase = (int)(elapsed / 31);
++	for (i = 0; i < 6; ++i) {
++		float color[4];
++		int row = i / 2, jitter = (phase * 7 + row * 3) % 11;
++		int w = MIN(b.width, 8 + (int)((22 + jitter * 5) * (closing ? t : 1 - t)));
++		int x = row == 1 ? b.width - w : 0;
++		int y = row == 0 ? 3 : row == 1 ? b.height / 3 : b.height - 9;
++		palette_set(color, palette[i % 2 ? PalUrgent : PalAccent]);
++		color[3] *= (float)((closing ? t : 1 - t) * (i % 2 ? 0.38 : 0.72));
++		wlr_scene_rect_set_color(glitch.cut[i], color);
++		wlr_scene_rect_set_size(glitch.cut[i], w, i % 2 ? 1 : 2);
++		wlr_scene_node_set_position(&glitch.cut[i]->node, b.x + x + (i % 2 ? jitter - 5 : 0),
++				b.y + y + (i % 2) * 4);
++	}
++	wlr_output_schedule_frame(m->wlr_output);
++}
++
++static bool
++glitch_start(bool closing)
++{
++	int i;
++	glitch_stop();
++	if (!animations || !specialglitch || !special_top()->mon || special_top()->mon->asleep)
++		return false;
++	if (!(glitch.tree = wlr_scene_tree_create(&scene->tree)))
++		return false;
++	wlr_scene_node_place_above(&glitch.tree->node, &layers[LyrSpecial]->node);
++	for (i = 0; i < 6; ++i) {
++		if (!(glitch.cut[i] = wlr_scene_rect_create(glitch.tree, 1, 1, focused_outer_border_color))) {
++			glitch_stop();
++			return false;
++		}
++	}
++	glitch.start = lilith_monotonic_ms();
++	glitch.closing = closing;
++	glitch_step(special_top()->mon);
++	return true;
++}
++
++static void
++special_display(bool show)
++{
++	Client *c, *top = special_top();
++	if (special.shown == show || !top)
++		return;
++	if (show) {
++		if (!selmon)
++			return;
++		if (top->mon != selmon || !wlr_box_equal(&special.output, &selmon->w))
++			special_layout(selmon);
++		special.restore_cursor = active_constraint != NULL;
++		special.x = cursor->x;
++		special.y = cursor->y;
++	}
++	glitch_stop();
++	special.wanted = special.shown = show;
++#ifdef XWAYLAND
++	special_cross(top, show ? focustop(selmon) : NULL);
++#endif
++	special.glide.client = NULL;
++	wl_list_for_each(c, &special.windows, link) {
++		c->inertia = 0;
++		special_origin(c);
++	}
++	wlr_scene_node_set_enabled(&layers[LyrSpecial]->node, show);
++	if (show && (cursor->x < top->geom.x + (int)top->bw || cursor->y < top->geom.y + (int)top->bw
++			|| cursor->x >= top->geom.x + top->geom.width - (int)top->bw
++			|| cursor->y >= top->geom.y + top->geom.height - (int)top->bw))
++		wlr_cursor_warp_closest(cursor, NULL, top->geom.x + top->geom.width / 2,
++				top->geom.y + top->geom.height / 2);
++	if (!show && special.restore_cursor)
++		wlr_cursor_warp_closest(cursor, NULL, special.x, special.y);
++	focusclient(show ? top : focustop(selmon), 1);
++	if ((!show && !focustop(selmon)) || (show && !seat->pointer_state.focused_surface))
++		motionnotify(0, NULL, 0, 0, 0, 0);
++	checkidleinhibitor(NULL);
++	if (show)
++		glitch_start(false);
++	ipc_notify();
++}
++
++static void
++special_adopt(Client *c, Monitor *m, bool centered)
++{
++	c->special = true;
++	c->isfloating = 1;
++	c->inertia = c->evict = 0;
++	c->spawn = 2;
++	c->mon = m;
++	c->tags = 0;
++	wl_list_insert(&special.windows, &c->link);
++	wlr_scene_node_reparent(&c->scene->node, layers[LyrSpecial]);
++	if (m) {
++		if (centered) {
++			c->geom.x = m->w.x + (m->w.width - c->geom.width) / 2;
++			c->geom.y = m->w.y + (m->w.height - c->geom.height) / 2;
++		}
++		special.output = m->w;
++		client_set_scale(client_surface(c), m->wlr_output->scale);
++		resize(c, c->geom, 1);
++	}
++	wlr_scene_node_set_enabled(&c->scene->node, true);
++}
++
++static void
++special_recall(void)
++{
++	Client *c = special.root, *w, *tmp;
++	Monitor *m = c->mon;
++	struct wlr_box g;
++
++	if (c->isfullscreen)
++		setfullscreen(c, 0);
++	openanim_abort(c);
++	ipc_client_box(c, &g);
++	wl_list_remove(&c->link);
++	wl_list_remove(&c->flink);
++	c->geom = g;
++	special_adopt(c, selmon, !wlr_box_contains_point(&selmon->w,
++			g.x + g.width / 2, g.y + g.height / 2));
++	wl_list_for_each_safe(w, tmp, &clients, link) {
++		if (client_get_parent(w) != c)
++			continue;
++		openanim_abort(w);
++		wl_list_remove(&w->link);
++		wl_list_remove(&w->flink);
++		special_adopt(w, selmon, true);
++	}
++	if (m)
++		fullscreen_restack(m);
++}
++
++/* Finish a queued toggle only after the last release / real grab end.
++ * The idle used for ordinary pointer repair coalesces nested grab ends. */
++static void
++special_sync(void)
++{
++	if (!special.pending || !selmon || special_busy() || !special.root)
++		return;
++	special.pending = false;
++	if (special.wanted && !special.root->special)
++		special_recall();
++	if (special.shown) {
++		if (special.wanted) {
++			if (glitch.closing)
++				glitch_start(false);
++			return;
++		}
++		if (glitch_start(true))
++			return;
++	}
++	special_display(special.wanted);
++}
++
++static void
++special_grab_end(struct wl_listener *listener, void *data)
++{
++	if (special.pending)
++		queue_pointer_refresh();
++}
++
++static void
++special_toggle(const Arg *arg)
++{
++	if (!special.root && !equibop_pid) {
++		sigset_t mask, prev;
++		pid_t pid;
++
++		/* The existing SIGCHLD reaper also releases failed launches.
++		 * Publish the pid before even a failed exec can be reaped. */
++		sigemptyset(&mask);
++		sigaddset(&mask, SIGCHLD);
++		sigprocmask(SIG_BLOCK, &mask, &prev);
++		pid = fork();
++		if (!pid) {
++			sigprocmask(SIG_SETMASK, &prev, NULL);
++			dup2(STDERR_FILENO, STDOUT_FILENO);
++			setsid();
++			execlp("equibop", "equibop", (char *)NULL);
++			_exit(127);
++		}
++		equibop_pid = pid > 0 ? pid : 0;
++		sigprocmask(SIG_SETMASK, &prev, NULL);
++		if (pid < 0)
++			return;
++		special.wanted = true;
++	} else {
++		special.wanted = !special.wanted;
++	}
++	special.pending = true;
++	special_sync();
++}
++
++static bool
++special_map(Client *c)
++{
++	Monitor *m;
++	if (!special_member(client_get_parent(c)) && !equibop(c))
++		return false;
++	if (!special.root) {
++		special.root = c;
++		if (!special.pending)
++			special.pending = special.wanted = true;
++	} else if (!special.root->special) {
++		return false;
++	}
++	m = special.root == c ? selmon : special.root->mon;
++	c->isfullscreen = 0;
++	c->ibw = innerborderpx;
++	c->obw = outerborderpx;
++	c->bw = c->ibw + c->obw;
++	special_adopt(c, m, true);
++	if (special.shown)
++		focusclient(c, 1);
++	else {
++		special_sync();
++		if (!special.shown)
++			special_origin(c);
++	}
++	return true;
++}
++
++static void
++special_unmap(Client *c)
++{
++	bool last = special.windows.next == &c->link && special.windows.prev == &c->link;
++	if (special.glide.client == c)
++		special.glide.client = NULL;
++	if (last) {
++		special.pending = special.wanted = false;
++		special_display(false);
++	}
++#ifdef XWAYLAND
++	special_forget_x(c);
++#endif
++	wl_list_remove(&c->link);
++	c->special = false;
++	c->mon = NULL;
++	if (c == special.root)
++		special.root = special_top();
++	if (special.shown)
++		focusclient(special_top(), 1);
++}
++
++static void
++special_transfer(const Arg *arg)
++{
++	Client *c, *tmp, *top = special_top();
++	Monitor *m;
++	int tag;
++
++	if (!special.shown || !top || client_surface(top) != seat->keyboard_state.focused_surface
++			|| special_busy() || !(m = top->mon))
++		return;
++	tag = getcurrenttag(m);
++	glitch_stop();
++	special.pending = special.shown = special.wanted = false;
++	special.glide.client = NULL;
++	wlr_scene_node_set_enabled(&layers[LyrSpecial]->node, false);
++	wl_list_for_each_reverse_safe(c, tmp, &special.windows, link) {
++		struct wlr_box g = c->geom;
++#ifdef XWAYLAND
++		special_forget_x(c);
++#endif
++		g.x = (int)llround(canvas_x(m, g.x));
++		g.y = (int)llround(canvas_y(m, g.y));
++		g.width = (int)llround(g.width / m->zoom_scale);
++		g.height = (int)llround(g.height / m->zoom_scale);
++		c->inertia = c->special = false;
++		c->home_cx = m->canvas[tag].cx;
++		c->home_cy = m->canvas[tag].cy;
++		c->tags = m->tagset[m->seltags];
++		wl_list_remove(&c->link);
++		wl_list_insert(&clients, &c->link);
++		wl_list_insert(&fstack, &c->flink);
++		wlr_scene_node_reparent(&c->scene->node, layers[LyrTile]);
++		resize(c, g, 1);
++	}
++	m->canvas_focused = false;
++	arrange(m);
++	printstatus();
++}
++
++/* One stack-independent body uses the same drag samples and decay as
++ * canvas windows. Stop only the component that met a viewport edge. */
++static void
++special_glide(Monitor *m)
++{
++	Glide *g = &special.glide;
++	Client *c = g->client;
++	uint64_t now = lilith_monotonic_ms();
++	int x, y, px, py;
++	glide_step(g, 1, (double)(now - special.glide_ms) / 1000, inertiatau, inertiaminspeed);
++	special.glide_ms = now;
++	px = x = (int)llround(g->axis[0].p);
++	py = y = (int)llround(g->axis[1].p);
++	snap_edges(c, m, &x, &y);
++	if (x != px) {
++		g->axis[0].p = x;
++		g->axis[0].v = 0;
++	}
++	if (y != py) {
++		g->axis[1].p = y;
++		g->axis[1].v = 0;
++	}
++	if (x != c->geom.x || y != c->geom.y)
++		canvas_move_window(c, x, y);
++	if (g->axis[0].v || g->axis[1].v)
++		wlr_output_schedule_frame(m->wlr_output);
++	else
++		g->client = NULL;
++}

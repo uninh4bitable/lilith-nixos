@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 10:54:04 -0400
+Subject: [PATCH 09/11] layers: give the keyboard back when a layer stops
+ asking for it
+
+A layer surface that becomes keyboard-interactive takes the keyboard (exclusive_focus), but
+only its unmap handed it back. A surface can drop keyboard interactivity while staying mapped:
+The bar of the shell does so every time one of its panels closes. The keyboard then stayed on the
+invisible bar: terminals stopped taking input, and clicking a window could not refocus it
+because focusclient leaves a focused top-layer surface alone. arrangelayers now clears that
+focus and focuses the top window when no layer on the monitor wants the keyboard any more.
+
+lilithctl debug also prints where the keyboard is (window or layer, and which).
+---
+ src/ipc.h    | 12 ++++++++++++
+ src/lilith.c | 14 ++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index 2fc5f07..719f484 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -328,6 +328,18 @@ ipc_debug(IpcBuf *b)
+ 			"resize_skips=%lu\n", cursor_mode, locked,
+ 			waiting_geo_client ? client_get_appid(waiting_geo_client) : "-",
+ 			has_pending_spawn_geo, spawnregion_active, ipc_dbg_resize_skips);
++	{
++		struct wlr_surface *ks = seat->keyboard_state.focused_surface;
++		Client *kc = NULL;
++		LayerSurface *kl = NULL;
++		int kt = ks ? toplevel_from_wlr_surface(ks, &kc, &kl) : -1;
++		ipc_buf_printf(b, "kbfocus=%s:%s exclusive=%s\n",
++				!ks ? "none" : kt == LayerShell ? "layer" : kc ? "window" : "other",
++				kt == LayerShell && kl ? kl->layer_surface->namespace
++					: kc ? client_get_appid(kc) : "-",
++				!exclusive_focus ? "-" : ((LayerSurface *)exclusive_focus)->type == LayerShell
++					? "layer" : "window");
++	}
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+diff --git a/src/lilith.c b/src/lilith.c
+index 75f491b..6fd310d 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -800,6 +800,20 @@ arrangelayers(Monitor *m)
+ 			return;
+ 		}
+ 	}
++
++	/* No layer here wants the keyboard. One that held it can stop asking while staying mapped
++	 * (a shell panel closing inside an always-mapped bar); only an unmap used to hand the
++	 * keyboard back, so typing kept going to the invisible surface while clicks on windows
++	 * could not take it (focusclient leaves a focused top layer alone). Give it back to the
++	 * top window, as an unmap does. */
++	if (!locked && exclusive_focus && ((LayerSurface *)exclusive_focus)->type == LayerShell
++			&& ((LayerSurface *)exclusive_focus)->mon == m) {
++		l = exclusive_focus;
++		exclusive_focus = NULL;
++		if (l->layer_surface->surface == seat->keyboard_state.focused_surface)
++			wlr_seat_keyboard_notify_clear_focus(seat);
++		focusclient(focustop(m), 1);
++	}
+ }
+ 
+ void
+-- 
+2.56.1
+

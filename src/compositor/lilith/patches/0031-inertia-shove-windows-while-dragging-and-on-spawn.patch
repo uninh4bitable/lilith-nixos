@@ -1,0 +1,904 @@
+Subject: [PATCH] inertia: shove windows while dragging and on spawn
+
+A held window is driven by the pointer: each motion event sweeps its
+path through the same solver, without friction, and carries whatever it
+meets at the smoothed hand velocity a release would measure. Contacts
+with a driven body are inelastic, so a sustained push neither bounces
+nor builds up speed. The held window is a fixed obstacle to windows in
+flight. Super+Ctrl+drag (moveover) passes over windows instead.
+
+On its first placement a new toplevel keeps its box and sends each
+window it covers out through the side planned on a copy of the scene:
+the side that frees it, adds no overlap elsewhere and sweeps the least
+area, chains included. The window glides out at exactly the speed the
+friction law needs for that distance and drives through what it meets.
+
+Dialogs with a parent and shell windows are ghosts: they glide when
+thrown but collide with nothing. An opening window is already a body.
+The magnet lets go of windows being pushed or in flight. The IPC debug
+dump reports whether an output's inertia clock runs.
+
+diff --git a/src/inertia.h b/src/inertia.h
+index a3e0a3b..7001762 100644
+--- a/src/inertia.h
++++ b/src/inertia.h
+@@ -14,6 +14,8 @@ typedef struct {
+ typedef struct {
+ 	GlideAxis axis[2];
+ 	double mass; /* zero denotes an immovable obstacle */
++	bool driven; /* keeps its own course: shoves others, stops only at obstacles */
++	bool ghost; /* glides through everything, and nothing collides with it */
+ 	struct Client *client;
+ } Glide;
+ 
+@@ -50,10 +52,20 @@ glide_sweep(Glide *bodies, size_t i, size_t j, int k, GlideHit *hit)
+ 	*hit = (GlideHit){i, j, k, t};
+ }
+ 
++/* Neither a fixed nor a driven body yields to an impact. */
++static inline bool
++glide_rigid(const Glide *g)
++{
++	return g->driven || g->mass == 0;
++}
++
+ /* A single soft impact preserves tangential velocity and normal momentum.
+  * If several windows close against each other at the same instant, combine
+  * their normal velocities inelastically. This terminates even in a packed
+- * row against a fixed window, without repeated tiny bounces. */
++ * row against a fixed window, without repeated tiny bounces. A driven body
++ * carries whatever it meets at its own normal speed, without a bounce that
++ * would open and close a gap on every update. A fixed body stops it, and so
++ * does a driven body coming the other way. */
+ static void
+ glide_impact(Glide *b, size_t n, GlideHit hit)
+ {
+@@ -61,21 +73,17 @@ glide_impact(Glide *b, size_t n, GlideHit hit)
+ 	int k = hit.axis;
+ 	GlideAxis *a = &b[hit.a].axis[k], *z = &b[hit.b].axis[k];
+ 	double ma = b[hit.a].mass, mz = b[hit.b].mass;
+-	double impulse, mass = 0, momentum = 0;
++	double impulse, mass = 0, momentum = 0, lo = 0, hi = 0, v;
+ 	size_t ga = a->group, gz = z->group, i;
+ 	/* A member of an already pooled group hit the speed cutoff.
+ 	 * Absorb the remaining inward motion instead of reviving it. */
+-	bool fixed = ga == gz && ga != n;
++	bool fixed = ga == gz && ga != n, driven = false;
+ 
+ 	if (ga == n)
+ 		a->group = hit.a;
+ 	if (gz == n)
+ 		z->group = hit.b;
+-	if (ga == n && gz == n) {
+-		if (!ma || !mz) {
+-			a->v = z->v = 0;
+-			return;
+-		}
++	if (ga == n && gz == n && !glide_rigid(&b[hit.a]) && !glide_rigid(&b[hit.b])) {
+ 		impulse = (1 + restitution) * (a->v - z->v) / (ma + mz);
+ 		a->v -= impulse * mz;
+ 		z->v += impulse * ma;
+@@ -88,23 +96,32 @@ glide_impact(Glide *b, size_t n, GlideHit hit)
+ 		if (axis->group != ga && axis->group != gz)
+ 			continue;
+ 		axis->group = ga;
+-		fixed |= b[i].mass == 0;
++		if (b[i].driven) {
++			driven = true;
++			lo = fmin(lo, axis->v);
++			hi = fmax(hi, axis->v);
++		} else {
++			fixed |= b[i].mass == 0;
++		}
+ 		mass += b[i].mass;
+ 		momentum += b[i].mass * axis->v;
+ 	}
++	if (fixed || (lo < 0 && hi > 0))
++		v = 0;
++	else if (driven)
++		v = hi > 0 ? hi : lo;
++	else
++		v = momentum / mass;
+ 	for (i = 0; i < n; i++)
+ 		if (b[i].axis[k].group == ga)
+-			b[i].axis[k].v = fixed ? 0 : momentum / mass;
++			b[i].axis[k].v = v;
+ }
+ 
+-/* All velocities share exp(-t/tau). In the integrated time coordinate
+- * s = tau * (1 - exp(-t/tau)), each flight is linear and impulses scale
+- * identically. Solve first contact and the speed cutoff exactly, then
+- * decay once, regardless of the number of impacts in the frame. */
++/* Advance by integrated time `remaining`, then scale velocities by `decay`.
++ * Contacts and the cutoff are solved in the linear time coordinate. */
+ static bool
+-glide_step(Glide *b, size_t n, double dt, double tau, double cutoff)
++glide_run(Glide *b, size_t n, double remaining, double decay, double tau, double cutoff)
+ {
+-	double decay = exp(-dt / tau), remaining = tau * (1 - decay);
+ 	double elapsed = 0;
+ 	size_t i, j;
+ 	/* Bound pathological contact storms by the number of candidate pairs.
+@@ -131,6 +148,8 @@ glide_step(Glide *b, size_t n, double dt, double tau, double cutoff)
+ 					stop = true;
+ 				}
+ 			}
++			if (b[i].ghost)
++				continue;
+ 			/* Never visit stationary/stationary pairs. */
+ 			if (scans-- == 0) {
+ 				for (j = 0; j < n; j++)
+@@ -138,7 +157,7 @@ glide_step(Glide *b, size_t n, double dt, double tau, double cutoff)
+ 				return false;
+ 			}
+ 			for (j = 0; j < n; j++) {
+-				if (i == j || (j < i && (b[j].axis[0].v || b[j].axis[1].v)))
++				if (i == j || b[j].ghost || (j < i && (b[j].axis[0].v || b[j].axis[1].v)))
+ 					continue;
+ 				glide_sweep(b, i, j, 0, &hit);
+ 				glide_sweep(b, i, j, 1, &hit);
+@@ -185,4 +204,186 @@ glide_step(Glide *b, size_t n, double dt, double tau, double cutoff)
+ 	return active;
+ }
+ 
++/* All velocities share exp(-t/tau). In the integrated time coordinate
++ * s = tau * (1 - exp(-t/tau)), each flight is linear and impulses scale
++ * identically. Solve first contact and the speed cutoff exactly, then
++ * decay once, regardless of the number of impacts in the frame. An
++ * infinite dt runs the scene to rest. */
++static bool
++glide_step(Glide *b, size_t n, double dt, double tau, double cutoff)
++{
++	double decay = exp(-dt / tau);
++
++	return glide_run(b, n, tau * (1 - decay), decay, tau, cutoff);
++}
++
++/* Longest sub-step of a shove, in canvas units: the most a body may keep
++ * sliding after the pusher passes its corner within one sub-step. */
++#define GLIDE_SHOVE_STEP 4.0
++#define GLIDE_SHOVE_STEPS 64
++
++/* Move body h by (dx, dy) in one instant, as a held window follows the
++ * pointer, and shove whatever lies in its way, chains included. Everything
++ * else is still for that instant. Sub-steps start every body at rest again,
++ * so a body moves only while something pushes it. A shoved body leaves at
++ * least at (ux, uy) along each axis it was pushed on, keeps any faster motion
++ * of its own that way and its tangential motion, and never moves back into
++ * the pusher. It no longer follows a course of its own. Its velocity can only
++ * grow up to the pusher's, so repeated pushes never build up energy. orig
++ * receives the scene as it was. The caller places h itself: a fixed window can
++ * stop h here, but not the pointer. Returns whether any other body moved. */
++static bool
++glide_shove(Glide *b, Glide *orig, size_t n, size_t h, double dx, double dy, double ux, double uy)
++{
++	double span = fmax(fabs(dx), fabs(dy));
++	size_t i, s, steps = span > GLIDE_SHOVE_STEP * GLIDE_SHOVE_STEPS ? GLIDE_SHOVE_STEPS
++		: (size_t)ceil(span / GLIDE_SHOVE_STEP);
++	bool moved = false;
++	int k;
++
++	for (i = 0; i < n; i++)
++		orig[i] = b[i];
++	for (s = 0; s < steps; s++) {
++		for (i = 0; i < n; i++) {
++			b[i].axis[0].v = b[i].axis[1].v = 0;
++			b[i].driven = false;
++		}
++		/* Each sub-step starts h on its own path, even where a fixed window stopped it. */
++		b[h].axis[0].p = orig[h].axis[0].p + dx * s / steps;
++		b[h].axis[1].p = orig[h].axis[1].p + dy * s / steps;
++		b[h].axis[0].v = dx / steps;
++		b[h].axis[1].v = dy / steps;
++		b[h].driven = true;
++		glide_run(b, n, 1, 1, 1, 0);
++	}
++	for (i = 0; i < n; i++) {
++		bool pushed = false;
++
++		for (k = 0; k < 2; k++) {
++			GlideAxis *a = &b[i].axis[k];
++			double d = a->p - orig[i].axis[k].p, u = k ? uy : ux, v = orig[i].axis[k].v;
++
++			a->v = v;
++			if (i == h || d == 0)
++				continue;
++			pushed = true;
++			a->v = d > 0 ? fmax(fmax(v, u), 0) : fmin(fmin(v, u), 0);
++		}
++		b[i].driven = orig[i].driven && !pushed && i != h;
++		moved |= pushed;
++	}
++	return moved;
++}
++
++/* Overlap of two bodies, as an area. Touching edges do not overlap. */
++static inline double
++glide_overlap(const Glide *a, const Glide *b)
++{
++	double area = 1;
++	int k;
++
++	for (k = 0; k < 2; k++) {
++		double o = fmin(a->axis[k].p + a->axis[k].size, b->axis[k].p + b->axis[k].size)
++			- fmax(a->axis[k].p, b->axis[k].p);
++		if (o <= 0)
++			return 0;
++		area *= o;
++	}
++	return area;
++}
++
++/* Distance body k must travel to clear body s through one of its sides:
++ * 0 +x, 1 -x, 2 +y, 3 -y. */
++static inline double
++glide_exit(const Glide *b, size_t k, size_t s, int side)
++{
++	const GlideAxis *a = &b[k].axis[side >> 1], *z = &b[s].axis[side >> 1];
++
++	return side & 1 ? a->p + a->size - z->p : z->p + z->size - a->p;
++}
++
++/* Overlap that grew between two states of a scene, over all pairs except
++ * those with body s. Sweeps ignore overlapping pairs, so a pair already
++ * overlapping, such as a window still leaving another, could otherwise slide
++ * further onto each other. */
++static double
++glide_overlap_growth(const Glide *was, const Glide *now, size_t n, size_t s)
++{
++	double grown = 0;
++	size_t i, j;
++
++	for (i = 0; i < n; i++)
++		for (j = i + 1; j < n; j++)
++			if (i != s && j != s)
++				grown += fmax(glide_overlap(&now[i], &now[j]) - glide_overlap(&was[i], &was[j]), 0);
++	return grown;
++}
++
++/* Send body k out of body s, which keeps its place: a new window appearing
++ * over an older one. Try the four sides on a copy of the scene, with s and
++ * every body not already leaving held still, and run each to rest. Keep the
++ * side that frees s the most, then the one that adds the least overlap
++ * elsewhere, then the one that sweeps the least area over all bodies moved,
++ * chains included. Exact ties keep the earlier side, so coincident centres
++ * always resolve the same way. The launch speed covers exactly the exit
++ * distance under the common friction law, and k drives through whatever it
++ * meets. A body already leaving keeps its course and is only sped up as
++ * needed, so it never turns abruptly. tmp holds n bodies. Returns whether k
++ * now moves. */
++static bool
++glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, double cutoff)
++{
++	double start = glide_overlap(&b[k], &b[s]), left = start, grown = INFINITY, work = INFINITY;
++	int side, best = -1;
++	size_t i;
++
++	if (k == s || !start || !b[k].mass || b[k].ghost || b[s].ghost)
++		return false;
++	if (b[k].driven && (b[k].axis[0].v != 0) != (b[k].axis[1].v != 0)) {
++		int ax = b[k].axis[0].v ? 0 : 1;
++		double v = b[k].axis[ax].v;
++		double need = glide_exit(b, k, s, 2 * ax + (v < 0)) / tau + cutoff;
++
++		if (fabs(v) < need)
++			b[k].axis[ax].v = v < 0 ? -need : need;
++		return true;
++	}
++	for (side = 0; side < 4; side++) {
++		int ax = side >> 1;
++		double v = glide_exit(b, k, s, side) / tau + cutoff, l, g, w = 0;
++
++		for (i = 0; i < n; i++) {
++			tmp[i] = b[i];
++			if (!tmp[i].driven || i == s)
++				tmp[i].axis[0].v = tmp[i].axis[1].v = 0;
++		}
++		tmp[s].mass = 0;
++		tmp[s].driven = false;
++		tmp[k].axis[ax].v = side & 1 ? -v : v;
++		tmp[k].axis[1 - ax].v = 0;
++		tmp[k].driven = true;
++		glide_step(tmp, n, INFINITY, tau, cutoff);
++		l = glide_overlap(&tmp[k], &tmp[s]);
++		for (i = 0; i < n; i++)
++			w += b[i].mass * (fabs(tmp[i].axis[0].p - b[i].axis[0].p)
++				+ fabs(tmp[i].axis[1].p - b[i].axis[1].p));
++		if (l >= start * (1 - 1e-9))
++			continue;
++		g = glide_overlap_growth(b, tmp, n, s);
++		if (best < 0 || l < left - 1e-9 * start || (l <= left + 1e-9 * start
++				&& (g < grown - 1e-9 * start || (g <= grown + 1e-9 * start && w < work * (1 - 1e-9))))) {
++			best = side;
++			left = l;
++			grown = g;
++			work = w;
++		}
++	}
++	if (best < 0)
++		return false;
++	b[k].axis[best >> 1].v = (best & 1 ? -1 : 1) * (glide_exit(b, k, s, best) / tau + cutoff);
++	b[k].axis[1 - (best >> 1)].v = 0;
++	b[k].driven = true;
++	return true;
++}
++
+ #endif
+diff --git a/src/ipc.h b/src/ipc.h
+index 33cf440..a44f65f 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -424,12 +424,13 @@ ipc_debug(IpcBuf *b)
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
+ 				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d tearing=%d "
+-				"foreign=%d exporter=%s scanout=%s\n",
++				"foreign=%d exporter=%s scanout=%s inertia=%d\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
+ 				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout, m->tearing,
+ 				m->foreign, m->exporter[0] ? m->exporter : "-",
+-				scanout_policy == ScanoutAll ? "on" : scanout_policy == ScanoutOff ? "off" : "native");
++				scanout_policy == ScanoutAll ? "on" : scanout_policy == ScanoutOff ? "off" : "native",
++				m->inertia_ms != 0);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+@@ -597,6 +598,7 @@ ipc_handle(IpcClient *cl, char *line)
+ 				spawnregion_active = 0;
+ 				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+ 				focusclient(c, 1);
++				inertia_spawn(c);
+ 			}
+ 		}
+ 	} else if (!strcmp(line, "close")) {
+diff --git a/src/lilith.c b/src/lilith.c
+index 8204f7f..abe64ef 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -175,6 +175,8 @@ typedef struct Client {
+ 	int inertia;
+ 	double ivx, ivy;
+ 	double irx, iry;
++	int evict; /* leaving a new window's place on a course of its own */
++	int spawn; /* 0 never mapped, 1 first placement pending, 2 placed */
+ 	int opening;
+ 	int was_vis;
+ 	struct wlr_scene_tree *open_tree;
+@@ -438,6 +440,7 @@ static void motionnotify(uint32_t time, struct wlr_input_device *device, double
+ 		double sy, double sx_unaccel, double sy_unaccel);
+ static void motionrelative(struct wl_listener *listener, void *data);
+ static void moveresize(const Arg *arg);
++static void moveover(const Arg *arg);
+ static void outputmgrapply(struct wl_listener *listener, void *data);
+ static void outputmgrapplyortest(struct wlr_output_configuration_v1 *config, int test);
+ static void outputmgrtest(struct wl_listener *listener, void *data);
+@@ -530,6 +533,16 @@ static void inertia_grab_begin(Client *c);
+ static void inertia_sample(int x, int y);
+ static void inertia_release(Client *c);
+ static void inertia_step(Monitor *m);
++/* What maps the pointer onto the canvas. A camera move during a drag carries the held
++ * window across the canvas without the hand moving: that is not a push. */
++typedef struct { int tag, cx, cy; double x0, y0, scale; } InertiaView;
++static void inertia_shove(Client *h, int x, int y);
++static void inertia_spawn(Client *c);
++static bool inertia_candidate(Client *c, Monitor *m);
++static bool inertia_movable(Client *c);
++static bool inertia_ghost(Client *c);
++static bool shoving(void);
++static InertiaView inertia_view(Monitor *m);
+ static void canvas_inertia_grab_begin(void);
+ static void canvas_inertia_release(Monitor *m);
+ static void canvas_inertia_step(Monitor *m);
+@@ -613,6 +626,9 @@ static KeyboardGroup *kb_group;
+ static unsigned int cursor_mode;
+ static Client *grabc;
+ static double grabcx, grabcy;
++/* A Super+drag pushes other windows; a Super+Ctrl+drag (moveover) passes over them. */
++static int drag_shove;
++static InertiaView drag_view;
+ static double resize_grab_world_x = 0.0;
+ static double resize_grab_world_y = 0.0;
+ static int resize_snap_x_target = 0;
+@@ -3441,6 +3457,11 @@ unset_fullscreen:
+ 	if (!client_is_unmanaged(c) && !c->isfullscreen)
+ 		resize(c, c->geom, 1);
+ 	openanim_start(c);
++	if (!client_is_unmanaged(c)) {
++		if (!c->spawn)
++			c->spawn = 1;
++		inertia_spawn(c);
++	}
+ 
+ }
+ 
+@@ -3564,7 +3585,10 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 			int y = (int)llround(canvas_y(m, cursor->y) - grabcy);
+ 
+ 			inertia_sample(x, y);
++			if (shoving() && m->inertia_ms)
++				inertia_step(m);
+ 			snap_edges(grabc, m, &x, &y);
++			inertia_shove(grabc, x, y);
+ 			canvas_move_window(grabc, x, y);
+ 		}
+ 		return;
+@@ -3638,13 +3662,16 @@ moveresize(const Arg *arg)
+ 		grabcx = canvas_x(m, cursor->x) - grabc->geom.x;
+ 		grabcy = canvas_y(m, cursor->y) - grabc->geom.y;
+ 		inertia_grab_begin(grabc);
++		drag_shove = 1;
++		drag_view = inertia_view(m);
+ 		wlr_cursor_set_xcursor(cursor, cursor_mgr, "all-scroll");
+ 		break;
+ 	}
+ 	case CurResize: {
+ 		Monitor *m = grabc->mon;
+ 		int ex, ey;
+-		grabc->inertia = 0;
++		grabc->inertia = grabc->evict = 0;
++		drag_shove = 0;
+ 		resize_grab_world_x = grabc->geom.x;
+ 		resize_grab_world_y = grabc->geom.y;
+ 		ex = grabc->scene->node.x + (int)llround(grabc->geom.width * m->zoom_scale);
+@@ -3656,6 +3683,15 @@ moveresize(const Arg *arg)
+ 	}
+ }
+ 
++/* Super+Ctrl+drag: move a window over the others, to stack it on purpose. */
++void
++moveover(const Arg *arg)
++{
++	moveresize(arg);
++	if (cursor_mode == CurMove && grabc)
++		drag_shove = 0;
++}
++
+ void
+ outputmgrapply(struct wl_listener *listener, void *data)
+ {
+@@ -4519,6 +4555,26 @@ tagmon(const Arg *arg)
+ #define ALIGN_SNAP_DIST 60
+ #endif
+ 
++/* While the held window shoves, the magnet neither holds it off a window it
++ * touches or reaches into, which is about to be pushed, nor pulls it toward one
++ * in flight: either would make it stutter against the pointer. Windows it already
++ * overlapped, fixed ones and ghosts snap as before. */
++static bool
++snap_yields(Client *c, Client *o, const struct wlr_box *cand)
++{
++	const struct wlr_box *g = &o->geom, *was = &c->geom;
++
++	if (c != grabc || !shoving() || !animateinertia || !inertia_candidate(o, c->mon)
++			|| !inertia_movable(o) || inertia_ghost(o) || inertia_ghost(c))
++		return false;
++	if (o->inertia && (o->ivx || o->ivy))
++		return true;
++	return cand->x <= g->x + g->width && g->x <= cand->x + cand->width
++		&& cand->y <= g->y + g->height && g->y <= cand->y + cand->height
++		&& !(was->x < g->x + g->width && g->x < was->x + was->width
++			&& was->y < g->y + g->height && g->y < was->y + was->height);
++}
++
+ static void
+ snap_edges(Client *c, Monitor *m, int *nx, int *ny)
+ {
+@@ -4562,7 +4618,7 @@ snap_edges(Client *c, Monitor *m, int *nx, int *ny)
+ 
+ 	wl_list_for_each(o, &clients, link) {
+ 		int d;
+-		if (o == c || o->isfullscreen || !VISIBLEON(o, m))
++		if (o == c || o->isfullscreen || !VISIBLEON(o, m) || snap_yields(c, o, &cand))
+ 			continue;
+ 
+ 		if (cand.y < o->geom.y + o->geom.height && o->geom.y < cand.y + cand.height) {
+@@ -4996,7 +5052,10 @@ void
+ unmapnotify(struct wl_listener *listener, void *data)
+ {
+ 	Client *c = wl_container_of(listener, c, unmap);
+-	c->inertia = 0;
++	c->inertia = c->evict = 0;
++	/* A window unmapped before its first placement was never placed: no push on a later map. */
++	if (c->spawn == 1)
++		c->spawn = 2;
+ 	if (c == grabc) {
+ 		cursor_mode = CurNormal;
+ 		grabc = NULL;
+@@ -5982,7 +6041,7 @@ inertia_grab_begin(Client *c)
+ {
+ 	inertia_ns = 0;
+ 	if (c)
+-		c->inertia = 0;
++		c->inertia = c->evict = 0;
+ }
+ 
+ void
+@@ -6003,8 +6062,10 @@ inertia_sample(int x, int y)
+ 	inertia_ns = n + 1;
+ }
+ 
++/* Release velocity from the recent samples. Throws need minstart; windows a
++ * held one pushes take any speed. */
+ static int
+-inertia_velocity(double *ovx, double *ovy)
++inertia_velocity(double *ovx, double *ovy, double minstart)
+ {
+ 	uint64_t now;
+ 	int i, first = -1, last = inertia_ns - 1;
+@@ -6033,7 +6094,7 @@ inertia_velocity(double *ovx, double *ovy)
+ 	vy = (inertia_samples[last].y - inertia_samples[first].y) / dt * inertiagain;
+ 
+ 	sp = hypot(vx, vy);
+-	if (sp < inertiaminstart)
++	if (sp < minstart)
+ 		return 0;
+ 	if (sp > inertiamaxspeed) {
+ 		vx *= inertiamaxspeed / sp;
+@@ -6049,8 +6110,10 @@ inertia_velocity(double *ovx, double *ovy)
+ static bool
+ inertia_candidate(Client *c, Monitor *m)
+ {
+-	if (!VISIBLEON(c, m) || c->isfullscreen || c->isfakefullscreen || c->opening
+-			|| c == waiting_geo_client || !client_surface(c)->mapped || !c->scene->node.enabled)
++	/* An opening window already occupies its final box; its animated copy follows it. */
++	if (!VISIBLEON(c, m) || c->isfullscreen || c->isfakefullscreen
++			|| c == waiting_geo_client || !client_surface(c)->mapped
++			|| (!c->scene->node.enabled && !c->opening))
+ 		return false;
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c)) {
+@@ -6084,83 +6147,112 @@ inertia_movable(Client *c)
+ 	return c->isfloating;
+ }
+ 
+-void
+-inertia_release(Client *c)
++#ifndef inertiashove
++#define inertiashove 1
++#endif
++#ifndef inertiaevict
++#define inertiaevict 1
++#endif
++#ifndef inertiaghostappid
++#define inertiaghostappid "birthday"
++#endif
++
++/* Dialogs belong to their parent and shell windows to the shell. Like popups they
++ * are not obstacles: they still glide when thrown, but pass through everything. */
++static bool
++inertia_ghost(Client *c)
+ {
+-	double vx, vy;
+-	Monitor *m;
++#ifdef XWAYLAND
++	if (client_is_x11(c) && c->surface.xwayland->modal)
++		return true;
++#endif
++	return client_get_parent(c) || !strcmp(client_get_appid(c), inertiaghostappid);
++}
+ 
+-	if (!animateinertia || !c || !(m = c->mon) || !inertia_candidate(c, m)
+-			|| !inertia_movable(c) || !inertia_velocity(&vx, &vy))
+-		return;
++static bool
++shoving(void)
++{
++	return grabc && drag_shove && inertiashove;
++}
+ 
+-	/* Bring any earlier throw to the release instant before adding this one. */
+-	if (m->inertia_ms)
+-		inertia_step(m);
+-	c->ivx = vx;
+-	c->ivy = vy;
+-	c->irx = c->iry = 0.0;
+-	c->inertia = 1;
+-	if (!m->inertia_ms)
+-		m->inertia_ms = lilith_monotonic_ms();
+-	wlr_output_schedule_frame(m->wlr_output);
++static InertiaView
++inertia_view(Monitor *m)
++{
++	int tag = getcurrenttag(m);
++
++	return (InertiaView){tag, m->canvas[tag].cx, m->canvas[tag].cy,
++		canvas_x(m, 0), canvas_y(m, 0), m->zoom_scale};
+ }
+ 
+-void
+-inertia_step(Monitor *m)
++/* Collect the bodies on m into m->glides, followed by `copies` scratch copies.
++ * The held window is a fixed obstacle while it shoves, and absent otherwise.
++ * Pointers into the array are valid only until the next gather. On allocation
++ * failure stop everything: never sweep through an obstacle that was left out. */
++static bool
++inertia_gather(Monitor *m, size_t *count, size_t copies)
+ {
+ 	Client *c;
+ 	Glide *b;
+-	uint64_t now;
+-	double dt;
+-	bool active;
++	size_t n;
+ 
+-	if (!m->inertia_ms)
+-		return;
+-	now = lilith_monotonic_ms();
+-	dt = (double)(now - m->inertia_ms) / 1000.0;
+-
+-	/* Reuse storage, but never retain a client list between frames. Integral
+-	 * pans translate geom for all clients equally; only the fraction persists. */
+ 	m->glides.size = 0;
+ 	wl_list_for_each(c, &clients, link) {
+-		bool movable;
++		bool held, movable;
+ 
+ 		if (c->mon != m)
+ 			continue;
+-		if (c == grabc || !inertia_candidate(c, m)) {
++		held = c == grabc;
++		if ((held && !shoving()) || !inertia_candidate(c, m)) {
+ 			c->inertia = 0;
+ 			continue;
+ 		}
+-		movable = inertia_movable(c);
++		movable = !held && inertia_movable(c);
+ 		if (!movable)
+ 			c->inertia = 0;
+-		b = wl_array_add(&m->glides, sizeof(*b));
+-		if (!b) {
+-			/* Never sweep through an obstacle omitted on allocation failure. */
+-			wl_list_for_each(c, &clients, link)
+-				if (c->mon == m)
+-					c->inertia = 0;
+-			m->inertia_ms = 0;
+-			return;
+-		}
++		if (!(b = wl_array_add(&m->glides, sizeof(*b))))
++			goto fail;
+ 		*b = (Glide){
+ 			.axis = {
+ 				{c->geom.x + (c->inertia ? c->irx : 0), c->geom.width, c->inertia ? c->ivx : 0, 0},
+ 				{c->geom.y + (c->inertia ? c->iry : 0), c->geom.height, c->inertia ? c->ivy : 0, 0},
+ 			},
+ 			.mass = movable ? (double)c->geom.width * c->geom.height : 0,
++			.driven = c->inertia && c->evict,
++			.ghost = inertia_ghost(c),
+ 			.client = c,
+ 		};
+ 	}
++	n = m->glides.size / sizeof(*b);
++	if (copies && !wl_array_add(&m->glides, copies * n * sizeof(*b)))
++		goto fail;
++	*count = n;
++	return true;
++fail:
++	wl_list_for_each(c, &clients, link)
++		if (c->mon == m)
++			c->inertia = 0;
++	m->inertia_ms = 0;
++	return false;
++}
+ 
+-	active = glide_step(m->glides.data, m->glides.size / sizeof(*b), dt, inertiatau, inertiaminspeed);
+-	wl_array_for_each(b, &m->glides) {
++/* Apply the first n bodies to their windows. Returns whether any still moves. */
++static bool
++inertia_publish(Monitor *m, size_t n)
++{
++	Glide *g = m->glides.data;
++	bool active = false;
++	size_t i;
++
++	for (i = 0; i < n; i++)
++		active |= g[i].axis[0].v != 0 || g[i].axis[1].v != 0;
++	for (i = 0; i < n; i++) {
++		Glide *b = &g[i];
++		Client *c = b->client;
+ 		int x, y;
+ 
+-		c = b->client;
+-		if (!c->inertia && b->axis[0].p == c->geom.x && b->axis[1].p == c->geom.y
+-				&& !b->axis[0].v && !b->axis[1].v)
++		/* The pointer places the held window. */
++		if (c == grabc || (!c->inertia && b->axis[0].p == c->geom.x && b->axis[1].p == c->geom.y
++				&& !b->axis[0].v && !b->axis[1].v))
+ 			continue;
+ 		/* Round both ends of a contact the same way even across zero. */
+ 		x = (int)floor(b->axis[0].p + 0.5);
+@@ -6171,12 +6263,152 @@ inertia_step(Monitor *m)
+ 		c->ivy = b->axis[1].v;
+ 		/* Retain the fraction even if this client stops before its neighbours. */
+ 		c->inertia = active;
++		c->evict = b->driven && (b->axis[0].v || b->axis[1].v);
+ 		if (x != c->geom.x || y != c->geom.y)
+ 			canvas_move_window(c, x, y);
+ 	}
+-	m->inertia_ms = active ? now : 0;
+-	if (active)
++	return active;
++}
++
++/* Something on m was set moving at this instant: run its clock from now. */
++static void
++inertia_wake(Monitor *m)
++{
++	if (!m->inertia_ms)
++		m->inertia_ms = lilith_monotonic_ms();
++	wlr_output_schedule_frame(m->wlr_output);
++}
++
++void
++inertia_release(Client *c)
++{
++	double vx, vy;
++	Monitor *m;
++
++	if (!animateinertia || !c || !(m = c->mon) || !inertia_candidate(c, m)
++			|| !inertia_movable(c) || !inertia_velocity(&vx, &vy, inertiaminstart))
++		return;
++
++	/* Bring any earlier throw to the release instant before adding this one. */
++	if (m->inertia_ms)
++		inertia_step(m);
++	c->ivx = vx;
++	c->ivy = vy;
++	c->irx = c->iry = 0.0;
++	c->inertia = 1;
++	c->evict = 0;
++	inertia_wake(m);
++}
++
++void
++inertia_step(Monitor *m)
++{
++	uint64_t now;
++	size_t n;
++
++	if (!m->inertia_ms)
++		return;
++	now = lilith_monotonic_ms();
++	/* Pointer events can outpace the clock: nothing to integrate yet. */
++	if (now == m->inertia_ms) {
++		wlr_output_schedule_frame(m->wlr_output);
++		return;
++	}
++	/* Reuse storage, but never retain a client list between frames. Integral
++	 * pans translate geom for all clients equally; only the fraction persists. */
++	if (!inertia_gather(m, &n, 0))
++		return;
++	glide_step(m->glides.data, n, (double)(now - m->inertia_ms) / 1000.0, inertiatau, inertiaminspeed);
++	if (inertia_publish(m, n)) {
++		m->inertia_ms = now;
+ 		wlr_output_schedule_frame(m->wlr_output);
++	} else {
++		m->inertia_ms = 0;
++	}
++}
++
++/* The held window h moves to (x, y) now. Carry along whatever it runs into,
++ * after bringing everything in flight to this instant, so no interval is
++ * integrated twice. Its motion is the pointer's, not a launch: shoved windows
++ * get the smoothed hand velocity, as a release would measure it, never the
++ * jump of a single event or of a snap. */
++void
++inertia_shove(Client *h, int x, int y)
++{
++	Monitor *m = h->mon;
++	InertiaView view = inertia_view(m);
++	bool same = view.tag == drag_view.tag && view.cx == drag_view.cx && view.cy == drag_view.cy
++		&& view.x0 == drag_view.x0 && view.y0 == drag_view.y0 && view.scale == drag_view.scale;
++	double ux = 0, uy = 0;
++	size_t n, i;
++	Glide *b;
++
++	drag_view = view;
++	if (!same || !animateinertia || !shoving() || h != grabc || (x == h->geom.x && y == h->geom.y)
++			|| !inertia_candidate(h, m) || inertia_ghost(h))
++		return;
++	if (m->inertia_ms)
++		inertia_step(m);
++	if (!inertia_gather(m, &n, 1))
++		return;
++	b = m->glides.data;
++	for (i = 0; i < n && b[i].client != h; i++)
++		;
++	if (i == n)
++		return;
++	inertia_velocity(&ux, &uy, 0);
++	if (glide_shove(b, b + n, n, i, x - b[i].axis[0].p, y - b[i].axis[1].p, ux, uy)
++			&& inertia_publish(m, n))
++		inertia_wake(m);
++}
++
++/* On its first placement a new window keeps its place and sends the windows it
++ * covers out of its way, largest overlap first, each along the exit glide_evict
++ * finds best. Their motion and any chain they push are ordinary glides. Later
++ * maps, focus changes, restores and commits never come here. */
++void
++inertia_spawn(Client *c)
++{
++	Monitor *m = c->mon;
++	double last = INFINITY;
++	size_t n, s, i, prev = 0;
++	bool moved = false;
++	Glide *b;
++
++	if (c->spawn != 1 || c == waiting_geo_client)
++		return;
++	c->spawn = 2;
++	if (!animateinertia || !inertiaevict || !m || !inertia_candidate(c, m) || inertia_ghost(c))
++		return;
++	if (m->inertia_ms)
++		inertia_step(m);
++	if (!inertia_gather(m, &n, 1))
++		return;
++	b = m->glides.data;
++	for (s = 0; s < n && b[s].client != c; s++)
++		;
++	if (s == n)
++		return;
++	for (;;) {
++		size_t k = n;
++		double most = 0;
++
++		for (i = 0; i < n; i++) {
++			double o = i == s ? 0 : glide_overlap(&b[i], &b[s]);
++
++			if (o && (o < last || (o == last && i > prev)) && (k == n || o > most)) {
++				k = i;
++				most = o;
++			}
++		}
++		if (k == n)
++			break;
++		moved |= glide_evict(b, b + n, n, k, s, inertiatau, inertiaminspeed);
++		last = most;
++		prev = k;
++	}
++	if (moved && inertia_publish(m, n))
++		inertia_wake(m);
+ }
+ 
+ static int cin_tag, cin_cx, cin_cy;
+@@ -6221,7 +6453,7 @@ canvas_inertia_release(Monitor *m)
+ 
+ 	if (!animateinertia || !m)
+ 		return;
+-	if (!inertia_velocity(&vx, &vy))
++	if (!inertia_velocity(&vx, &vy, inertiaminstart))
+ 		return;
+ 
+ 	tagidx = getcurrenttag(m);
+@@ -6655,9 +6887,12 @@ coords_done:
+ 
+ 	if (w < 10 || h < 10) {
+ 		if (waiting_geo_client) {
+-			wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
+-			focusclient(waiting_geo_client, 1);
++			Client *c = waiting_geo_client;
++
++			wlr_scene_node_set_enabled(&c->scene->node, 1);
++			focusclient(c, 1);
+ 			waiting_geo_client = NULL;
++			inertia_spawn(c);
+ 		}
+ 		return;
+ 	}
+@@ -6676,8 +6911,13 @@ coords_done:
+ 		wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
+ 		focusclient(waiting_geo_client, 1);
+ 
+-		waiting_geo_client = NULL;
+-		has_pending_spawn_geo = 0;
++		{
++			Client *c = waiting_geo_client;
++
++			waiting_geo_client = NULL;
++			has_pending_spawn_geo = 0;
++			inertia_spawn(c);
++		}
+ 	}
+ }
+ 

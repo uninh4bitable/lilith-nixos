@@ -1,0 +1,8 @@
+# What config/lilith/startup.sh starts: systemd does not let anybody start
+# graphical-session.target by hand, only something that is bound to it.
+[Unit]
+Description=The Lilith session, for everything that hangs on graphical-session.target
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+Before=graphical-session.target

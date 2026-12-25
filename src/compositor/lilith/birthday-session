@@ -1,0 +1,6 @@
+#!/bin/sh
+# Session command for display managers (installed as /usr/local/bin/birthday-session).
+# SDDM runs a session's Exec through an unquoted `exec $@` (scripts/wayland-session), so the
+# entry can only name a plain path: quotes and variables there reach sh as literal words.
+# This wrapper adds the per-user part.
+exec "${XDG_CONFIG_HOME:-$HOME/.config}/lilith/session.sh" "$@"

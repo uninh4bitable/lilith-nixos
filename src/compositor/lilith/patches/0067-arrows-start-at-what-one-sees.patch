@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 03:00:00 -0400
+Subject: [PATCH] focusdir: start at what one sees
+
+When the last window in view closes, the focus goes to the one used before it, wherever on the canvas
+that is, and the camera stays. Super+arrow then searched from that unseen window and never went to it:
+with one window left nothing happened, with more it passed by the nearest. Without the focus in view the
+search now starts at the middle of the view and the window with the focus is one to go to. If only its
+edge is in view, an arrow to that side goes to it, not past it.
+---
+diff -ruN a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2777,29 +2777,49 @@
+ 	return c->isfullscreen ? &c->prev : &c->geom;
+ }
+ 
++/* What the output shows of the canvas. canvas_shift has already moved the boxes to where they come to
++ * rest, so this holds for them during a flight as well. */
++static struct wlr_box
++canvas_view(Monitor *m)
++{
++	CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++	double s = m->zoom_scale;
++
++	return (struct wlr_box){
++		.x = (int)llround((m->w.x - m->zoom_pan_x) / s - o->frac_x),
++		.y = (int)llround((m->w.y - m->zoom_pan_y) / s - o->frac_y),
++		.width = (int)llround(m->w.width / s),
++		.height = (int)llround(m->w.height / s),
++	};
++}
++
++/* When a window closes, the focus goes to the one used before it, wherever that is, and the camera stays.
++ * An arrow then starts at what one sees: from the middle of the view, and the window with the focus is
++ * one to go to like any other. */
+ void
+ focusdir(const Arg *arg)
+ {
+ 	const struct wlr_box *box;
++	struct wlr_box view, seen;
+ 	Monitor *m;
+ 	Client *c, *sel, *best = NULL;
+ 	double scx, scy, dx, dy, prim, perp, score, bestscore = 0;
++	bool unseen;
+ 	int cdx, cdy;
+ 
++	if (!selmon)
++		return;
+ 	sel = focustop(selmon);
+-	if (sel) {
++	box = &view;
++	view = canvas_view(selmon);
++	unseen = !sel || (!sel->isfullscreen && !wlr_box_intersection(&seen, &view, canvas_box(sel)));
++	if (!unseen)
+ 		box = canvas_box(sel);
+-		scx = box->x + box->width / 2.0;
+-		scy = box->y + box->height / 2.0;
+-	} else if (selmon && selmon->canvas_focused) {
+-		scx = selmon->m.x + selmon->m.width / 2.0;
+-		scy = selmon->m.y + selmon->m.height / 2.0;
+-	} else {
+-		return;
+-	}
++	scx = box->x + box->width / 2.0;
++	scy = box->y + box->height / 2.0;
+ 
+ 	wl_list_for_each(c, &clients, link) {
+-		if (c == sel || !VISIBLEON(c, selmon))
++		if ((c == sel && !unseen) || !VISIBLEON(c, selmon))
+ 			continue;
+ 		box = canvas_box(c);
+ 		dx = box->x + box->width / 2.0 - scx;
+@@ -2821,6 +2841,12 @@
+ 			bestscore = score;
+ 		}
+ 	}
++	/* Only its edge is in view, on the side of the arrow: it is the next one, not the one behind it. */
++	if (!unseen && !sel->isfullscreen
++			&& ((arg->ui == 0 && scy < view.y) || (arg->ui == 1 && scx < view.x)
++			|| (arg->ui == 2 && scy > view.y + view.height)
++			|| (arg->ui == 3 && scx > view.x + view.width)))
++		best = sel;
+ 	if (!best)
+ 		return;
+ 

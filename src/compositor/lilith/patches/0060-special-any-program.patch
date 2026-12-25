@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Thu, 24 Dec 2026 02:00:00 -0400
+Subject: [PATCH] special: the window above the canvas belongs to no program of its own
+
+0037 wrote the name of one chat client into the compositor. It is gone from the system, and what
+comes next is not to need another build: LILITH_SPECIAL="APPID [COMMAND]" names the program and
+what starts it. Without it there is none, no window is taken for it, and Super+D does nothing.
+
+---
+diff --git a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -1573,7 +1573,7 @@
+ 
+ 	if (c->surface.xdg->initial_commit) {
+ 		RegionLaunch *launch = region_match(c);
+-		if (!equibop(c) && !special_member(client_get_parent(c)))
++		if (!special_program(c) && !special_member(client_get_parent(c)))
+ 			applyrules(c);
+ 		else if (selmon)
+ 			client_set_scale(client_surface(c), selmon->wlr_output->scale);
+@@ -2810,8 +2810,8 @@
+ 	if (signo == SIGCHLD) {
+ 		pid_t pid;
+ 		while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+-			if (pid == equibop_pid)
+-				equibop_pid = 0;
++			if (pid == special_pid)
++				special_pid = 0;
+ 	}
+ 	else if (signo == SIGINT || signo == SIGTERM)
+ 		quit(NULL);
+@@ -3072,7 +3072,7 @@
+ 	int x0, y0;
+ 	int zused;
+ 	int buffers; /* made of characters (window_glitch.h) */
+-	int special; /* Equibop show/hide: output space, ends in special_fx_closed */
++	int special; /* special show/hide: output space, ends in special_fx_closed */
+ 	Ascii ascii;
+ 	struct wlr_buffer *picture; /* kept while the client can still change it */
+ 	struct wlr_box reach;       /* what the last frame may have touched, in pixels of the buffer */
+@@ -3655,7 +3655,7 @@
+ 	openanim_reveal(c);
+ }
+ 
+-/* Equibop show/hide: the window open and close effects, reused as visibility
++/* Special show/hide: the window open and close effects, reused as visibility
+  * transitions. Only the scene snapshot is animated; the client keeps running,
+  * hidden for the duration. Special windows live in output space, so the canvas
+  * zoom and camera never apply (zr stays 1 and closeanim_zoom_sync is skipped). */
+@@ -3736,7 +3736,7 @@
+ 	return any;
+ }
+ 
+-/* Drop every Equibop snapshot and give the real windows back. */
++/* Drop every special snapshot and give the real windows back. */
+ static void
+ specialfx_abort(void)
+ {
+diff --git a/src/region.h b/src/region.h
+--- a/src/region.h
++++ b/src/region.h
+@@ -197,7 +197,7 @@
+ 	pid_t pid, sid;
+ 	const char *id = NULL;
+ 	if (wl_list_empty(&region_launches) || client_get_parent(c) || client_is_unmanaged(c)
+-			|| c->special || equibop(c) || c->isfullscreen || client_wants_fullscreen(c))
++			|| c->special || special_program(c) || c->isfullscreen || client_wants_fullscreen(c))
+ 		return NULL;
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c)) {
+@@ -264,7 +264,7 @@
+ {
+ 	RegionLaunch *l;
+ 	if (!c || c->special || client_is_unmanaged(c) || c->isfullscreen
+-			|| client_get_parent(c) || equibop(c) || client_wants_fullscreen(c))
++			|| client_get_parent(c) || special_program(c) || client_wants_fullscreen(c))
+ 		return;
+ 	wl_list_for_each(l, &region_launches, link) {
+ 		if (token != l->ticket)
+diff --git a/src/special.h b/src/special.h
+--- a/src/special.h
++++ b/src/special.h
+@@ -2,7 +2,7 @@
+  * a place in clients/fstack, including the fullscreen still being presented. */
+ static struct {
+ 	struct wl_list windows; /* head = most recently focused, link reused */
+-	Client *root;           /* also tracks Equibop after a transfer */
++	Client *root;           /* also tracks the program after a transfer */
+ 	struct wlr_box output;
+ 	Glide glide;
+ 	uint64_t glide_ms;
+@@ -11,7 +11,33 @@
+ 	struct wl_listener pointer_end, keyboard_end;
+ } special;
+ 
+-static volatile sig_atomic_t equibop_pid;
++static volatile sig_atomic_t special_pid;
++
++/* LILITH_SPECIAL="APPID [COMMAND]": the one program that lives above the canvas, by its app id, X11
++ * class or instance, and what starts it (the same word when left out). Unset, there is none. */
++static const char *special_command;
++
++static const char *
++special_appid(void)
++{
++	static char name[128];
++	static bool read;
++	const char *set;
++	size_t n;
++
++	if (!read) {
++		read = true;
++		set = getenv("LILITH_SPECIAL");
++		n = set ? strcspn(set, " ") : 0;
++		if (n && n < sizeof(name)) {
++			memcpy(name, set, n);
++			special_command = set[n] ? set + n + strspn(set + n, " ") : name;
++			if (!*special_command)
++				special_command = name;
++		}
++	}
++	return name;
++}
+ 
+ #ifdef XWAYLAND
+ static void x11move(Client *w, int dx, int dy);
+@@ -132,22 +158,25 @@
+ }
+ 
+ static bool
+-equibop(Client *c)
++special_program(Client *c)
+ {
++	const char *name = special_appid();
+ 	pid_t pid;
+-	if (!strcasecmp(client_get_appid(c), "equibop"))
++	if (!*name)
++		return false;
++	if (!strcasecmp(client_get_appid(c), name))
+ 		return true;
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c)) {
+ 		struct wlr_xwayland_surface *xs = c->surface.xwayland;
+-		if (xs->instance && !strcasecmp(xs->instance, "equibop"))
++		if (xs->instance && !strcasecmp(xs->instance, name))
+ 			return true;
+ 		pid = xs->pid;
+ 	} else
+ #endif
+ 		wl_client_get_credentials(wl_resource_get_client(client_surface(c)->resource),
+ 				&pid, NULL, NULL);
+-	return pid > 0 && pid == equibop_pid;
++	return pid > 0 && pid == special_pid;
+ }
+ 
+ static void
+@@ -373,7 +402,9 @@
+ static void
+ special_toggle(const Arg *arg)
+ {
+-	if (!special.root && !equibop_pid) {
++	if (!special.root && !*special_appid())
++		return;
++	if (!special.root && !special_pid) {
+ 		sigset_t mask, prev;
+ 		pid_t pid;
+ 
+@@ -387,10 +418,10 @@
+ 			sigprocmask(SIG_SETMASK, &prev, NULL);
+ 			dup2(STDERR_FILENO, STDOUT_FILENO);
+ 			setsid();
+-			execlp("equibop", "equibop", (char *)NULL);
++			execlp(special_command, special_command, (char *)NULL);
+ 			_exit(127);
+ 		}
+-		equibop_pid = pid > 0 ? pid : 0;
++		special_pid = pid > 0 ? pid : 0;
+ 		sigprocmask(SIG_SETMASK, &prev, NULL);
+ 		if (pid < 0)
+ 			return;
+@@ -406,7 +437,7 @@
+ special_map(Client *c)
+ {
+ 	Monitor *m;
+-	if (!special_member(client_get_parent(c)) && !equibop(c))
++	if (!special_member(client_get_parent(c)) && !special_program(c))
+ 		return false;
+ 	if (!special.root) {
+ 		special.root = c;

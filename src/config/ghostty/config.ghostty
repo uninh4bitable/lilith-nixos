@@ -1,0 +1,45 @@
+# Ghostty, the terminal of the Lilith session (docs/LILITH.md, D75). The colours come from Birthday,
+# the flesh around the text from guts.glsl and flesh.glsl.
+
+# The size and the cell of windowglitchfont in Lilith. The margin is where the
+# flesh lies; it is in points here, 54 pixels, and windowglitchgrid and PAD in both shaders know it.
+font-family = Gallant Raster Term
+font-size = 13
+adjust-cell-height = 1
+window-padding-x = 41
+window-padding-y = 41
+
+cursor-style = block
+cursor-style-blink = false
+# Without no-cursor the prompt would turn the block into a bar.
+shell-integration-features = no-cursor
+mouse-hide-while-typing = true
+
+# No bar, bubbles or scrollbar of GTK over the flesh.
+window-decoration = none
+scrollbar = never
+resize-overlay = never
+app-notifications = false
+confirm-close-surface = false
+
+# Fullscreen is Super+F, of Lilith. These two are pressed by accident, and are for the program inside.
+keybind = ctrl+enter=unbind
+keybind = ctrl+shift+enter=unbind
+
+# Per window. The default of 50 MB adds up with many agents at work.
+scrollback-limit-bytes = 10000000
+
+# The guts of Birthday around the text, in two passes: guts.glsl finds them, flesh.glsl prints them. They
+# creep while the terminal draws, and at rest nothing runs. `true` would move the focused window all the
+# time, at some 23 % of the Intel GPU. The second one is named in colors.ghostty: it wears the theme.
+custom-shader = guts.glsl
+custom-shader-animation = false
+
+# Outside of the flesh is the wall. The shader decides where; this only tells Lilith that it can be seen.
+background-opacity = 0.999
+
+# The other 240 colours are made out of the 16 of the theme.
+palette-generate = true
+
+# Written by the shell's theme export, which sends SIGUSR2: open windows follow at once.
+config-file = ?colors.ghostty

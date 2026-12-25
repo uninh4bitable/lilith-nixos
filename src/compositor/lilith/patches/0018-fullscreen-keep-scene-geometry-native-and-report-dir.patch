@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 17:29:06 -0400
+Subject: [PATCH 18/21] fullscreen: keep scene geometry native and report
+ direct scan-out
+
+Leave viewport and popup handling to wlroots after undoing any
+windowed zoom on entry. Use the scene black-background fast path
+for letterboxing. Record whether the last accepted scene buffer
+came from outside the output swapchain (default scene options).
+---
+ src/ipc.h    |   7 ++--
+ src/lilith.c | 101 ++++++++++++++++++++++++++++++++-------------------
+ 2 files changed, 67 insertions(+), 41 deletions(-)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index 4da453a..5c855fe 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -128,7 +128,7 @@ static void
+ ipc_client_box(Client *c, struct wlr_box *box)
+ {
+ 	int x = c->geom.x, y = c->geom.y;
+-	double s = c->mon ? c->mon->zoom_scale : 1.0;
++	double s = c->mon && !c->isfullscreen ? c->mon->zoom_scale : 1.0;
+ 
+ 	if (c->scene)
+ 		wlr_scene_node_coords(&c->scene->node, &x, &y);
+@@ -423,10 +423,10 @@ ipc_debug(IpcBuf *b)
+ 	}
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
+-				"commit_seq=%" PRIu32 " commit_failures=%lu\n",
++				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
+-				m->wlr_output->commit_seq, m->commit_failures);
++				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+@@ -830,7 +830,6 @@ palette_reload(void)
+ 		return;
+ 	wlr_scene_rect_set_color(root_bg, rootcolor);
+ 	wl_list_for_each(m, &mons, link) {
+-		wlr_scene_rect_set_color(m->fullscreen_bg, fullscreen_bg);
+ 		if (m->wp_bg)
+ 			wlr_scene_rect_set_color(m->wp_bg, wallpaper_bgcolor);
+ 	}
+diff --git a/src/lilith.c b/src/lilith.c
+index 020bd93..30ee854 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -13,6 +13,7 @@
+ #include <wlr/backend.h>
+ #include <wlr/backend/libinput.h>
+ #include <wlr/render/allocator.h>
++#include <wlr/render/swapchain.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_alpha_modifier_v1.h>
+ #include <wlr/types/wlr_compositor.h>
+@@ -229,7 +230,7 @@ struct Monitor {
+ 	struct wlr_scene_rect *fullscreen_bg;
+ 	struct wl_listener frame;
+ 	struct wl_event_source *frame_retry;
+-	bool retrying, retry_gamma;
++	bool retrying, retry_gamma, direct_scanout;
+ 	unsigned long commit_failures;
+ 	struct wl_listener destroy;
+ 	struct wl_listener request_state;
+@@ -1302,13 +1303,18 @@ commitnotify(struct wl_listener *listener, void *data)
+ 		return;
+ 	}
+ 
+-	resize(c, c->geom, (c->isfloating && !c->isfullscreen));
++	if (!c->isfullscreen) {
++		resize(c, c->geom, c->isfloating);
++	} else if (c->mon && client_surface(c)->mapped) {
++		/* The XDG geometry origin may change when decorations disappear. */
++		struct wlr_box clip;
++
++		client_get_clip(c, &clip);
++		wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
++	}
+ 
+ 	if (c->resize && c->resize <= c->surface.xdg->current.configure_serial)
+ 		c->resize = 0;
+-
+-	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9)
+-		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+ }
+ 
+ void
+@@ -1333,10 +1339,10 @@ commitpopup(struct wl_listener *listener, void *data)
+ 		wlr_xdg_popup_destroy(popup);
+ 		return;
+ 	}
+-	box = type == LayerShell ? l->mon->m : c->mon->w;
++	box = type == LayerShell ? l->mon->m : c->isfullscreen ? c->mon->m : c->mon->w;
+ 	box.x -= (type == LayerShell ? l->scene->node.x : c->geom.x);
+ 	box.y -= (type == LayerShell ? l->scene->node.y : c->geom.y);
+-	if (type != LayerShell && c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
++	if (type != LayerShell && !c->isfullscreen && c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
+ 		Monitor *_m = c->mon;
+ 		double inv_s = 1.0 / _m->zoom_scale;
+ 		box.x      = (int)llround((_m->m.x - _m->zoom_pan_x) * inv_s) - c->geom.x;
+@@ -1589,7 +1595,9 @@ createmon(struct wl_listener *listener, void *data)
+ 	wl_list_insert(&mons, &m->link);
+ 	printstatus();
+ 
+-	m->fullscreen_bg = wlr_scene_rect_create(layers[LyrFS], 0, 0, fullscreen_bg);
++	/* wlroots elides opaque black from the render list while still
++	 * occluding the desktop behind letterboxed games. */
++	m->fullscreen_bg = wlr_scene_rect_create(layers[LyrFS], 0, 0, (float[4]){0, 0, 0, 1});
+ 	wlr_scene_node_set_enabled(&m->fullscreen_bg->node, 0);
+ 
+ 	wallpaper_mon_create(m);
+@@ -3557,6 +3565,10 @@ rendermon(struct wl_listener *listener, void *data)
+ 		}
+ 		wlr_log(WLR_ERROR, "Failed to commit rendered frame on %s", output->name);
+ 	} else {
++		/* With default scene options only composition uses our swapchain.
++		 * Record the accepted frame, never a test or a failed build. */
++		m->direct_scanout = pending.buffer && (!output->swapchain ||
++				!wlr_swapchain_has_buffer(output->swapchain, pending.buffer));
+ 		m->retry_gamma = false;
+ 	}
+ 	m->retrying = false;
+@@ -3627,7 +3639,16 @@ resize(Client *c, struct wlr_box geo, int interact)
+ 		c->geom.height = MAX(c->geom.height, minh + 2 * (int)c->bw);
+ 	}
+ 
+-	zoom_update_scene_client(c);
++	if (c->isfullscreen) {
++		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
++		wlr_scene_node_set_position(&c->scene_surface->node, 0, 0);
++		for (int i = 0; i < 4; i++) {
++			wlr_scene_rect_set_size(c->inner_border[i], 0, 0);
++			wlr_scene_rect_set_size(c->outer_border[i], 0, 0);
++		}
++	} else {
++		zoom_update_scene_client(c);
++	}
+ 
+ 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
+ 			c->geom.height - 2 * c->bw);
+@@ -3712,18 +3733,41 @@ setfloating(Client *c, int floating)
+ 	c->isfloating = floating;
+ }
+ 
++/* Undo a windowed camera transform once on entry, including surfaces
++ * which need not commit again (e.g. a static subsurface). */
++static void
++unzoom_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
++{
++	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
++
++	if (!ss)
++		return;
++	wlr_scene_buffer_set_filter_mode(buf, WLR_SCALE_FILTER_BILINEAR);
++	wlr_scene_buffer_set_dest_size(buf, ss->surface->current.width, ss->surface->current.height);
++}
++
+ void
+ setfullscreen(Client *c, int fullscreen)
+ {
+ 	if (c->isfakefullscreen)
+ 		return;
++	if (fullscreen && !c->isfullscreen && c->mon && c->scene && client_surface(c)->mapped) {
++		PopupZoomData *pzd;
++
++		openanim_abort(c);
++		wlr_scene_node_for_each_buffer(&c->scene->node, unzoom_buffer, NULL);
++		wl_list_for_each(pzd, &popup_zoom_list, link)
++			if (pzd->client == c && pzd->node)
++				wlr_scene_node_set_position(pzd->node, pzd->popup->current.geometry.x,
++						pzd->popup->current.geometry.y);
++	}
+ 	c->isfullscreen = fullscreen;
+ 	if (!c->mon || !client_surface(c)->mapped)
+ 		return;
+ 
+-		c->bw = fullscreen ? 0 : (innerborderpx + outerborderpx);
+-		c->ibw = fullscreen ? 0 : innerborderpx;
+-		c->obw = fullscreen ? 0 : outerborderpx;
++	c->bw = fullscreen ? 0 : (innerborderpx + outerborderpx);
++	c->ibw = fullscreen ? 0 : innerborderpx;
++	c->obw = fullscreen ? 0 : outerborderpx;
+ 
+ 	client_set_fullscreen(c, fullscreen);
+ 	wlr_scene_node_reparent(&c->scene->node, layers[c->isfullscreen
+@@ -4858,7 +4902,8 @@ configurex11(struct wl_listener *listener, void *data)
+ 				event->x, event->y, event->width, event->height);
+ 		return;
+ 	}
+-	resize(c, (struct wlr_box){.x = event->x - c->bw,
++	resize(c, c->isfullscreen && c->mon ? c->mon->m :
++			(struct wlr_box){.x = event->x - c->bw,
+ 			.y = event->y - c->bw, .width = event->width + c->bw * 2,
+ 			.height = event->height + c->bw * 2}, 0);
+ }
+@@ -5094,7 +5139,7 @@ restore_canvas_positions(Monitor *m)
+ 	wl_list_for_each(c, &clients, link) {
+ 		int tx, ty;
+ 
+-		if (!VISIBLEON(c, m) || !c->was_on_canvas)
++		if (!VISIBLEON(c, m) || c->isfullscreen || !c->was_on_canvas)
+ 			continue;
+ 		c->isfloating = 1;
+ 
+@@ -5576,7 +5621,7 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
+ 	Monitor *m;
+ 	PopupZoomData *pzd = wl_container_of(listener, pzd, commit);
+ 
+-	if (!pzd->client || !pzd->client->mon || !pzd->node)
++	if (!pzd->client || pzd->client->isfullscreen || !pzd->client->mon || !pzd->node)
+ 		return;
+ 	if (!pzd->popup->base || !pzd->popup->base->surface->mapped)
+ 		return;
+@@ -5608,17 +5653,12 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
+ 
+ 	(void)sx; (void)sy;
+ 
+-	if (!c || !(m = c->mon) || !buf->buffer)
++	if (!c || c->isfullscreen || !(m = c->mon) || !buf->buffer)
+ 		return;
+ 
+ 	wlr_scene_buffer_set_filter_mode(buf,
+ 			zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
+ 
+-	if (c->isfullscreen) {
+-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+-		return;
+-	}
+-
+ 	s = m->zoom_scale;
+ 	if (fabs(s - 1.0) < 1e-9) {
+ 		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+@@ -5672,7 +5712,7 @@ zoom_update_scene_client(Client *c)
+ 	double s;
+ 	int gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos;
+ 
+-	if (!m || !client_surface(c)->mapped)
++	if (!m || c->isfullscreen || !client_surface(c)->mapped)
+ 		return;
+ 
+ 	s  = m->zoom_scale;
+@@ -5681,19 +5721,6 @@ zoom_update_scene_client(Client *c)
+ 	ib = c->ibw;
+ 	ob = c->obw;
+ 
+-	if (c->isfullscreen) {
+-		/* The monitor box in output coordinates, with no border at all. The rects keep their
+-		 * nodes for when it leaves; at 0x0 they draw nothing, so no line is left on the top
+-		 * and left edges and nothing sits above the client to stop direct scanout. */
+-		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
+-		wlr_scene_node_set_position(&c->scene_surface->node, c->bw, c->bw);
+-		for (int i = 0; i < 4; i++) {
+-			wlr_scene_rect_set_size(c->inner_border[i], 0, 0);
+-			wlr_scene_rect_set_size(c->outer_border[i], 0, 0);
+-		}
+-		return;
+-	}
+-
+ 	gw     = MAX(1, (int)llround((double)w  * s));
+ 	gh     = MAX(1, (int)llround((double)h  * s));
+ 	bw_pos = (int)llround((double)c->bw * s);
+@@ -5737,7 +5764,7 @@ zoom_apply(Monitor *m)
+ 	wallpaper_update(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+-		if (c->mon == m && client_surface(c)->mapped)
++		if (c->mon == m && !c->isfullscreen && client_surface(c)->mapped)
+ 			zoom_update_scene_client(c);
+ 	}
+ 
+@@ -5755,7 +5782,7 @@ zoom_apply(Monitor *m)
+ 		wl_list_for_each(pzd, &popup_zoom_list, link) {
+ 			Client *pc;
+ 			struct wlr_box pbox;
+-			if (!pzd->client || pzd->client->mon != m)
++			if (!pzd->client || pzd->client->isfullscreen || pzd->client->mon != m)
+ 				continue;
+ 			pc = pzd->client;
+ 			pbox.x      = (int)llround(vis_x) - pc->geom.x;
+-- 
+2.56.1
+

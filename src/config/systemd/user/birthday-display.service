@@ -1,0 +1,25 @@
+[Unit]
+Description=Birthday Display Engine (Night Light and colour profiles)
+After=graphical-session.target
+PartOf=graphical-session.target
+# The engine drives wlr-gamma-control on Lilith; outside a Wayland
+# session there is nothing to drive.
+ConditionEnvironment=WAYLAND_DISPLAY
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/birthday-display daemon
+# On a crash the compositor drops our CTM to identity, so a restart only re-applies it.
+Restart=on-failure
+RestartSec=2
+# Session-local and unprivileged: it needs nothing beyond the Wayland socket.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=graphical-session.target

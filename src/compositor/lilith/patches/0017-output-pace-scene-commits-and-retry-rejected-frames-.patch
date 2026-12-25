@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 17:27:14 -0400
+Subject: [PATCH 17/21] output: pace scene commits and retry rejected frames
+ once
+
+A DRM frame event also fires on flip completion. Like the scene
+commit helper, skip unneeded submissions after animation steps.
+Otherwise an idle 60 Hz headless output submits 58 frames in 0.95 s.
+
+A known pending flip is already rejected before the DRM ioctl.
+If the ioctl itself fails there is no next flip to drive recovery.
+Coalesce damage for a refresh, then rebuild once with the latest
+scene and gamma table. Expose successful and failed commit counts.
+---
+ src/ipc.h    |  6 ++++--
+ src/lilith.c | 59 +++++++++++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 60 insertions(+), 5 deletions(-)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index cc53950..4da453a 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -422,9 +422,11 @@ ipc_debug(IpcBuf *b)
+ 					? "layer" : "window");
+ 	}
+ 	wl_list_for_each(m, &mons, link)
+-		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f\n",
++		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
++				"commit_seq=%" PRIu32 " commit_failures=%lu\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+-				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y);
++				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
++				m->wlr_output->commit_seq, m->commit_failures);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+diff --git a/src/lilith.c b/src/lilith.c
+index 8c840e3..020bd93 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -228,6 +228,9 @@ struct Monitor {
+ 	struct wlr_scene_output *scene_output;
+ 	struct wlr_scene_rect *fullscreen_bg;
+ 	struct wl_listener frame;
++	struct wl_event_source *frame_retry;
++	bool retrying, retry_gamma;
++	unsigned long commit_failures;
+ 	struct wl_listener destroy;
+ 	struct wl_listener request_state;
+ 	struct wl_listener destroy_lock_surface;
+@@ -1131,6 +1134,8 @@ cleanupmon(struct wl_listener *listener, void *data)
+ 	closeanim_flush(m);
+ 	wl_list_remove(&m->destroy.link);
+ 	wl_list_remove(&m->frame.link);
++	if (m->frame_retry)
++		wl_event_source_remove(m->frame_retry);
+ 	wl_list_remove(&m->link);
+ 	wl_list_remove(&m->request_state.link);
+ 	if (m->lock_surface)
+@@ -3471,14 +3476,34 @@ quit(const Arg *arg)
+ 	wl_display_terminate(dpy);
+ }
+ 
++static int
++retryframe(void *data)
++{
++	Monitor *m = data;
++
++	wl_event_source_remove(m->frame_retry);
++	m->frame_retry = NULL;
++	if (m->wlr_output->enabled) {
++		m->retrying = true;
++		wlr_output_schedule_frame(m->wlr_output);
++	}
++	return 0;
++}
++
+ void
+ rendermon(struct wl_listener *listener, void *data)
+ {
+ 	Monitor *m = wl_container_of(listener, m, frame);
+ 	Client *c;
+-	struct wlr_output_state pending = {0};
++	struct wlr_output *output = m->wlr_output;
++	struct wlr_output_state pending;
+ 	struct timespec now;
+ 
++	/* Coalesce damage while waiting for the flip or a failed commit's retry. */
++	if (output->frame_pending || m->frame_retry)
++		return;
++
++	wlr_output_state_init(&pending);
+ 	pan_anim_step(m);
+ 
+ 	closeanim_step(m);
+@@ -3493,6 +3518,11 @@ rendermon(struct wl_listener *listener, void *data)
+ 
+ 	zoom_frame(m);
+ 
++	/* A flip completion is also a frame event. Don't submit the same frame
++	 * forever. Animation steps above can request another frame themselves. */
++	if (!wlr_scene_output_needs_frame(m->scene_output))
++		goto skip;
++
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->resize && !c->isfloating && client_is_rendered_on_mon(c, m) && !client_is_stopped(c)) {
+ 			ipc_dbg_resize_skips++;
+@@ -3505,8 +3535,31 @@ rendermon(struct wl_listener *listener, void *data)
+ 
+ 	if (!wlr_scene_output_build_state(m->scene_output, &pending, NULL))
+ 		goto skip;
+-	if (!wlr_output_commit_state(m->wlr_output, &pending))
+-		wlr_log(WLR_ERROR, "Failed to commit rendered frame on %s", m->wlr_output->name);
++	/* Building consumes a gamma change even if KMS rejects the frame. */
++	if (m->retry_gamma && !(pending.committed & WLR_OUTPUT_STATE_GAMMA_LUT))
++		wlr_gamma_control_v1_apply(wlr_gamma_control_manager_v1_get_control(
++				scene->gamma_control_manager_v1, output), &pending);
++
++	if (!wlr_output_commit_state(output, &pending)) {
++		int delay = output->refresh > 0 ? (999999 + output->refresh) / output->refresh : 17;
++
++		m->commit_failures++;
++		m->retry_gamma = pending.committed & WLR_OUTPUT_STATE_GAMMA_LUT;
++		/* No flip event follows a rejected commit. Retry once at the next
++		 * refresh with fresh scene state, never in a tight idle loop. */
++		if (!m->retrying && (m->frame_retry = wl_event_loop_add_timer(event_loop, retryframe, m))) {
++			if (wl_event_source_timer_update(m->frame_retry, delay) == 0) {
++				wlr_output_state_finish(&pending);
++				return;
++			}
++			wl_event_source_remove(m->frame_retry);
++			m->frame_retry = NULL;
++		}
++		wlr_log(WLR_ERROR, "Failed to commit rendered frame on %s", output->name);
++	} else {
++		m->retry_gamma = false;
++	}
++	m->retrying = false;
+ 
+ skip:
+ 	clock_gettime(CLOCK_MONOTONIC, &now);
+-- 
+2.56.1
+

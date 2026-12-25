@@ -1,0 +1,342 @@
+--- a/src/window_glitch.h
++++ b/src/window_glitch.h
+@@ -8,16 +8,19 @@
+ 	{ 205, -32,  4, { 146, 195, 434, 1000 } },
+ 	{ 216,  95, 23, { 390, 1000 } },
+ 	{ 239, -44, 11, { 228, 634, 1000 } },
+-	{ 375,  12,  1, { 228, 634, 669, 1000 } },
++	{ 313,  12,  1, { 228, 634, 669, 1000 } },
++	{ 328, -67, 12, {  72, 528, 1000 } },
+ 	{ 430, -25,  7, { 330, 634, 669, 1000 } },
+ 	{ 434,  82, 19, { 556, 1000 } },
+ 	{ 539, -13,  0, { 162, 634, 669, 1000 } },
+ 	{ 560,  49, 13, { 103, 302, 1000 } },
+-	{ 681,  20,  3, { 103, 162, 803, 1000 } },
++	{ 627,  20,  3, { 103, 162, 687, 1000 } },
++	{ 636, -83, 17, { 487, 1000 } },
++	{ 681,  15,  5, { 162, 511, 803, 1000 } },
+ 	{ 705, -58, 14, { 368, 803, 1000 } },
+ 	{ 711,  93, 22, { 285, 1000 } },
+-	{ 798, -20,  7, { 285, 331, 912, 1000 } },
+-	{ 905,  34, 10, { 285, 331, 1000 } },
++	{ 798, -20,  7, { 285, 331, 731, 1000 } },
++	{ 905,  34, 10, { 285, 599, 638, 1000 } },
+ 	{ 921, -75, 17, { 100, 454, 766, 1000 } },
+ 	{1000,  25,  5, { 454, 766, 1000 } },
+ };
+@@ -45,8 +48,7 @@
+ 	return t * t * (3 - 2 * t);
+ }
+ 
+-/* Crop once in displayed orientation, then undo the buffer transform for
+- * wlroots. Animation changes the destination without rewriting the UVs. */
++/* Convert display-oriented samples to buffer coordinates. */
+ static void
+ windowfx_crop(struct wlr_scene_buffer *b, struct wlr_fbox src)
+ {
+@@ -90,11 +92,11 @@
+ 		n->opacity = sb->opacity;
+ 		if (echo) {
+ 			/* Vertical stutters and repeated, stretched scan lines. */
+-			if ((key & 16) && n->h > 12) {
++			if (((key & 16) != 0) == (echo == 1) && n->h > 12) {
+ 				int x = n->w / 3;
+ 				crop.x += crop.width * x / n->w;
+ 				n->ax += x;
+-				n->w = MAX(1, n->w / 6);
++				n->w = MAX(1, n->w / 9);
+ 				crop.width *= 0.055;
+ 			} else {
+ 				int y = (key & 32) ? n->h / 4 : n->h / 2;
+@@ -106,7 +108,7 @@
+ 		}
+ 		wlr_scene_buffer_set_transform(b, sb->transform);
+ 		wlr_scene_buffer_set_filter_mode(b, sb->filter_mode);
+-		windowfx_crop(b, crop);
++		n->sample = crop;
+ 		a->buffers++;
+ 	} else {
+ 		sr = wlr_scene_rect_create(a->tree, n->w, n->h, wlr_scene_rect_from_node(src)->color);
+@@ -224,91 +226,113 @@
+ }
+ 
+ typedef struct {
+-	double dx, dy, sx, sy, alpha, charge, trail;
++	double dx, dy, damage, wipe, charge, trail;
+ } WindowPose;
+ 
++/* The row supplies a shared tear. Each packet also has a direction, a
++ * timing offset and an independent address fault. No radial displacement. */
+ static WindowPose
+ windowfx_pose(CloseAnim *a, size_t i, size_t cell, double t, bool opening, bool narrow, bool central)
+ {
+ 	uint32_t key = windowfx_key(a, cell);
+ 	double u = (key >> 24) / 255.0, v = ((key >> 16) & 255) / 255.0;
+-	double lag = cuts[i].delay * 0.005 + 0.095 * v;
++	double q = ((key >> 8) & 255) / 255.0;
++	double lag = cuts[i].delay * 0.004 + 0.087 * v;
+ 	double strength = MAX(0.0, MIN(1.6, windowglitchintensity));
+ 	double dir = (key & 128) ? 1 : -1;
+-	double drift = (a->seed & 1 ? -1 : 1) * cuts[i].shift / 100.0;
+-	double flow = drift + (u - 0.5) * 0.78;
+-	double shear, lift, loss, pinch, charge, trail, alpha = 1;
++	double row = (a->seed & 1 ? -1 : 1) * cuts[i].shift / 100.0;
++	double side = (key & 1 ? -1 : 1) * (0.25 + 0.75 * u);
++	double vertical = dir * (0.30 + 0.70 * q);
++	double x, y, fault, charge, trail, wipe = 0;
+ 	if (opening) {
+-		/* Two travelling corrections. The wide blocks settle while narrow
+-		 * data columns are still out of register. */
+ 		double p = t - lag;
+-		double lock = windowfx_smooth((p - 0.16) / 0.59);
+-		double impact = 1 - windowfx_smooth((p + 0.08) / 0.33);
+-		double rebound = windowfx_smooth((p - 0.10) / 0.09)
+-				* (1 - windowfx_smooth((p - 0.26) / 0.18));
+-		shear = flow * (impact - 0.76 * rebound + 0.22 * (1 - lock));
+-		lift = dir * (0.17 + 0.83 * v) * (impact - 0.44 * rebound);
+-		loss = (impact + 0.59 * rebound) * (0.08 + 0.35 * u);
+-		pinch = (0.07 + 0.32 * v) * (1 - lock);
+-		charge = (1 - lock) * (0.59 + 0.25 * impact + 0.31 * rebound);
+-		trail = (1 - lock) * (0.37 + 0.42 * rebound + 0.33 * impact);
+-		/* Keep the central sample under the pointer on map, including
+-		 * the starting pose of an interrupted opening. */
++		double hit = 1 - windowfx_smooth((p + 0.05) / (0.27 + 0.14 * q));
++		double sync = 1 - windowfx_smooth((p - 0.22) / (0.37 + 0.18 * u));
++		double slip = windowfx_smooth((p - 0.08) / 0.13) *
++				(1 - windowfx_smooth((p - 0.25) / (0.15 + 0.13 * v)));
++		double jitter = windowfx_smooth((p - 0.37) / 0.07) * sync;
++		/* The address advances out of phase with the carrier. A second
++		 * short read error crosses the initial displacement sideways. */
++		x = (0.83 * side + 0.65 * row) * hit + (row - 0.54 * side) * slip
++				+ (0.11 * side - 0.21 * row) * jitter;
++		y = vertical * (0.93 * hit - (0.25 + 0.36 * u) * slip)
++				+ side * (0.24 * slip - 0.11 * jitter);
++		fault = (0.45 + 0.47 * v) * hit + (0.26 + 0.66 * q) * slip
++				+ (0.07 + 0.31 * v) * jitter;
++		charge = 0.46 * sync + 0.38 * hit + 0.30 * slip;
++		trail = 0.28 * sync + 0.53 * hit + 0.54 * slip;
+ 		if (central) {
+-			shear *= 0.16;
+-			lift *= 0.14;
+-			loss *= 0.17;
+-			pinch *= 0.17;
++			x *= 0.13;
++			y *= 0.16;
++			fault *= 0.55;
+ 		}
+ 	} else {
+-		/* Split, cascade, collapse. Leading columns drop first. Late rows
+-		 * snap sideways, breaking the remaining image into thin streaks. */
+-		double p = t - 0.6 * lag;
+-		double crack = windowfx_smooth(p / 0.11);
+-		double split = windowfx_smooth((p - 0.10) / 0.22);
+-		double surge = windowfx_smooth((p - 0.34) / 0.13);
+-		double collapse = windowfx_smooth((p - 0.54 - 0.08 * u) / 0.25);
+-		double strike = windowfx_smooth((p - 0.58) / 0.17);
+-		shear = flow * (0.25 * crack - 1.31 * split + 2.65 * surge)
+-				- dir * strike * (0.21 + 0.52 * u);
+-		lift = dir * (0.2 + v) * (0.18 * crack + 0.68 * split - 1.95 * surge);
+-		loss = (0.05 + u * 0.22) * split + (0.18 + 0.81 * v) * collapse;
+-		pinch = 0.10 * split + 0.09 * surge + 0.90 * collapse;
+-		/* Keep a few columns stretched while the horizontal raster folds. */
+-		if (narrow) {
+-			pinch = -0.69 * surge + 1.65 * collapse;
+-			loss += 0.25 * surge;
+-		}
+-		charge = 0.21 * crack + 0.49 * split + 0.38 * surge;
+-		trail = split * (0.75 + 0.25 * surge);
+-		alpha = 1 - windowfx_smooth((collapse - 0.68) / 0.32);
++		double p = t - 0.57 * lag;
++		double crack = windowfx_smooth(p / (0.10 + 0.07 * u));
++		double rip = windowfx_smooth((p - 0.09) / (0.18 + 0.10 * q));
++		double burst = windowfx_smooth((p - 0.245 - 0.06 * u) / 0.16);
++		double drift = windowfx_smooth((p - 0.47) / 0.46);
++		/* Counter-shear, then a sustained two-axis break. Erase packets
++		 * from alternating edges in their own space, never towards a hub. */
++		x = row * (0.33 * crack - 1.07 * rip + 1.24 * burst)
++				+ side * (-0.52 * rip + 2.32 * burst + 0.38 * drift);
++		y = vertical * (0.14 * crack - 0.66 * rip + 2.28 * burst + 0.26 * drift)
++				+ row * (0.45 * rip - 0.65 * drift);
++		fault = 0.18 * crack + (0.28 + 0.46 * v) * rip + (0.56 * u - 0.12) * burst
++				+ 0.55 * drift;
++		charge = 0.21 * crack + 0.45 * rip + 0.34 * burst;
++		trail = 0.18 * crack + 0.51 * rip + 0.31 * burst;
++		wipe = windowfx_smooth((t - 0.425 - 0.275 * q) / (0.21 + 0.09 * v));
+ 	}
+ 	return (WindowPose){
+-		.dx = MAX(-1.45, MIN(1.45, shear)) * strength * MIN(151.0, a->w * 0.158)
+-				* (narrow ? 0.43 : 1.0),
+-		.dy = lift * strength * MIN(114.0, a->h * 0.16) * (narrow ? 1.0 : 0.42),
+-		.sx = MAX(0.02, 1 - loss * strength * (narrow ? 1.38 : 0.86)),
+-		.sy = MAX(0.025, 1 - pinch * strength * (narrow ? 0.64 : 1.0)),
++		.dx = MAX(-1.92, MIN(1.92, x)) * strength * MIN(128.0, a->w * 0.148)
++				* (narrow ? 0.45 : 1.0),
++		.dy = MAX(-1.72, MIN(1.72, y)) * strength * MIN(107.0, a->h * 0.166)
++				* (narrow || (key & 6) == 2 ? 1.0 : 0.59),
++		.damage = MIN(0.98, fault * strength),
++		.wipe = wipe,
+ 		.charge = MIN(1.0, charge * strength),
+-		.trail = MIN(1.0, trail * strength) * dir,
+-		.alpha = alpha
++		.trail = MIN(1.0, trail * strength) * dir
+ 	};
+ }
+ 
++/* UVs stay inside the original sample, including rotated or scaled buffers.
++ * A phase slip pulls a column or repeats a few scanlines inside a packet.
++ * The last wipe removes actual pixels at 1:1, without rescaling survivors. */
++static void
++windowfx_sample(CloseNode *n, struct wlr_scene_buffer *buf, uint32_t key, double damage,
++		int u, int v, int w, int h)
++{
++	struct wlr_fbox src = n->sample;
++	double lost = damage * (((key & 3) == 2 || n->echo) ? 0.97 : (key & 4) ? 0.56 : 0.18);
++	double phase = ((key >> 12) & 255) / 255.0;
++	/* Sweep across the texels as the read head loses synchronisation. */
++	phase += (1 - 2 * phase) * damage * damage;
++	if (key & 16) {
++		src.x += src.width * lost * phase;
++		src.width *= 1 - lost;
++	} else {
++		src.y += src.height * lost * phase;
++		src.height *= 1 - lost;
++	}
++	src.x += src.width * u / n->w;
++	src.y += src.height * v / n->h;
++	src.width *= (double)w / n->w;
++	src.height *= (double)h / n->h;
++	windowfx_crop(buf, src);
++}
++
+ static void
+ windowfx_apply(CloseAnim *a, double t)
+ {
+ 	WindowPose pose[LENGTH(cuts) * LENGTH(cuts[0].right)];
+ 	double z = a->zr;
+-	double fold = a->open ? 0 : windowfx_smooth((t - 0.61) / 0.33)
+-			* 0.82 * MAX(0.0, MIN(1.0, windowglitchintensity));
+ 	float accent[4];
+ 	size_t i, col;
+ 	int j;
+ 	palette_set(accent, palette[PalAccent]);
+ 	for (i = 0; i < LENGTH(cuts); i++) {
+ 		int left = 0;
+-		double cy = (cuts[i].end + (i ? cuts[i - 1].end : 0)) * a->h / 2000.0;
+ 		for (col = 0; col < LENGTH(cuts[i].right) && left < a->w; col++) {
+ 			size_t cell = i * LENGTH(cuts[i].right) + col;
+ 			int right = windowfx_right(a, i, col);
+@@ -321,14 +345,10 @@
+ 				WindowPose start = windowfx_pose(a, i, cell, a->interrupted, true, narrow, central);
+ 				b->dx += start.dx;
+ 				b->dy += start.dy;
+-				b->sx *= start.sx;
+-				b->sy *= start.sy;
++				b->damage = MAX(b->damage, start.damage);
+ 				b->charge = MAX(b->charge, start.charge);
+ 				b->trail += start.trail * (1 - fabs(b->trail));
+ 			}
+-			b->dy += (a->h * 0.5 - cy) * fold;
+-			b->dx += (left + right) * 0.5 * (1 - b->sx);
+-			b->dy += cy * (1 - b->sy);
+ 			left = right;
+ 		}
+ 	}
+@@ -339,27 +359,40 @@
+ 		CloseNode *n = &a->nodes[j];
+ 		WindowPose b = pose[n->cell];
+ 		uint32_t key = windowfx_key(a, n->cell);
+-		int x, y, w, h, k;
+-		double x0, y0;
++		int x, y, w, h, k, u = 0, v = 0, sw = n->w, sh = n->h;
++		double x0, y0, alpha = 1;
++		int streak = 0;
+ 		if (n->echo) {
+-			double step = n->echo == 1 ? 1 : 1.55;
+-			b.dx -= b.trail * step * MIN(80.0, 0.085 * a->w);
+-			b.dy += b.trail * step * (key & 64 ? -1 : 1) * MIN(52.0, 0.058 * a->h);
+-			b.alpha *= fabs(b.trail) * (n->echo == 1 ? 0.91 : 0.67);
+-			if (n->echo == 2) {
+-				/* Stretch the delayed copy about its own centre. */
+-				double stretch = b.sx * 0.55 * b.charge;
+-				b.dx -= stretch * (n->ax + n->w * 0.5);
+-				b.sx += stretch;
++			double step = n->echo == 1 ? 1 : 1.52;
++			b.dx -= step * (b.trail * MIN(64.0, 0.078 * a->w) + 0.31 * b.dx);
++			b.dy -= step * (b.trail * (key & 64 ? -1 : 1) * MIN(42.0, 0.065 * a->h) + 0.27 * b.dy);
++			alpha = fabs(b.trail) * (n->echo == 1 ? 0.9 : 0.62);
++			b.wipe = MAX(0.0, 1.4 * b.wipe - 0.4);
++			/* Only ghost samples smear beyond their cell. Keep primary
++			 * geometry and the pointer anchor at native scale. */
++			if (n->h > n->w)
++				streak = (int)llround(MIN(74.0, a->h * 0.12) * b.damage * (1 - b.wipe));
++			if (key & 2)
++				b.dy -= streak;
++		}
++		if (b.wipe > 0) {
++			if ((key & 8) || n->w < n->h) {
++				sw -= (int)llround(n->w * b.wipe);
++				if (key & 32)
++					u = n->w - sw;
++			} else {
++				sh -= (int)llround(n->h * b.wipe);
++				if (key & 64)
++					v = n->h - sh;
+ 			}
+ 		}
+-		x0 = n->ax * b.sx + b.dx;
+-		y0 = n->ay * b.sy + b.dy;
++		x0 = n->ax + u + b.dx;
++		y0 = n->ay + v + b.dy;
+ 		x = (int)llround(x0 * z);
+ 		y = (int)llround(y0 * z);
+-		w = (int)llround((x0 + n->w * b.sx) * z) - x;
+-		h = (int)llround((y0 + n->h * b.sy) * z) - y;
+-		if (w < 1 || h < 1 || b.alpha < 0.003) {
++		w = (int)llround((x0 + sw) * z) - x;
++		h = (int)llround((y0 + sh + streak) * z) - y;
++		if (sw < 1 || sh < 1 || w < 1 || h < 1 || alpha < 0.003) {
+ 			wlr_scene_node_set_enabled(n->node, false);
+ 			if (n->ink)
+ 				wlr_scene_node_set_enabled(&n->ink->node, false);
+@@ -368,17 +401,18 @@
+ 		wlr_scene_node_set_position(n->node, x, y);
+ 		if (n->type == WLR_SCENE_NODE_BUFFER) {
+ 			struct wlr_scene_buffer *buf = wlr_scene_buffer_from_node(n->node);
++			windowfx_sample(n, buf, key, b.damage, u, v, sw, sh);
+ 			wlr_scene_buffer_set_dest_size(buf, w, h);
+-			wlr_scene_buffer_set_opacity(buf, n->opacity * (float)b.alpha);
++			wlr_scene_buffer_set_opacity(buf, n->opacity * (float)alpha);
+ 			if (n->ink) {
+ 				/* Premultiplied accent clipped to this exact sample. Strong
+ 				 * on fine tears, translucent over the broad pieces. */
+ 				float color[4];
+ 				bool fine = n->h < a->h / 40 || n->w < a->w / 13;
+-				double power = n->echo ? 0.58 : fine ? 0.90 : 0.38 + 0.11 * (key & 3);
+-				float glow = fine && (key & 4) ? 0.28f : 0;
++				double power = n->echo ? 0.68 : fine ? 0.93 : 0.32 + 0.11 * (key & 3);
++				float glow = fine && (key & 4) ? 0.33f : 0;
+ 				int ih = !fine && !n->echo && (key & 8) ? MAX(1, h / 2) : h;
+-				color[3] = (float)(power * b.charge * b.alpha * accent[3] * n->opacity);
++				color[3] = (float)(power * b.charge * alpha * accent[3] * n->opacity);
+ 				for (k = 0; k < 3; k++)
+ 					color[k] = (accent[k] + (1 - accent[k]) * glow) * color[3];
+ 				wlr_scene_node_set_enabled(&n->ink->node, color[3] > 0.003f);
+@@ -391,7 +425,7 @@
+ 			float color[4];
+ 			for (k = 0; k < 4; k++) {
+ 				float tint = k < 3 ? accent[k] * accent[3] : accent[3];
+-				color[k] = (float)((n->color[k] + (tint - n->color[k]) * b.charge) * b.alpha);
++				color[k] = (float)((n->color[k] + (tint - n->color[k]) * b.charge) * alpha);
+ 			}
+ 			wlr_scene_rect_set_color(r, color);
+ 			wlr_scene_rect_set_size(r, w, h);
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2865,6 +2865,7 @@
+ 	float color[4];
+ 	int sx, sy;
+ 	size_t cell;
++	struct wlr_fbox sample;
+ 	struct wlr_scene_rect *ink;
+ 	uint8_t echo;
+ 	bool main_buffer;

@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 20:37:47 -0400
+Subject: [PATCH 24/25] xwayland: keep a fullscreen request made before the WM
+ saw the window
+
+wlroots 0.19 rewrites _NET_WM_STATE from its own state at MapNotify and learns the client's
+value only from PropertyNotify. SDL and Wine set FULLSCREEN right after creating the window,
+often before the WM selects property events, so the game opened windowed at random. Read the
+property on map_request, before wlroots maps the window, over a connection of our own.
+---
+ src/lilith.c | 63 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 9af5a7d..0ad2457 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -145,6 +145,7 @@ typedef struct {
+ 	struct wl_listener dissociate;
+ 	struct wl_listener configure;
+ 	struct wl_listener set_hints;
++	struct wl_listener map_request;
+ #endif
+ 	unsigned int bw;
+ 	unsigned int ibw;
+@@ -668,11 +669,14 @@ static void associatex11(struct wl_listener *listener, void *data);
+ static void configurex11(struct wl_listener *listener, void *data);
+ static void createnotifyx11(struct wl_listener *listener, void *data);
+ static void dissociatex11(struct wl_listener *listener, void *data);
++static void maprequestx11(struct wl_listener *listener, void *data);
+ static void sethints(struct wl_listener *listener, void *data);
+ static void xwaylandready(struct wl_listener *listener, void *data);
+ static struct wl_listener new_xwayland_surface = {.notify = createnotifyx11};
+ static struct wl_listener xwayland_ready = {.notify = xwaylandready};
+ static struct wlr_xwayland *xwayland;
++static xcb_connection_t *xc; /* our own connection, only to read window state at map */
++static xcb_atom_t net_wm_state, net_wm_state_fullscreen;
+ #endif
+ 
+ #define SCROLL_UP 0x14b
+@@ -1109,6 +1113,9 @@ cleanup(void)
+ 	cleanuplisteners();
+ 	bar_cleanup();
+ #ifdef XWAYLAND
++	if (xc)
++		xcb_disconnect(xc);
++	xc = NULL;
+ 	wlr_xwayland_destroy(xwayland);
+ 	xwayland = NULL;
+ #endif
+@@ -1960,6 +1967,7 @@ destroynotify(struct wl_listener *listener, void *data)
+ 		wl_list_remove(&c->configure.link);
+ 		wl_list_remove(&c->dissociate.link);
+ 		wl_list_remove(&c->set_hints.link);
++		wl_list_remove(&c->map_request.link);
+ 	} else
+ #endif
+ 	{
+@@ -5096,6 +5104,39 @@ createnotifyx11(struct wl_listener *listener, void *data)
+ 	LISTEN(&xsurface->events.request_fullscreen, &c->fullscreen, fullscreennotify);
+ 	LISTEN(&xsurface->events.set_hints, &c->set_hints, sethints);
+ 	LISTEN(&xsurface->events.set_title, &c->set_title, updatetitle);
++	LISTEN(&xsurface->events.map_request, &c->map_request, maprequestx11);
++}
++
++/* wlroots 0.19 rewrites _NET_WM_STATE from its own state when the window maps, and learns the
++ * client's value only from PropertyNotify. A game that sets FULLSCREEN right after creating its
++ * window (SDL, Wine) can do so before the WM selects property events: the request was then lost
++ * and the game opened windowed, at random. Read it before wlroots maps the window. */
++void
++maprequestx11(struct wl_listener *listener, void *data)
++{
++	Client *c = wl_container_of(listener, c, map_request);
++	struct wlr_xwayland_surface *xs = c->surface.xwayland;
++	xcb_get_property_reply_t *reply;
++	xcb_atom_t *atoms;
++	int i, n;
++
++	if (!xc || xcb_connection_has_error(xc) || !net_wm_state_fullscreen
++			|| xs->override_redirect || xs->fullscreen)
++		return;
++	if (!(reply = xcb_get_property_reply(xc, xcb_get_property(xc, 0, xs->window_id,
++			net_wm_state, XCB_ATOM_ATOM, 0, 32), NULL)))
++		return;
++	if (reply->type == XCB_ATOM_ATOM && reply->format == 32) {
++		atoms = xcb_get_property_value(reply);
++		n = xcb_get_property_value_length(reply) / (int)sizeof(*atoms);
++		for (i = 0; i < n; i++) {
++			if (atoms[i] == net_wm_state_fullscreen) {
++				wlr_xwayland_surface_set_fullscreen(xs, true);
++				break;
++			}
++		}
++	}
++	free(reply);
+ }
+ 
+ void
+@@ -5128,6 +5169,28 @@ xwaylandready(struct wl_listener *listener, void *data)
+ 
+ 	wlr_xwayland_set_seat(xwayland, seat);
+ 
++	/* Xwayland may have restarted (lazy mode): reconnect for maprequestx11. */
++	if (xc)
++		xcb_disconnect(xc);
++	net_wm_state = net_wm_state_fullscreen = XCB_ATOM_NONE;
++	xc = xcb_connect(xwayland->display_name, NULL);
++	if (xcb_connection_has_error(xc)) {
++		xcb_disconnect(xc);
++		xc = NULL;
++	} else {
++		xcb_intern_atom_reply_t *r1 = xcb_intern_atom_reply(xc,
++				xcb_intern_atom(xc, 0, 13, "_NET_WM_STATE"), NULL);
++		xcb_intern_atom_reply_t *r2 = xcb_intern_atom_reply(xc,
++				xcb_intern_atom(xc, 0, 24, "_NET_WM_STATE_FULLSCREEN"), NULL);
++
++		if (r1 && r2) {
++			net_wm_state = r1->atom;
++			net_wm_state_fullscreen = r2->atom;
++		}
++		free(r1);
++		free(r2);
++	}
++
+ 	if ((xcursor = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", 1)))
+ 		wlr_xwayland_set_cursor(xwayland,
+ 				xcursor->images[0]->buffer, xcursor->images[0]->width * 4,
+-- 
+2.56.1
+

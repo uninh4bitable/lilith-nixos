@@ -1,0 +1,737 @@
+--- a/Makefile
++++ b/Makefile
+@@ -19,7 +19,7 @@
+ all: lilith
+ lilith: lilith.o util.o
+ 	$(CC) lilith.o util.o $(LILITHCFLAGS) $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c window_glitch.h special.h inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -183,6 +183,8 @@
+ 	int opening;
+ 	int was_vis;
+ 	struct wlr_scene_tree *open_tree;
++	struct wlr_box early_region;
++	uint64_t mapped_serial;
+ } Client;
+ 
+ typedef struct {
+@@ -559,6 +561,8 @@
+ static void canvas_inertia_release(Monitor *m);
+ static void canvas_inertia_step(Monitor *m);
+ static void spawnregion(const Arg *arg);
++static void spawnapp(const Arg *arg);
++static void region_start(const Arg *arg);
+ static void spawnregion_update_rect(void);
+ static void spawnregion_finish(void);
+ static void createtablet(struct wlr_input_device *device);
+@@ -783,6 +787,7 @@
+ static int scanout_policy = ScanoutNative;
+ 
+ #include "special.h"
++#include "region.h"
+ #include "ipc.h"
+ 
+ void
+@@ -992,6 +997,8 @@
+ 	const Button *b;
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
++	if (selection.right)
++		return;
+ 
+ #ifdef XWAYLAND
+ 	if (special_watch && !locked && !seat->drag && cursor_mode == CurNormal && !exclusive_focus)
+@@ -1067,6 +1074,19 @@
+ 		}
+ 	}
+ 
++	if (selection.discard_release && event->button == BTN_RIGHT) {
++		selection.discard_release = false;
++		if (event->state == WL_POINTER_BUTTON_STATE_RELEASED)
++			return;
++	}
++	if (selection.right) {
++		if (event->button == BTN_RIGHT && event->state == WL_POINTER_BUTTON_STATE_RELEASED)
++			spawnregion_finish();
++		else if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && nshielded < LENGTH(shielded))
++			shielded[nshielded++] = event->button;
++		return;
++	}
++
+ #ifdef XWAYLAND
+ 	if (special_watch && !locked && !seat->drag && cursor_mode == CurNormal && !exclusive_focus)
+ 		return;
+@@ -1110,38 +1130,6 @@
+ 			spawnregion_y1 = cursor->y;
+ 			spawnregion_x2 = cursor->x;
+ 			spawnregion_y2 = cursor->y;
+-#if SPAWNREGION_STYLE == 2
+-			{
+-				int i;
+-				for (i = 0; i < 4; i++) {
+-					if (!spawnregion_border[i]) {
+-						const float *oc = spawnregion_outer_border_color;
+-						spawnregion_border[i] = wlr_scene_rect_create(layers[LyrBlock],
+-							1, 1, (float[4]){oc[0], oc[1], oc[2], oc[3]});
+-					}
+-				}
+-				for (i = 4; i < 8; i++) {
+-					if (!spawnregion_border[i]) {
+-						const float *ic = spawnregion_inner_border_color;
+-						spawnregion_border[i] = wlr_scene_rect_create(layers[LyrBlock],
+-							1, 1, (float[4]){ic[0], ic[1], ic[2], ic[3]});
+-					}
+-				}
+-			}
+-#else
+-			if (!spawnregion_rect)
+-#  if SPAWNREGION_STYLE == 1
+-				spawnregion_rect = wlr_scene_rect_create(layers[LyrBlock],
+-					1, 1, (float[4])SPAWNREGION_COLOR);
+-#  else
+-				spawnregion_rect = wlr_scene_rect_create(layers[LyrBlock],
+-					1, 1, (float[4]){0.2f, 0.5f, 1.0f, 0.0f});
+-#  endif
+-			wlr_scene_node_set_position(&spawnregion_rect->node,
+-				(int)spawnregion_x1, (int)spawnregion_y1);
+-			wlr_scene_rect_set_size(spawnregion_rect, 1, 1);
+-			wlr_scene_node_set_enabled(&spawnregion_rect->node, 1);
+-#endif
+ 			cursor_mode = CurSpawnRegion;
+ 			return;
+ 		}
+@@ -1156,6 +1144,11 @@
+ 		for (b = buttons; b < END(buttons); b++) {
+ 			if (CLEANMASK(mods) == CLEANMASK(b->mod) &&
+ 					event->button == b->button && click == b->click && b->func) {
++				if (b->func == region_start && (!selmon || surface || active_constraint
++						|| seat->drag || wlr_seat_pointer_has_grab(seat)
++						|| seat->pointer_state.button_count || exclusive_focus
++						|| waiting_geo_client || grabc || canvas_panning))
++					break;
+ 				b->func(&b->arg);
+ 				return;
+ 			}
+@@ -1229,6 +1222,7 @@
+ void
+ cleanup(void)
+ {
++	region_clear(NULL);
+ 	ipc_cleanup();
+ 	cleanuplisteners();
+ 	bar_cleanup();
+@@ -1268,6 +1262,7 @@
+ 			wlr_layer_surface_v1_destroy(l->layer_surface);
+ 	}
+ 
++	region_clear(m);
+ 	closeanim_flush(m);
+ 	wl_list_remove(&m->destroy.link);
+ 	wl_list_remove(&m->frame.link);
+@@ -1433,6 +1428,7 @@
+ 	Client *c = wl_container_of(listener, c, commit);
+ 
+ 	if (c->surface.xdg->initial_commit) {
++		RegionLaunch *launch = region_match(c);
+ 		if (!equibop(c) && !special_member(client_get_parent(c)))
+ 			applyrules(c);
+ 		else if (selmon)
+@@ -1446,7 +1442,10 @@
+ 				WLR_XDG_TOPLEVEL_WM_CAPABILITIES_FULLSCREEN);
+ 		if (c->decoration)
+ 			requestdecorationmode(&c->set_decoration_mode, c->decoration);
+-		wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
++		if (launch || c->early_region.width > 0)
++			region_configure(c, launch ? region_box(c, launch) : c->early_region);
++		else
++			wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, 0, 0);
+ 		return;
+ 	}
+ 
+@@ -2306,6 +2305,11 @@
+ destroykeyboardgroup(struct wl_listener *listener, void *data)
+ {
+ 	KeyboardGroup *group = wl_container_of(listener, group, destroy);
++	if (selection.keyboard == group) {
++		selection.keyboard = NULL;
++		if (!locked)
++			region_dispatch();
++	}
+ 	wl_event_source_remove(group->key_repeat_source);
+ 	wl_list_remove(&group->key.link);
+ 	wl_list_remove(&group->modifiers.link);
+@@ -2682,6 +2686,8 @@
+ keybinding(uint32_t mods, xkb_keysym_t sym)
+ {
+ 	const Key *k;
++	if (sym == XKB_KEY_Escape && region_cancel())
++		return 2;
+ 	for (k = keys; k < END(keys); k++) {
+ 		if (CLEANMASK(mods) == CLEANMASK(k->mod)
+ 				&& xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(k->keysym)
+@@ -2692,7 +2698,7 @@
+ 				special_display(false);
+ 			}
+ 			k->func(&k->arg);
+-			return 1;
++			return k->func == spawnapp ? 2 : 1;
+ 		}
+ 	}
+ 	return 0;
+@@ -2740,11 +2746,19 @@
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
+ 	if (!locked && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+-		for (i = 0; i < nsyms; i++)
+-			handled = keybinding(mods, syms[i]) || handled;
++		for (i = 0; i < nsyms; i++) {
++			int hit = keybinding(mods, syms[i]);
++			if (hit == 2) { /* consume without auto-repeat */
++				handled = 2;
++				if (selection.command)
++					selection.keyboard = group;
++				break;
++			}
++			handled |= hit;
++		}
+ 	}
+ 
+-	if (handled && group->wlr_group->keyboard.repeat_info.delay > 0) {
++	if (handled == 1 && group->wlr_group->keyboard.repeat_info.delay > 0) {
+ 		group->mods = mods;
+ 		group->keysyms = syms;
+ 		group->nsyms = nsyms;
+@@ -2767,6 +2781,8 @@
+ keypressmod(struct wl_listener *listener, void *data)
+ {
+ 	KeyboardGroup *group = wl_container_of(listener, group, modifiers);
++	if (selection.keyboard == group && !(wlr_keyboard_get_modifiers(&group->wlr_group->keyboard) & MODKEY))
++		region_dispatch();
+ 
+ 	wlr_seat_set_keyboard(seat, &group->wlr_group->keyboard);
+ 	wlr_seat_keyboard_notify_modifiers(seat,
+@@ -2808,6 +2824,7 @@
+ 	struct wlr_session_lock_v1 *session_lock = data;
+ 	SessionLock *lock;
+ 	wlr_scene_node_set_enabled(&locked_bg->node, 1);
++	region_clear(NULL);
+ 	if (cur_lock) {
+ 		wlr_session_lock_v1_destroy(session_lock);
+ 		return;
+@@ -3540,6 +3557,8 @@
+ 	Client *c = wl_container_of(listener, c, map);
+ 	Monitor *m;
+ 	int i, wantfs;
++	RegionLaunch *launch;
++	c->mapped_serial = region_serial;
+ 
+ 	c->scene = wlr_scene_tree_create(layers[LyrTile]);
+ 	c->content = client_surface(c)->data = wlr_scene_tree_create(c->scene);
+@@ -3584,8 +3603,11 @@
+ 	c->geom.width += 2 * c->bw;
+ 	c->geom.height += 2 * c->bw;
+ 
+-	if (special_map(c))
++	if (special_map(c)) {
++		c->early_region = (struct wlr_box){0};
+ 		return;
++	}
++	launch = region_match(c);
+ 
+ 	wl_list_insert(&clients, &c->link);
+ 	wl_list_insert(special.shown ? fstack.prev : &fstack, &c->flink);
+@@ -3596,6 +3618,8 @@
+ 	} else {
+ 		applyrules(c);
+ 	}
++	if (launch && launch->mon != c->mon)
++		setmon(c, launch->mon, 0);
+ 	printstatus();
+ 
+ 	/* An X11 window (SDL, Wine/Proton games) may set _NET_WM_STATE_FULLSCREEN before mapping:
+@@ -3607,6 +3631,11 @@
+ 	if (!client_is_unmanaged(c)) {
+ 		if (c->isfullscreen || waiting_geo_client) {
+ 			wlr_scene_node_set_enabled(&c->scene->node, 1);
++		} else if (launch || c->early_region.width > 0) {
++			c->isfloating = 1;
++			c->geom = launch ? region_box(c, launch) : c->early_region;
++			if (launch)
++				wlr_xdg_activation_token_v1_destroy(launch->ticket);
+ 		} else if (has_pending_spawn_geo) {
+ 			has_pending_spawn_geo = 0;
+ 			c->isfloating = 1;
+@@ -3630,6 +3659,7 @@
+ 		}
+ 	}
+ mapped:
++	c->early_region = (struct wlr_box){0};
+ 	m = c->mon ? c->mon : xytomon(c->geom.x, c->geom.y);
+ 	if (m) {
+ 		int tagidx = getcurrenttag(m);
+@@ -3712,15 +3742,18 @@
+ 		wlr_cursor_move(cursor, device, dx, dy);
+ 		wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 
+-		if (sloppyfocus && !special.shown)
++		if (sloppyfocus && !special.shown && !selection.right)
+ 			selmon = xytomon(cursor->x, cursor->y);
+ 	}
+ 
+ 	wlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));
+ 
+ 	if (cursor_mode == CurSpawnRegion) {
+-		spawnregion_x2 = cursor->x;
+-		spawnregion_y2 = cursor->y;
++		double x = round(cursor->x), y = round(cursor->y);
++		if (x == spawnregion_x2 && y == spawnregion_y2)
++			return;
++		spawnregion_x2 = x;
++		spawnregion_y2 = y;
+ 		spawnregion_update_rect();
+ 		return;
+ 	}
+@@ -4824,12 +4857,7 @@
+ void
+ spawn(const Arg *arg)
+ {
+-	if (fork() == 0) {
+-		dup2(STDERR_FILENO, STDOUT_FILENO);
+-		setsid();
+-		execvp(((char **)arg->v)[0], (char **)arg->v);
+-		die("lilith: execvp %s failed:", ((char **)arg->v)[0]);
+-	}
++	spawn_child(arg, NULL);
+ }
+ 
+ void
+@@ -5573,6 +5601,8 @@
+ 	struct wlr_xdg_activation_v1_request_activate_event *event = data;
+ 	Client *c = NULL;
+ 	toplevel_from_wlr_surface(event->surface, &c, NULL);
++	if (!wl_list_empty(&region_launches))
++		region_activate(c, event->token);
+ 	if (!c || c == focustop(selmon))
+ 		return;
+ 
+@@ -7039,6 +7069,8 @@
+ 
+ 	ipc_camera_changed(m);
+ 	wallpaper_update(m);
++	if (selection.ready && selection.mon == m)
++		region_project(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->mon != m || c->isfullscreen || !client_surface(c)->mapped)
+@@ -7258,6 +7290,8 @@
+ spawnregion_update_rect(void)
+ {
+ 	int x, y, w, h;
++	if (!region_outline())
++		return;
+ 	x = (int)MIN(spawnregion_x1, spawnregion_x2);
+ 	y = (int)MIN(spawnregion_y1, spawnregion_y2);
+ 	w = (int)fabs(spawnregion_x2 - spawnregion_x1);
+@@ -7269,10 +7303,6 @@
+ 		int ob = (int)spawnregion_outerborderpx;
+ 		int ib = (int)spawnregion_innerborderpx;
+ 		int side_h = MAX(0, h - 2 * ib);
+-		int i;
+-		if (!spawnregion_border[0]) return;
+-		for (i = 0; i < 8; i++)
+-			wlr_scene_node_set_enabled(&spawnregion_border[i]->node, 1);
+ 		wlr_scene_node_set_position(&spawnregion_border[0]->node, x - ob, y - ob);
+ 		wlr_scene_rect_set_size(spawnregion_border[0], w + 2 * ob, ob);
+ 		wlr_scene_node_set_position(&spawnregion_border[1]->node, x - ob, y + h);
+@@ -7301,43 +7331,41 @@
+ void
+ spawnregion_finish(void)
+ {
+-	int x, y, w, h;
+-
+-	if (spawnregion_rect)
+-		wlr_scene_node_set_enabled(&spawnregion_rect->node, 0);
+-#if SPAWNREGION_STYLE == 2
+-	{
+-		int i;
+-		for (i = 0; i < 8; i++)
+-			if (spawnregion_border[i])
+-				wlr_scene_node_set_enabled(&spawnregion_border[i]->node, 0);
+-	}
+-#endif
++	Monitor *m = selection.right ? selection.mon : selmon;
++	int x = (int)MIN(spawnregion_x1, spawnregion_x2);
++	int y = (int)MIN(spawnregion_y1, spawnregion_y2);
++	int w = (int)fabs(spawnregion_x2 - spawnregion_x1);
++	int h = (int)fabs(spawnregion_y2 - spawnregion_y1);
++	bool tiny = w < 10 || h < 10;
+ 
+ 	spawnregion_active = 0;
+ 	cursor_mode = CurNormal;
+ 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+-
+-	if (selmon) {
+-		double s = selmon->zoom_scale;
+-		if (fabs(s) >= 1e-9) {
+-			double lx1 = canvas_x(selmon, spawnregion_x1);
+-			double ly1 = canvas_y(selmon, spawnregion_y1);
+-			double lx2 = canvas_x(selmon, spawnregion_x2);
+-			double ly2 = canvas_y(selmon, spawnregion_y2);
+-			x = (int)MIN(lx1, lx2);
+-			y = (int)MIN(ly1, ly2);
+-			w = (int)fabs(lx2 - lx1);
+-			h = (int)fabs(ly2 - ly1);
+-			goto coords_done;
++	queue_pointer_refresh();
++	if (m && m->zoom_scale > 0) {
++		x = lround(canvas_x(m, x));
++		y = lround(canvas_y(m, y));
++		w = lround(w / m->zoom_scale);
++		h = lround(h / m->zoom_scale);
++	}
++	if (selection.right) {
++		int bw = 2 * (int)(innerborderpx + outerborderpx);
++		CanvasOffset *o;
++		selection.right = false;
++		if (!m || tiny || w <= bw || h <= bw) {
++			selection.command = NULL;
++			selection.keyboard = NULL;
++			region_drop_outline();
++			return;
+ 		}
++		o = &m->canvas[getcurrenttag(m)];
++		selection.world = (struct wlr_box){x - o->cx, y - o->cy, w, h};
++		selection.ready = true;
++		region_project(m);
++		region_dispatch();
++		return;
+ 	}
+-	x = (int)MIN(spawnregion_x1, spawnregion_x2);
+-	y = (int)MIN(spawnregion_y1, spawnregion_y2);
+-	w = (int)fabs(spawnregion_x2 - spawnregion_x1);
+-	h = (int)fabs(spawnregion_y2 - spawnregion_y1);
+-coords_done:
+-
++	region_drop_outline();
+ 	if (w < 10 || h < 10) {
+ 		if (waiting_geo_client) {
+ 			Client *c = waiting_geo_client;
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -418,6 +418,9 @@
+ 	windowfx_counts(&opening, &closing, &nodes, &buffers);
+ 	ipc_buf_printf(b, "windowfx open=%d close=%d nodes=%d buffers=%d\n",
+ 			opening, closing, nodes, buffers);
++	ipc_buf_printf(b, "region armed=%d drawing=%d ready=%d outline=%d launches=%d\n",
++			selection.command != NULL, selection.right, selection.ready,
++			selection.outline != NULL, wl_list_length(&region_launches));
+ 	if (special.root)
+ 		ipc_buf_printf(b, "special shown=%d pending=%d effect=%d glide=%d\n",
+ 				special.shown, special.pending, glitch.tree != NULL, special.glide.client != NULL);
+--- /dev/null
++++ b/src/region.h
+@@ -0,0 +1,299 @@
++/* The ordinary IPC "place" slot deliberately applies to the next map.
++ * A pointer selection instead belongs to one specific application launch. */
++static struct {
++	Monitor *mon;
++	struct wlr_scene_tree *outline;
++	struct wlr_box world;
++	const Arg *command; /* static key table */
++	KeyboardGroup *keyboard;
++	bool ready, right, discard_release;
++} selection;
++
++typedef struct {
++	struct wl_list link;
++	struct wl_listener destroy;
++	struct wlr_xdg_activation_token_v1 *ticket;
++	struct wlr_box world;
++	Monitor *mon;
++	pid_t session;
++	uint64_t serial;
++} RegionLaunch;
++
++static struct wl_list region_launches = { &region_launches, &region_launches };
++static uint64_t region_serial;
++
++static void
++region_drop_outline(void)
++{
++	if (selection.outline) {
++		wlr_scene_node_destroy(&selection.outline->node);
++		selection.outline = NULL;
++		spawnregion_rect = NULL;
++#if SPAWNREGION_STYLE == 2
++		memset(spawnregion_border, 0, sizeof(spawnregion_border));
++#endif
++	}
++	selection.ready = false;
++	selection.mon = NULL;
++}
++
++static bool
++region_cancel(void)
++{
++	if (!selection.command && !selection.ready && !selection.right)
++		return false;
++	selection.command = NULL;
++	selection.keyboard = NULL;
++	if (selection.right) {
++		selection.discard_release = true;
++		selection.right = false;
++		spawnregion_active = 0;
++		cursor_mode = CurNormal;
++		wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
++		queue_pointer_refresh();
++	}
++	region_drop_outline();
++	return true;
++}
++
++static void
++region_expire(struct wl_listener *listener, void *data)
++{
++	RegionLaunch *l = wl_container_of(listener, l, destroy);
++	wl_list_remove(&l->destroy.link);
++	wl_list_remove(&l->link);
++	free(l);
++}
++
++static void
++region_clear(Monitor *m)
++{
++	RegionLaunch *l, *tmp;
++	if (!m || selection.mon == m)
++		region_cancel();
++	wl_list_for_each_safe(l, tmp, &region_launches, link)
++		if (!m || l->mon == m)
++			wlr_xdg_activation_token_v1_destroy(l->ticket);
++}
++
++/* Shared with spawn(). Only a regional launch exports a startup identity.
++ * wlroots owns token expiry, including a failed command or no new window. */
++static pid_t
++spawn_child(const Arg *arg, const char *token)
++{
++	pid_t child = fork();
++	if (child == 0) {
++		dup2(STDERR_FILENO, STDOUT_FILENO);
++		setsid();
++		if (token) {
++			setenv("XDG_ACTIVATION_TOKEN", token, 1);
++			setenv("DESKTOP_STARTUP_ID", token, 1);
++		}
++		execvp(((char **)arg->v)[0], (char **)arg->v);
++		die("lilith: execvp %s failed:", ((char **)arg->v)[0]);
++	}
++	return child;
++}
++
++static void
++region_dispatch(void)
++{
++	const Arg *arg = selection.command;
++	RegionLaunch *l;
++	if (!arg || selection.right)
++		return;
++	selection.command = NULL;
++	selection.keyboard = NULL;
++	if (!selection.ready) {
++		spawn(arg);
++		return;
++	}
++	l = calloc(1, sizeof(*l));
++	if (!l || !(l->ticket = wlr_xdg_activation_token_v1_create(activation))) {
++		free(l);
++		region_drop_outline();
++		spawn(arg);
++		return;
++	}
++	l->mon = selection.mon;
++	l->world = selection.world;
++	l->serial = ++region_serial;
++	wl_list_insert(&region_launches, &l->link);
++	LISTEN(&l->ticket->events.destroy, &l->destroy, region_expire);
++	region_drop_outline();
++	l->session = spawn_child(arg, wlr_xdg_activation_token_v1_get_name(l->ticket));
++	if (l->session < 0)
++		wlr_xdg_activation_token_v1_destroy(l->ticket);
++}
++
++/* A binding opts in by using this action instead of spawn. The Arg,
++ * including SHCMD or argv, remains the single source of the command. */
++static void
++spawnapp(const Arg *arg)
++{
++	if (special.shown || active_constraint || seat->drag || exclusive_focus
++			|| (!selection.right && cursor_mode != CurNormal)) {
++		spawn(arg);
++		return;
++	}
++	if (selection.command && !selection.right)
++		region_dispatch();
++	selection.command = arg;
++	if (selection.ready)
++		region_dispatch();
++}
++
++static RegionLaunch *
++region_match(Client *c)
++{
++	RegionLaunch *l;
++	pid_t pid, sid;
++	const char *id = NULL;
++	if (wl_list_empty(&region_launches) || client_get_parent(c) || client_is_unmanaged(c)
++			|| c->special || equibop(c) || c->isfullscreen || client_wants_fullscreen(c))
++		return NULL;
++#ifdef XWAYLAND
++	if (client_is_x11(c)) {
++		struct wlr_xwayland_surface *xs = c->surface.xwayland;
++		if (xs->window_type_len && !wlr_xwayland_surface_has_window_type(xs,
++				WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NORMAL))
++			return NULL;
++		pid = xs->pid;
++		id = xs->startup_id;
++	} else
++#endif
++		wl_client_get_credentials(wl_resource_get_client(client_surface(c)->resource),
++				&pid, NULL, NULL);
++	sid = pid > 0 ? getsid(pid) : -1;
++	wl_list_for_each(l, &region_launches, link)
++		if (pid == l->session || sid == l->session ||
++				(id && !strcmp(id, wlr_xdg_activation_token_v1_get_name(l->ticket))))
++			return l;
++	return NULL;
++}
++
++static struct wlr_box
++region_box(Client *c, RegionLaunch *l)
++{
++	struct wlr_box g = l->world;
++	CanvasOffset *o = &l->mon->canvas[getcurrenttag(l->mon)];
++	int bw = 2 * (int)c->bw;
++	int maxw = 0, maxh = 0;
++	g.x += o->cx;
++	g.y += o->cy;
++#ifdef XWAYLAND
++	if (client_is_x11(c)) {
++		xcb_size_hints_t *h = c->surface.xwayland->size_hints;
++		if (h && (h->flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)) {
++			maxw = h->max_width;
++			maxh = h->max_height;
++		}
++	} else
++#endif
++	{
++		maxw = c->surface.xdg->toplevel->current.max_width;
++		maxh = c->surface.xdg->toplevel->current.max_height;
++	}
++	if (maxw > 0 && maxw < g.width - bw)
++		g.width = maxw + bw;
++	if (maxh > 0 && maxh < g.height - bw)
++		g.height = maxh + bw;
++	/* resize() already applies the client's minimum, at every zoom. */
++	return g;
++}
++
++static void
++region_configure(Client *c, struct wlr_box g)
++{
++	int bw = 2 * (int)c->bw;
++	wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, MAX(1, g.width - bw), MAX(1, g.height - bw));
++}
++
++/* Single-instance applications can forward the compositor-issued token
++ * to another process. Only a new toplevel can take the placement. The
++ * request handler in wlroots destroys the token after emitting the event. */
++static void
++region_activate(Client *c, struct wlr_xdg_activation_token_v1 *token)
++{
++	RegionLaunch *l;
++	if (!c || c->special || client_is_unmanaged(c) || c->isfullscreen
++			|| client_get_parent(c) || equibop(c) || client_wants_fullscreen(c))
++		return;
++	wl_list_for_each(l, &region_launches, link) {
++		if (token != l->ticket)
++			continue;
++		if (!client_surface(c)->mapped) {
++			c->early_region = region_box(c, l);
++			/* A broker can activate between the empty initial commit and
++			 * delivery of its first configure. Update that same configure. */
++			if (!client_is_x11(c) && c->surface.xdg->initialized)
++				region_configure(c, c->early_region);
++		} else if (c->mapped_serial >= l->serial && c->mon == l->mon) {
++			bool opening = c->opening;
++			if (opening)
++				openanim_abort(c);
++			resize(c, region_box(c, l), 1);
++			if (opening)
++				openanim_start(c);
++		}
++		return;
++	}
++}
++
++static void
++region_project(Monitor *m)
++{
++	CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++	spawnregion_x1 = round((selection.world.x + o->cx + m->pan_off_x) * m->zoom_scale
++			+ m->zoom_pan_x + m->tag_off_x);
++	spawnregion_y1 = round((selection.world.y + o->cy + m->pan_off_y) * m->zoom_scale
++			+ m->zoom_pan_y);
++	spawnregion_x2 = spawnregion_x1 + round(selection.world.width * m->zoom_scale);
++	spawnregion_y2 = spawnregion_y1 + round(selection.world.height * m->zoom_scale);
++	spawnregion_update_rect();
++}
++
++static void
++region_start(const Arg *arg)
++{
++	region_drop_outline();
++	selection.mon = selmon;
++	selection.right = true;
++	spawnregion_active = 1;
++	spawnregion_x1 = spawnregion_x2 = round(cursor->x);
++	spawnregion_y1 = spawnregion_y2 = round(cursor->y);
++	cursor_mode = CurSpawnRegion;
++	wlr_cursor_set_xcursor(cursor, cursor_mgr, "crosshair");
++}
++
++/* Sibling of the input layers, below fullscreen and special. Only exists while visible. */
++static bool
++region_outline(void)
++{
++	if (selection.outline)
++		return true;
++	if (!(selection.outline = wlr_scene_tree_create(&scene->tree)))
++		return false;
++	wlr_scene_node_place_below(&selection.outline->node, &layers[LyrFS]->node);
++#if SPAWNREGION_STYLE == 2
++	for (int i = 0; i < 8; ++i) {
++		spawnregion_border[i] = wlr_scene_rect_create(selection.outline, 1, 1,
++				i < 4 ? spawnregion_outer_border_color : spawnregion_inner_border_color);
++		if (!spawnregion_border[i]) {
++			region_drop_outline();
++			return false;
++		}
++	}
++#else
++# if SPAWNREGION_STYLE == 1
++	spawnregion_rect = wlr_scene_rect_create(selection.outline, 1, 1, (float[4])SPAWNREGION_COLOR);
++# else
++	spawnregion_rect = wlr_scene_rect_create(selection.outline, 1, 1, (float[4]){0});
++# endif
++	if (!spawnregion_rect) {
++		region_drop_outline();
++		return false;
++	}
++#endif
++	return true;
++}

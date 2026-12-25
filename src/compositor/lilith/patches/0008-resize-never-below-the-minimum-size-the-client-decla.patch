@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 10:31:29 -0400
+Subject: [PATCH 08/11] resize: never below the minimum size the client
+ declared
+
+resize() bounded a window only to its borders (and, at zoom != 1, not even to the monitor),
+so a drag could configure a browser far below its minimum. The client then draws at its
+minimum anyway: the content spills out of the borders, no longer follows the frame and the
+window looks frozen. The geometry is now clamped to the xdg min_size (or the X11 PMinSize
+hint) at every zoom level; fullscreen is left alone. lilithctl debug prints the minimum.
+---
+ src/client.h | 19 +++++++++++++++++++
+ src/ipc.h    |  6 ++++--
+ src/lilith.c | 11 +++++++++++
+ 3 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/client.h b/src/client.h
+index 3b105cc..4622bb4 100644
+--- a/src/client.h
++++ b/src/client.h
+@@ -225,6 +225,25 @@ client_is_float_type(Client *c)
+ 			|| state.min_height == state.max_height));
+ }
+ 
++/* The smallest size the client declared it can be drawn at, 0 where it set none. */
++static inline void
++client_min_size(Client *c, int *w, int *h)
++{
++	*w = *h = 0;
++#ifdef XWAYLAND
++	if (client_is_x11(c)) {
++		xcb_size_hints_t *hints = c->surface.xwayland->size_hints;
++		if (hints && (hints->flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE)) {
++			*w = hints->min_width > 0 ? hints->min_width : 0;
++			*h = hints->min_height > 0 ? hints->min_height : 0;
++		}
++		return;
++	}
++#endif
++	*w = c->surface.xdg->toplevel->current.min_width;
++	*h = c->surface.xdg->toplevel->current.min_height;
++}
++
+ static inline int
+ client_is_rendered_on_mon(Client *c, Monitor *m)
+ {
+diff --git a/src/ipc.h b/src/ipc.h
+index 2bfebdd..2fc5f07 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -334,20 +334,22 @@ ipc_debug(IpcBuf *b)
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
++		int minw, minh;
+ 		uint32_t acked = 0;
+ 
+ 		if (c->scene)
+ 			wlr_scene_node_for_each_buffer(&c->scene->node, ipc_debug_buffer, n);
+ 		if (c->type == XDGShell && c->surface.xdg)
+ 			acked = c->surface.xdg->current.configure_serial;
++		client_min_size(c, &minw, &minh);
+ 		ipc_buf_printf(b, "client %s floating=%d fullscreen=%d tags=%u visible=%d opening=%d "
+-				"node=%d mapped=%d resize=%u acked=%u geom=%d,%d %dx%d buffers=%d shown=%d "
++				"node=%d mapped=%d resize=%u acked=%u geom=%d,%d %dx%d min=%dx%d buffers=%d shown=%d "
+ 				"framed=%d\n",
+ 				client_get_appid(c), c->isfloating, c->isfullscreen, c->tags,
+ 				c->mon ? VISIBLEON(c, c->mon) : 0, c->opening,
+ 				c->scene ? c->scene->node.enabled : -1, client_surface(c)->mapped,
+ 				c->resize, acked, c->geom.x, c->geom.y, c->geom.width, c->geom.height,
+-				n[0], n[1], n[2]);
++				minw, minh, n[0], n[1], n[2]);
+ 	}
+ 	ipc_buf_add(b, "end\n", 4);
+ }
+diff --git a/src/lilith.c b/src/lilith.c
+index 41c5959..75f491b 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -3437,6 +3437,17 @@ resize(Client *c, struct wlr_box geo, int interact)
+ 	if (!c->isfloating || cursor_mode == CurResize)
+ 		applybounds(c, bbox);
+ 
++	/* Never below the size the client declared as its minimum: it draws at that size anyway,
++	 * so the content would spill out of the borders and stop following the frame (a browser
++	 * dragged that small looks frozen). Applies at any zoom; fullscreen keeps the monitor. */
++	if (!c->isfullscreen) {
++		int minw, minh;
++
++		client_min_size(c, &minw, &minh);
++		c->geom.width  = MAX(c->geom.width,  minw + 2 * (int)c->bw);
++		c->geom.height = MAX(c->geom.height, minh + 2 * (int)c->bw);
++	}
++
+ 	zoom_update_scene_client(c);
+ 
+ 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
+-- 
+2.56.1
+

@@ -1,0 +1,552 @@
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2847,8 +2847,9 @@
+ 	float opacity;
+ 	float color[4];
+ 	int sx, sy;
+-	size_t band;
+-	struct wlr_fbox crop;
++	size_t cell;
++	struct wlr_scene_rect *ink;
++	uint8_t echo;
+ 	bool main_buffer;
+ } CloseNode;
+ 
+@@ -2872,6 +2873,8 @@
+ 	int x0, y0;
+ 	int zused;
+ 	int buffers;
++	int inks, spare;
++	uint32_t seed;
+ 	double world_x, world_y, interrupted;
+ 	struct wl_listener first_frame;
+ } CloseAnim;
+--- a/src/window_glitch.h
++++ b/src/window_glitch.h
+@@ -1,15 +1,43 @@
+-/* Horizontal cuts in thousandths of the window height. Paired narrow
+- * scan lines break up wider, legible blocks. Distance and delay differ
+- * so neither edge resolves as a uniform wave. */
+-static const struct { int end, shift, delay; } cuts[] = {
+-	{  47, -23,  6 }, {  55,  71, 15 }, { 139,  19,  9 },
+-	{ 205, -32,  4 }, { 216,  95, 23 }, { 239, -44, 11 },
+-	{ 375,  12,  1 }, { 430, -25,  7 }, { 434,  82, 19 },
+-	{ 539, -13,  0 }, { 560,  49, 13 }, { 681,  20,  3 },
+-	{ 705, -58, 14 }, { 711,  93, 22 }, { 798, -20,  7 },
+-	{ 905,  34, 10 }, { 921, -75, 17 }, {1000,  25,  5 },
++/* A torn raster in thousandths of the original window. Several adjacent
++ * rows share a fault line, so a vertical strip can break out across rows.
++ * Short notches alternate with larger areas that keep the image legible. */
++static const struct { int end, shift, delay, right[4]; } cuts[] = {
++	{  47, -23,  6, { 146, 530, 1000 } },
++	{  55,  71, 15, { 146, 780, 818, 1000 } },
++	{ 139,  19,  9, { 146, 195, 634, 1000 } },
++	{ 205, -32,  4, { 146, 195, 434, 1000 } },
++	{ 216,  95, 23, { 390, 1000 } },
++	{ 239, -44, 11, { 228, 634, 1000 } },
++	{ 375,  12,  1, { 228, 634, 669, 1000 } },
++	{ 430, -25,  7, { 330, 634, 669, 1000 } },
++	{ 434,  82, 19, { 556, 1000 } },
++	{ 539, -13,  0, { 162, 634, 669, 1000 } },
++	{ 560,  49, 13, { 103, 302, 1000 } },
++	{ 681,  20,  3, { 103, 162, 803, 1000 } },
++	{ 705, -58, 14, { 368, 803, 1000 } },
++	{ 711,  93, 22, { 285, 1000 } },
++	{ 798, -20,  7, { 285, 331, 912, 1000 } },
++	{ 905,  34, 10, { 285, 331, 1000 } },
++	{ 921, -75, 17, { 100, 454, 766, 1000 } },
++	{1000,  25,  5, { 454, 766, 1000 } },
+ };
+ 
++/* One stable variation per transition, never noise sampled per frame. */
++static uint32_t
++windowfx_key(const CloseAnim *a, size_t cell)
++{
++	uint32_t k = a->seed + (uint32_t)cell * 0x9e3779b9u;
++	k = (k ^ (k >> 16)) * 0x7feb352du;
++	return k ^ (k >> 15);
++}
++
++static int
++windowfx_right(const CloseAnim *a, size_t row, size_t col)
++{
++	int x = cuts[row].right[col];
++	return x == 1000 ? a->w : (int)llround((x + (int)(a->seed % 91) - 45) * (a->w / 1000.0));
++}
++
+ static double
+ windowfx_smooth(double t)
+ {
+@@ -17,22 +45,88 @@
+ 	return t * t * (3 - 2 * t);
+ }
+ 
+-/* Store the transformed source in pixels. Crop in displayed orientation,
+- * then invert the buffer transform for wlroots, including rotated clients. */
++/* Crop once in displayed orientation, then undo the buffer transform for
++ * wlroots. Animation changes the destination without rewriting the UVs. */
+ static void
+-windowfx_crop(CloseNode *n, struct wlr_scene_buffer *b, double left, double right)
++windowfx_crop(struct wlr_scene_buffer *b, struct wlr_fbox src)
+ {
+-	struct wlr_fbox src = n->crop;
+ 	int w = b->buffer->width, h = b->buffer->height;
+ 	bool swap = b->transform & WL_OUTPUT_TRANSFORM_90;
+-	src.x += src.width * left;
+-	src.width *= right - left;
+ 	if (b->transform != WL_OUTPUT_TRANSFORM_NORMAL)
+ 		wlr_fbox_transform(&src, &src, wlr_output_transform_invert(b->transform),
+ 				swap ? h : w, swap ? w : h);
+ 	wlr_scene_buffer_set_source_box(b, &src);
+ }
+ 
++/* Split the main buffer, its subsurfaces and the decorations on the
++ * same grid. Echoes sample only a narrow strip of a real piece. */
++static bool
++windowfx_tile(CloseAnim *a, struct wlr_scene_node *src, struct wlr_fbox crop,
++		struct wlr_box box, size_t cell, bool main, int echo)
++{
++	struct wlr_scene_buffer *b, *sb;
++	struct wlr_scene_rect *sr;
++	CloseNode *n;
++	uint32_t key = windowfx_key(a, cell);
++	bool ink = a->spare > 0 && main && windowglitchintensity > 0 && echo < 2
++			&& (echo || (key & 7) < 3 || box.height < a->h / 40 || box.width < a->w / 13);
++
++	/* Include the colour masks in the same hard limit as the buffer nodes. */
++	if (a->n + a->inks + 1 + ink > 256 || !(n = closeanim_push(a)))
++		return false;
++	n->cell = cell;
++	n->ax = box.x;
++	n->ay = box.y;
++	n->w = box.width;
++	n->h = box.height;
++	n->type = src->type;
++	n->echo = echo;
++	if (src->type == WLR_SCENE_NODE_BUFFER) {
++		sb = wlr_scene_buffer_from_node(src);
++		if (!(b = wlr_scene_buffer_create(a->tree, sb->buffer)))
++			return false;
++		n->node = &b->node;
++		n->main_buffer = main;
++		n->opacity = sb->opacity;
++		if (echo) {
++			/* Vertical stutters and repeated, stretched scan lines. */
++			if ((key & 16) && n->h > 12) {
++				int x = n->w / 3;
++				crop.x += crop.width * x / n->w;
++				n->ax += x;
++				n->w = MAX(1, n->w / 6);
++				crop.width *= 0.055;
++			} else {
++				int y = (key & 32) ? n->h / 4 : n->h / 2;
++				crop.y += crop.height * y / n->h;
++				n->ay += y;
++				n->h = MAX(1, n->h / 3);
++				crop.height *= 0.18;
++			}
++		}
++		wlr_scene_buffer_set_transform(b, sb->transform);
++		wlr_scene_buffer_set_filter_mode(b, sb->filter_mode);
++		windowfx_crop(b, crop);
++		a->buffers++;
++	} else {
++		sr = wlr_scene_rect_create(a->tree, n->w, n->h, wlr_scene_rect_from_node(src)->color);
++		if (!sr)
++			return false;
++		n->node = &sr->node;
++		memcpy(n->color, sr->color, sizeof(n->color));
++	}
++	n->node->data = &closeanims;
++	if (ink) {
++		n->ink = wlr_scene_rect_create(a->tree, n->w, n->h, (float[4]){0});
++		if (!n->ink)
++			return false;
++		n->ink->node.data = &closeanims;
++		a->inks++;
++		a->spare--;
++	}
++	return true;
++}
++
+ /* Only the main surface tree and its decorations. Subsurfaces share
+  * the parent's cut boundaries, never their own transition. Keep the
+  * temporary tree flat and disabled until construction has succeeded. */
+@@ -43,6 +137,7 @@
+ 	struct wlr_scene_rect *sr = NULL;
+ 	struct wlr_fbox crop = {0};
+ 	int w, h, edge = 0;
++	bool main = false;
+ 	size_t i;
+ 
+ 	if (!src->enabled)
+@@ -61,7 +156,10 @@
+ 		return true;
+ 	}
+ 	if (src->type == WLR_SCENE_NODE_BUFFER) {
++		struct wlr_scene_surface *ss;
+ 		sb = wlr_scene_buffer_from_node(src);
++		ss = wlr_scene_surface_try_from_buffer(sb);
++		main = ss && ss->surface == client_surface(c);
+ 		if (!sb->buffer)
+ 			return true;
+ 		/* Client buffers share the uploaded texture among all slices. */
+@@ -78,150 +176,224 @@
+ 		h = sr->height;
+ 	}
+ 	for (i = 0; i < LENGTH(cuts); i++) {
+-		CloseNode *n;
+-		int start = MAX(edge, y), end;
++		int start = MAX(edge, y), end, left = 0;
++		size_t echo_col = windowfx_key(a, i) % LENGTH(cuts[i].right);
++		size_t col;
+ 		edge = (int)llround(cuts[i].end * (a->h / 1000.0));
+ 		end = MIN(edge, y + h);
+ 		if (end <= start || w <= 0)
+ 			continue;
+-		/* A pathological tree of nested subsurfaces falls back to live. */
+-		if (a->n >= 256 || !(n = closeanim_push(a)))
+-			return false;
+-		n->band = i;
+-		n->ax = x;
+-		n->ay = start;
+-		n->w = w;
+-		n->h = end - start;
+-		n->type = src->type;
+-		if (sb) {
+-			struct wlr_scene_buffer *b = wlr_scene_buffer_create(a->tree, sb->buffer);
+-			if (!b)
+-				return false;
+-			n->node = &b->node;
+-			n->main_buffer = wlr_scene_surface_try_from_buffer(sb)
+-					&& wlr_scene_surface_try_from_buffer(sb)->surface == client_surface(c);
+-			n->opacity = sb->opacity;
+-			n->crop = crop;
+-			n->crop.y += crop.height * (start - y) / h;
+-			n->crop.height *= (double)n->h / h;
+-			wlr_scene_buffer_set_transform(b, sb->transform);
+-			wlr_scene_buffer_set_filter_mode(b, sb->filter_mode);
+-			a->buffers++;
+-		} else {
+-			struct wlr_scene_rect *r = wlr_scene_rect_create(a->tree, w, n->h, sr->color);
+-			if (!r)
++		for (col = 0; col < LENGTH(cuts[i].right) && left < a->w; col++) {
++			int right = windowfx_right(a, i, col);
++			int x0 = MAX(left, x), x1 = MIN(right, x + w);
++			size_t cell = i * LENGTH(cuts[i].right) + col;
++			struct wlr_box box = {x0, start, x1 - x0, end - start};
++			struct wlr_fbox uv = crop;
++			left = right;
++			if (x1 <= x0)
++				continue;
++			/* First count required pieces, reserving every subsurface
++			 * and border before spending any nodes on optional echoes. */
++			if (!a->tree) {
++				if (--a->spare < 0)
++					return false;
++				continue;
++			}
++			uv.x += crop.width * (x0 - x) / w;
++			uv.y += crop.height * (start - y) / h;
++			uv.width *= (double)box.width / w;
++			uv.height *= (double)box.height / h;
++			if (!windowfx_tile(a, src, uv, box, cell, main, 0))
+ 				return false;
+-			n->node = &r->node;
+-			memcpy(n->color, sr->color, sizeof(n->color));
++			/* One stepped repeat per row. Clamp the selected column
++			 * on rows that terminate before the fourth partition. */
++			if (main && windowglitchintensity > 0 && a->spare >= 2
++					&& (col == echo_col || (right == a->w && col < echo_col))) {
++				a->spare--;
++				if (!windowfx_tile(a, src, uv, box, cell, true, 1))
++					return false;
++				if (a->spare > 0 && i % 3 != 1) {
++					a->spare--;
++					if (!windowfx_tile(a, src, uv, box, cell, true, 2))
++						return false;
++				}
++			}
+ 		}
+-		/* A visual fragment is a shield, never a surface or a Client. */
+-		n->node->data = &closeanims;
+ 	}
+ 	return true;
+ }
+ 
+ typedef struct {
+-	int dx, dy, start, end;
+-	double height, alpha, tint;
+-} WindowBand;
+-
+-/* Reconstruction pulls wide blocks into register first, with two short
+- * corrections on fine edges. Destruction starts with a split, collapses
+- * rows towards their own centres, then shears the remnants off-axis. */
+-static WindowBand
+-windowfx_band(CloseAnim *a, size_t i, double t, bool opening)
++	double dx, dy, sx, sy, alpha, charge, trail;
++} WindowPose;
++
++static WindowPose
++windowfx_pose(CloseAnim *a, size_t i, size_t cell, double t, bool opening, bool narrow, bool central)
+ {
+-	double lag = cuts[i].delay * 0.01;
+-	double phase, shift, erased, height, opacity, flash;
++	uint32_t key = windowfx_key(a, cell);
++	double u = (key >> 24) / 255.0, v = ((key >> 16) & 255) / 255.0;
++	double lag = cuts[i].delay * 0.005 + 0.095 * v;
+ 	double strength = MAX(0.0, MIN(1.6, windowglitchintensity));
+-	double amplitude = MIN(124.0, a->w * 0.096) * cuts[i].shift / 100.0;
+-	bool right = cuts[i].shift > 0;
+-	int trim;
+-
++	double dir = (key & 128) ? 1 : -1;
++	double drift = (a->seed & 1 ? -1 : 1) * cuts[i].shift / 100.0;
++	double flow = drift + (u - 0.5) * 0.78;
++	double shear, lift, loss, pinch, charge, trail, alpha = 1;
+ 	if (opening) {
+-		phase = windowfx_smooth((t - lag) / (0.70 + lag * 0.25));
+-		shift = (1 - phase) * (t < 0.19 + lag ? 1 : t < 0.40 + lag ? -0.35 : 0.13);
+-		erased = (1 - windowfx_smooth((t - lag) / 0.42)) * (0.32 + 1.85 * lag);
+-		height = 0.63 + 0.37 * windowfx_smooth((t - lag) / 0.44);
+-		opacity = 0.29 + 0.71 * windowfx_smooth((t - lag * 0.75) / 0.32);
+-		flash = 1 - phase;
++		/* Two travelling corrections. The wide blocks settle while narrow
++		 * data columns are still out of register. */
++		double p = t - lag;
++		double lock = windowfx_smooth((p - 0.16) / 0.59);
++		double impact = 1 - windowfx_smooth((p + 0.08) / 0.33);
++		double rebound = windowfx_smooth((p - 0.10) / 0.09)
++				* (1 - windowfx_smooth((p - 0.26) / 0.18));
++		shear = flow * (impact - 0.76 * rebound + 0.22 * (1 - lock));
++		lift = dir * (0.17 + 0.83 * v) * (impact - 0.44 * rebound);
++		loss = (impact + 0.59 * rebound) * (0.08 + 0.35 * u);
++		pinch = (0.07 + 0.32 * v) * (1 - lock);
++		charge = (1 - lock) * (0.59 + 0.25 * impact + 0.31 * rebound);
++		trail = (1 - lock) * (0.37 + 0.42 * rebound + 0.33 * impact);
++		/* Keep the central sample under the pointer on map, including
++		 * the starting pose of an interrupted opening. */
++		if (central) {
++			shear *= 0.16;
++			lift *= 0.14;
++			loss *= 0.17;
++			pinch *= 0.17;
++		}
+ 	} else {
+-		phase = windowfx_smooth((t - 0.04 - (0.23 - lag) * 1.42) / 0.63);
+-		shift = (t < 0.18 ? -0.18 * t / 0.18 : 0.12) + phase * phase * 1.7;
+-		erased = phase * phase * (right ? 0.96 : 0.77);
+-		height = 1 - 0.98 * phase;
+-		opacity = 1 - windowfx_smooth((phase - 0.4) / 0.6);
+-		flash = 4 * phase * (1 - phase);
+-		right = (i % 3) == 1;
+-	}
+-	trim = (int)llround(a->w * MIN(0.99, erased * strength));
+-	return (WindowBand){
+-		.dx = (int)llround(shift * amplitude * strength),
+-		.dy = (int)llround(shift * (right ? 3 : -3) * strength),
+-		.start = right ? trim : 0, .end = right ? a->w : a->w - trim,
+-		.height = MAX(0.02, 1 - (1 - height) * strength),
+-		.alpha = opacity, .tint = MIN(1.0, flash * strength)
++		/* Split, cascade, collapse. Leading columns drop first. Late rows
++		 * snap sideways, breaking the remaining image into thin streaks. */
++		double p = t - 0.6 * lag;
++		double crack = windowfx_smooth(p / 0.11);
++		double split = windowfx_smooth((p - 0.10) / 0.22);
++		double surge = windowfx_smooth((p - 0.34) / 0.13);
++		double collapse = windowfx_smooth((p - 0.54 - 0.08 * u) / 0.25);
++		double strike = windowfx_smooth((p - 0.58) / 0.17);
++		shear = flow * (0.25 * crack - 1.31 * split + 2.65 * surge)
++				- dir * strike * (0.21 + 0.52 * u);
++		lift = dir * (0.2 + v) * (0.18 * crack + 0.68 * split - 1.95 * surge);
++		loss = (0.05 + u * 0.22) * split + (0.18 + 0.81 * v) * collapse;
++		pinch = 0.10 * split + 0.09 * surge + 0.90 * collapse;
++		/* Keep a few columns stretched while the horizontal raster folds. */
++		if (narrow) {
++			pinch = -0.69 * surge + 1.65 * collapse;
++			loss += 0.25 * surge;
++		}
++		charge = 0.21 * crack + 0.49 * split + 0.38 * surge;
++		trail = split * (0.75 + 0.25 * surge);
++		alpha = 1 - windowfx_smooth((collapse - 0.68) / 0.32);
++	}
++	return (WindowPose){
++		.dx = MAX(-1.45, MIN(1.45, shear)) * strength * MIN(151.0, a->w * 0.158)
++				* (narrow ? 0.43 : 1.0),
++		.dy = lift * strength * MIN(114.0, a->h * 0.16) * (narrow ? 1.0 : 0.42),
++		.sx = MAX(0.02, 1 - loss * strength * (narrow ? 1.38 : 0.86)),
++		.sy = MAX(0.025, 1 - pinch * strength * (narrow ? 0.64 : 1.0)),
++		.charge = MIN(1.0, charge * strength),
++		.trail = MIN(1.0, trail * strength) * dir,
++		.alpha = alpha
+ 	};
+ }
+ 
+ static void
+ windowfx_apply(CloseAnim *a, double t)
+ {
+-	WindowBand band[LENGTH(cuts)];
++	WindowPose pose[LENGTH(cuts) * LENGTH(cuts[0].right)];
+ 	double z = a->zr;
+-	size_t i;
++	double fold = a->open ? 0 : windowfx_smooth((t - 0.61) / 0.33)
++			* 0.82 * MAX(0.0, MIN(1.0, windowglitchintensity));
++	float accent[4];
++	size_t i, col;
+ 	int j;
+-	/* Batch changes off-scene. Each enabled leaf mutation would otherwise
+-	 * recompute visibility against every overlapping scene node. */
+-	wlr_scene_node_set_enabled(&a->tree->node, false);
++	palette_set(accent, palette[PalAccent]);
+ 	for (i = 0; i < LENGTH(cuts); i++) {
+-		WindowBand *b = &band[i];
+-		*b = windowfx_band(a, i, t, a->open);
+-		if (a->interrupted) {
+-			WindowBand start = windowfx_band(a, i, a->interrupted, true);
+-			b->start = MAX(b->start, start.start);
+-			b->end = MIN(b->end, start.end);
+-			b->dx += start.dx;
+-			b->dy += start.dy;
+-			b->height *= start.height;
+-			b->alpha *= start.alpha;
++		int left = 0;
++		double cy = (cuts[i].end + (i ? cuts[i - 1].end : 0)) * a->h / 2000.0;
++		for (col = 0; col < LENGTH(cuts[i].right) && left < a->w; col++) {
++			size_t cell = i * LENGTH(cuts[i].right) + col;
++			int right = windowfx_right(a, i, col);
++			bool narrow = right - left < a->w / 10;
++			bool central = left <= a->w / 2 && right > a->w / 2
++					&& (i == 0 || cuts[i - 1].end < 500) && cuts[i].end >= 500;
++			WindowPose *b = &pose[cell];
++			*b = windowfx_pose(a, i, cell, t, a->open, narrow, central);
++			if (a->interrupted) {
++				WindowPose start = windowfx_pose(a, i, cell, a->interrupted, true, narrow, central);
++				b->dx += start.dx;
++				b->dy += start.dy;
++				b->sx *= start.sx;
++				b->sy *= start.sy;
++				b->charge = MAX(b->charge, start.charge);
++				b->trail += start.trail * (1 - fabs(b->trail));
++			}
++			b->dy += (a->h * 0.5 - cy) * fold;
++			b->dx += (left + right) * 0.5 * (1 - b->sx);
++			b->dy += cy * (1 - b->sy);
++			left = right;
+ 		}
+ 	}
++	/* Batch off-scene. The old and new bounds include displaced echoes. */
++	wlr_scene_node_set_enabled(&a->tree->node, false);
+ 	wlr_scene_node_set_position(&a->tree->node, a->x, a->y);
+ 	for (j = 1; j < a->n; j++) {
+ 		CloseNode *n = &a->nodes[j];
+-		WindowBand b = band[n->band];
+-		int x = MAX(b.start, n->ax), end = MIN(b.end, n->ax + n->w);
+-		int y0 = n->band ? cuts[n->band - 1].end : 0;
+-		double mid = (y0 + cuts[n->band].end) * a->h / 2000.0;
+-		double y = mid + (n->ay - mid) * b.height + b.dy;
+-		int px = (int)llround((x + b.dx) * z), py = (int)llround(y * z);
+-		int w = (int)llround((end + b.dx) * z) - px;
+-		int h = (int)llround((y + n->h * b.height) * z) - py;
+-		/* Carry vertical decorations along the exposed edge of a cut. */
+-		if (n->type == WLR_SCENE_NODE_RECT && n->w <= 6 && b.end - b.start > 12) {
+-			int edge = n->ax < a->w / 2 ? b.start + n->ax : b.end - (a->w - n->ax);
+-			px = (int)llround((edge + b.dx) * z);
+-			w = (int)llround((edge + b.dx + n->w) * z) - px;
++		WindowPose b = pose[n->cell];
++		uint32_t key = windowfx_key(a, n->cell);
++		int x, y, w, h, k;
++		double x0, y0;
++		if (n->echo) {
++			double step = n->echo == 1 ? 1 : 1.55;
++			b.dx -= b.trail * step * MIN(80.0, 0.085 * a->w);
++			b.dy += b.trail * step * (key & 64 ? -1 : 1) * MIN(52.0, 0.058 * a->h);
++			b.alpha *= fabs(b.trail) * (n->echo == 1 ? 0.91 : 0.67);
++			if (n->echo == 2) {
++				/* Stretch the delayed copy about its own centre. */
++				double stretch = b.sx * 0.55 * b.charge;
++				b.dx -= stretch * (n->ax + n->w * 0.5);
++				b.sx += stretch;
++			}
+ 		}
+-		if (w < 1 || h < 1 || b.alpha <= 0) {
++		x0 = n->ax * b.sx + b.dx;
++		y0 = n->ay * b.sy + b.dy;
++		x = (int)llround(x0 * z);
++		y = (int)llround(y0 * z);
++		w = (int)llround((x0 + n->w * b.sx) * z) - x;
++		h = (int)llround((y0 + n->h * b.sy) * z) - y;
++		if (w < 1 || h < 1 || b.alpha < 0.003) {
+ 			wlr_scene_node_set_enabled(n->node, false);
++			if (n->ink)
++				wlr_scene_node_set_enabled(&n->ink->node, false);
+ 			continue;
+ 		}
+-		wlr_scene_node_set_position(n->node, px, py);
++		wlr_scene_node_set_position(n->node, x, y);
+ 		if (n->type == WLR_SCENE_NODE_BUFFER) {
+ 			struct wlr_scene_buffer *buf = wlr_scene_buffer_from_node(n->node);
+-			windowfx_crop(n, buf, (double)(x - n->ax) / n->w, (double)(end - n->ax) / n->w);
+ 			wlr_scene_buffer_set_dest_size(buf, w, h);
+ 			wlr_scene_buffer_set_opacity(buf, n->opacity * (float)b.alpha);
++			if (n->ink) {
++				/* Premultiplied accent clipped to this exact sample. Strong
++				 * on fine tears, translucent over the broad pieces. */
++				float color[4];
++				bool fine = n->h < a->h / 40 || n->w < a->w / 13;
++				double power = n->echo ? 0.58 : fine ? 0.90 : 0.38 + 0.11 * (key & 3);
++				float glow = fine && (key & 4) ? 0.28f : 0;
++				int ih = !fine && !n->echo && (key & 8) ? MAX(1, h / 2) : h;
++				color[3] = (float)(power * b.charge * b.alpha * accent[3] * n->opacity);
++				for (k = 0; k < 3; k++)
++					color[k] = (accent[k] + (1 - accent[k]) * glow) * color[3];
++				wlr_scene_node_set_enabled(&n->ink->node, color[3] > 0.003f);
++				wlr_scene_node_set_position(&n->ink->node, x, y + (key & 32 ? h - ih : 0));
++				wlr_scene_rect_set_size(n->ink, w, ih);
++				wlr_scene_rect_set_color(n->ink, color);
++			}
+ 		} else {
+ 			struct wlr_scene_rect *r = wlr_scene_rect_from_node(n->node);
+-			float col[4], tint[4];
+-			int k;
+-			palette_set(tint, palette[n->band % 3 ? PalAccent : PalUrgent]);
+-			for (k = 0; k < 4; k++)
+-				col[k] = (float)((n->color[k] + (tint[k] - n->color[k]) * b.tint) * b.alpha);
+-			wlr_scene_rect_set_color(r, col);
++			float color[4];
++			for (k = 0; k < 4; k++) {
++				float tint = k < 3 ? accent[k] * accent[3] : accent[3];
++				color[k] = (float)((n->color[k] + (tint - n->color[k]) * b.charge) * b.alpha);
++			}
++			wlr_scene_rect_set_color(r, color);
+ 			wlr_scene_rect_set_size(r, w, h);
+ 		}
+ 		wlr_scene_node_set_enabled(n->node, true);
+@@ -255,6 +427,10 @@
+ windowfx_build(CloseAnim *a, Client *c)
+ {
+ 	CloseNode *root;
++	a->seed = (uint32_t)lilith_monotonic_ms() ^ (uint32_t)a->w * 31u;
++	a->spare = 255; /* one slot for the tree */
++	if (!windowfx_collect(a, c, &c->scene->node, -a->x, -a->y))
++		return false;
+ 	if (!(root = closeanim_push(a)))
+ 		return false;
+ 	if (!(a->tree = wlr_scene_tree_create(c->scene->node.parent))) {
+@@ -273,7 +449,7 @@
+ 		int j;
+ 		CloseNode *best = NULL;
+ 		for (j = 1; j < a->n; j++)
+-			if (a->nodes[j].main_buffer && (!best || best->h < a->nodes[j].h))
++			if (a->nodes[j].main_buffer && !a->nodes[j].echo && (!best || best->h < a->nodes[j].h))
+ 				best = &a->nodes[j];
+ 		if (best)
+ 			LISTEN(&wlr_scene_buffer_from_node(best->node)->events.frame_done,
+@@ -289,7 +465,7 @@
+ 	wl_list_for_each(a, &closeanims, link) {
+ 		*opening += a->open;
+ 		*closing += !a->open;
+-		*nodes += a->n;
++		*nodes += a->n + a->inks;
+ 		*buffers += a->buffers;
+ 	}
+ }

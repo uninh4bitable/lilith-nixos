@@ -1,0 +1,14 @@
+[Unit]
+Description=Birthday Wayland idle timers and pre-sleep session lock
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/birthday-idle
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,11 @@
+[package]
+name = "spatial"
+version = "0.1.0"
+description = "Reversible window layouts of the canvas, linked into Lilith"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "spatial"

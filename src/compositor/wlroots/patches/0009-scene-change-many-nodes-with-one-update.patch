@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 04:00:00 -0400
+Subject: [PATCH] scene: change many nodes with one update
+
+Every change of a node walks the whole scene for its visibility and damage. A camera step changes
+some fifteen nodes per window, so its cost grew with the square of the windows. Between hold and
+release the changes are collected and the scene is walked once.
+---
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index 8c1e493..4ac290d 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -77,6 +77,7 @@ struct wlr_scene_node {
+ 
+ 	struct {
+ 		pixman_region32_t visible;
++		struct wl_list held; // wlr_scene.held, or empty
+ 	} WLR_PRIVATE;
+ };
+ 
+@@ -112,6 +113,10 @@ struct wlr_scene {
+ 		bool direct_scanout;
+ 		bool calculate_visibility;
+ 		bool highlight_transparent_region;
++
++		int holds;
++		struct wl_list held; // wlr_scene_node.held
++		pixman_region32_t held_damage;
+ 	} WLR_PRIVATE;
+ };
+ 
+@@ -375,6 +380,14 @@ struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
+  */
+ struct wlr_scene *wlr_scene_create(void);
+ 
++/**
++ * Put off what follows from changing nodes until wlr_scene_release(): each change
++ * otherwise walks the whole scene, so moving n nodes costs n walks. The nodes
++ * themselves change at once. Holds nest, and must not span a commit.
++ */
++void wlr_scene_hold(struct wlr_scene *scene);
++void wlr_scene_release(struct wlr_scene *scene);
++
+ /**
+  * Handles linux_dmabuf_v1 feedback for all surfaces in the scene.
+  *
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+index cf5ae22..b058071 100644
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -75,6 +75,7 @@ static void scene_node_init(struct wlr_scene_node *node,
+ 
+ 	wl_signal_init(&node->events.destroy);
+ 	pixman_region32_init(&node->visible);
++	wl_list_init(&node->held);
+ 
+ 	if (parent != NULL) {
+ 		wl_list_insert(parent->children.prev, &node->link);
+@@ -142,6 +143,7 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node) {
+ 				wlr_scene_output_destroy(scene_output);
+ 			}
+ 
++			pixman_region32_fini(&scene->held_damage);
+ 			wl_list_remove(&scene->linux_dmabuf_v1_destroy.link);
+ 			wl_list_remove(&scene->gamma_control_manager_v1_destroy.link);
+ 			wl_list_remove(&scene->gamma_control_manager_v1_set_gamma.link);
+@@ -159,6 +161,7 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node) {
+ 	assert(wl_list_empty(&node->events.destroy.listener_list));
+ 
+ 	wl_list_remove(&node->link);
++	wl_list_remove(&node->held);
+ 	pixman_region32_fini(&node->visible);
+ 	free(node);
+ }
+@@ -179,6 +182,8 @@ struct wlr_scene *wlr_scene_create(void) {
+ 	scene_tree_init(&scene->tree, NULL);
+ 
+ 	wl_list_init(&scene->outputs);
++	wl_list_init(&scene->held);
++	pixman_region32_init(&scene->held_damage);
+ 	wl_list_init(&scene->linux_dmabuf_v1_destroy.link);
+ 	wl_list_init(&scene->gamma_control_manager_v1_destroy.link);
+ 	wl_list_init(&scene->gamma_control_manager_v1_set_gamma.link);
+@@ -679,12 +684,80 @@ static void scene_update_region(struct wlr_scene *scene,
+ 	pixman_region32_fini(&visible);
+ }
+ 
++static bool scene_node_held(struct wlr_scene_node *node) {
++	for (; node != NULL; node = node->parent ? &node->parent->node : NULL) {
++		if (!wl_list_empty(&node->held)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void wlr_scene_hold(struct wlr_scene *scene) {
++	scene->holds++;
++}
++
++void wlr_scene_release(struct wlr_scene *scene) {
++	assert(scene->holds > 0);
++	if (--scene->holds > 0 || (wl_list_empty(&scene->held) &&
++			pixman_region32_empty(&scene->held_damage))) {
++		return;
++	}
++
++	// Visibility still is what it was at the first change.
++	pixman_region32_t damage = scene->held_damage;
++	pixman_region32_init(&scene->held_damage);
++
++	pixman_region32_t update_region;
++	pixman_region32_init(&update_region);
++	pixman_region32_copy(&update_region, &damage);
++
++	struct wlr_scene_node *node, *tmp;
++	int x, y;
++	wl_list_for_each(node, &scene->held, held) {
++		if (wlr_scene_node_coords(node, &x, &y)) {
++			scene_node_bounds(node, x, y, &update_region);
++		}
++	}
++	scene_update_region(scene, &update_region);
++	pixman_region32_fini(&update_region);
++
++	wl_list_for_each_safe(node, tmp, &scene->held, held) {
++		if (wlr_scene_node_coords(node, &x, &y)) {
++			scene_node_visibility(node, &damage);
++		}
++		wl_list_remove(&node->held);
++		wl_list_init(&node->held);
++	}
++	scene_damage_outputs(scene, &damage);
++	pixman_region32_fini(&damage);
++}
++
+ static void scene_node_update(struct wlr_scene_node *node,
+ 		pixman_region32_t *damage) {
+ 	struct wlr_scene *scene = scene_node_get_root(node);
+ 
+ 	int x, y;
+-	if (!wlr_scene_node_coords(node, &x, &y)) {
++	bool shown = wlr_scene_node_coords(node, &x, &y);
++	if (scene->holds > 0) {
++#if WLR_HAS_XWAYLAND
++		if (!shown) {
++			restack_xwayland_surface_below(node);
++		}
++#endif
++		if (damage) {
++			pixman_region32_union(&scene->held_damage, &scene->held_damage, damage);
++			pixman_region32_fini(damage);
++		} else if (shown && !scene_node_held(node)) {
++			scene_node_visibility(node, &scene->held_damage);
++		}
++		if (shown && !scene_node_held(node)) {
++			wl_list_insert(&scene->held, &node->held);
++		}
++		return;
++	}
++
++	if (!shown) {
+ #if WLR_HAS_XWAYLAND
+ 		restack_xwayland_surface_below(node);
+ #endif

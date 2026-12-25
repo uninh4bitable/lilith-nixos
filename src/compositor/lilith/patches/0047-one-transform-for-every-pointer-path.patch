@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:00:00 -0400
+Subject: [PATCH] input: one receiver and one rounding for every pointer path
+
+A drag ends with its last button, a layer's children keep their own coordinates, and centring rounds as opening does. docs/LILITH.md, P05.
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index a7cb9d3..de866d3 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -653,6 +653,11 @@ static struct wlr_session_lock_v1 *cur_lock;
+ static struct wlr_seat *seat;
+ static KeyboardGroup *kb_group;
+ static unsigned int cursor_mode;
++/* The buttons a client holds down. They keep it the receiver until the last is up. */
++static struct {
++	struct wlr_pointer *pointer;
++	unsigned int n;
++} pressed;
+ static Client *grabc;
+ static double grabcx, grabcy;
+ /* A Super+drag pushes other windows; a Super+Ctrl+drag (moveover) passes over them. */
+@@ -1069,6 +1074,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ 	int inertia_go =0;
+ 	unsigned int click;
+ 	struct wlr_pointer_button_event *event = data;
++	bool dragging = cursor_mode == CurPressed && pressed.n && pressed.pointer == event->pointer;
+ 	struct wlr_keyboard *keyboard;
+ 	uint32_t mods;
+ 	Client *c;
+@@ -1154,7 +1160,9 @@ buttonpress(struct wl_listener *listener, void *data)
+ 
+ 		if (special.shown && click == ClkRoot)
+ 			break;
+-		if (click == ClkClient && (!client_is_unmanaged(c) || client_wants_focus(c)))
++		/* A second button of a drag goes to the window dragged from, not to the one below. */
++		if (click == ClkClient && (!client_is_unmanaged(c) || client_wants_focus(c))
++				&& (!dragging || surface == seat->pointer_state.focused_surface))
+ 			focusclient(c, 1);
+ 
+ 		keyboard = wlr_seat_get_keyboard(seat);
+@@ -1204,15 +1212,35 @@ buttonpress(struct wl_listener *listener, void *data)
+ 			queue_pointer_refresh();
+ 			return;
+ 		}
+-		cursor_mode = CurNormal;
++		cursor_mode = dragging && --pressed.n ? CurPressed : CurNormal;
+ 		break;
+ 	}
++	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
++		if (!dragging)
++			pressed.n = 0;
++		pressed.pointer = event->pointer;
++		pressed.n++;
++	}
+ 	wlr_seat_pointer_notify_button(seat,
+ 			event->time_msec, event->button, event->state);
+ 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED)
+ 		queue_pointer_refresh();
+ }
+ 
++/* An unplugged pointer releases nothing: do not wait for its buttons. */
++static void
++pointergone(struct wl_listener *listener, void *data)
++{
++	if (pressed.n && data == &pressed.pointer->base) {
++		pressed.n = 0;
++		pressed.pointer = NULL;
++		if (cursor_mode == CurPressed)
++			cursor_mode = CurNormal;
++	}
++	wl_list_remove(&listener->link);
++	free(listener);
++}
++
+ void
+ chvt(const Arg *arg)
+ {
+@@ -1433,6 +1461,10 @@ commitlayersurfacenotify(struct wl_listener *listener, void *data)
+ 		return;
+ 	}
+ 
++	/* What is under a resting pointer may have changed without any box doing so. */
++	if (layer_surface->surface->current.committed & WLR_SURFACE_STATE_INPUT_REGION)
++		queue_pointer_refresh();
++
+ 	if (layer_surface->current.committed == 0 && l->mapped == layer_surface->surface->mapped) {
+ 		/* A resized buffer can arrive separately from the layer request. */
+ 		if (l->geom.width != layer_surface->surface->current.width
+@@ -2211,8 +2243,9 @@ cursorwarptohint(void)
+ 
+ 	if (active_constraint->current.cursor_hint.enabled
+ 			&& surface_map(active_constraint->surface, &ox, &oy, &kx, &ky)) {
+-		wlr_cursor_warp(cursor, NULL, ox + sx / kx, oy + sy / ky);
+-		wlr_seat_pointer_warp(active_constraint->seat, sx, sy);
++		/* A hint off every output moves nothing. */
++		if (wlr_cursor_warp(cursor, NULL, ox + sx / kx, oy + sy / ky))
++			wlr_seat_pointer_warp(active_constraint->seat, sx, sy);
+ 	}
+ }
+ 
+@@ -2528,13 +2561,24 @@ focusstack(const Arg *arg)
+ 		bringintoview(c);
+ }
+ 
++/* The shift that takes a box to where spawncentred opens one of its size. An odd pixel then
++ * always goes the same way: going to a window and back ends where it began. */
++static void
++centre_shift(Monitor *m, const struct wlr_box *b, int *dx, int *dy)
++{
++	CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++	double s = m->zoom_scale;
++
++	*dx = (int)((m->w.x + m->w.width / 2.0 - m->zoom_pan_x) / s - o->frac_x - b->width / 2.0) - b->x;
++	*dy = (int)((m->w.y + m->w.height / 2.0 - m->zoom_pan_y) / s - o->frac_y - b->height / 2.0) - b->y;
++}
++
+ void
+ focusstackcenter(const Arg *arg)
+ {
+ 	Monitor *m;
+ 	Client *c;
+ 	int dx, dy;
+-	double s, scr_cx, scr_cy;
+ 
+ 	focusstack(arg);
+ 
+@@ -2544,15 +2588,7 @@ focusstackcenter(const Arg *arg)
+ 	if (!(c = focustop(m)) || c->isfullscreen)
+ 		return;
+ 
+-	s = m->zoom_scale;
+-	if (fabs(s) < 1e-9)
+-		s = 1.0;
+-
+-	scr_cx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
+-	scr_cy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
+-
+-	dx = (int)llround(scr_cx - (c->geom.x + c->geom.width  / 2.0));
+-	dy = (int)llround(scr_cy - (c->geom.y + c->geom.height / 2.0));
++	centre_shift(m, &c->geom, &dx, &dy);
+ 	if (dx == 0 && dy == 0)
+ 		return;
+ 
+@@ -2574,7 +2610,6 @@ focusdir(const Arg *arg)
+ 	Monitor *m;
+ 	Client *c, *sel, *best = NULL;
+ 	double scx, scy, dx, dy, prim, perp, score, bestscore = 0;
+-	double s, scr_cx, scr_cy;
+ 	int cdx, cdy;
+ 
+ 	sel = focustop(selmon);
+@@ -2622,15 +2657,7 @@ focusdir(const Arg *arg)
+ 		return;
+ 	box = canvas_box(c);
+ 
+-	s = m->zoom_scale;
+-	if (fabs(s) < 1e-9)
+-		s = 1.0;
+-
+-	scr_cx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
+-	scr_cy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
+-
+-	cdx = (int)llround(scr_cx - (box->x + box->width  / 2.0));
+-	cdy = (int)llround(scr_cy - (box->y + box->height / 2.0));
++	centre_shift(m, box, &cdx, &cdy);
+ 	if (cdx == 0 && cdy == 0 && !c->isfullscreen)
+ 		return;
+ 
+@@ -2712,6 +2739,7 @@ inputdevice(struct wl_listener *listener, void *data)
+ 		createkeyboard(wlr_keyboard_from_input_device(device));
+ 		break;
+ 	case WLR_INPUT_DEVICE_POINTER:
++		LISTEN_STATIC(&device->events.destroy, pointergone);
+ 		createpointer(wlr_pointer_from_input_device(device));
+ 		break;
+ 		case WLR_INPUT_DEVICE_TABLET:
+@@ -3855,6 +3883,24 @@ motionabsolute(struct wl_listener *listener, void *data)
+ 	motionnotify(event->time_msec, &event->pointer->base, dx, dy, dx, dy);
+ }
+ 
++struct LayerLeaf {
++	struct wlr_surface *surface;
++	int x, y;
++};
++
++/* Where a subsurface or popup of a layer surface is: a drag from it keeps its coordinates. */
++static void
++layer_leaf(struct wlr_scene_buffer *buf, int x, int y, void *data)
++{
++	struct LayerLeaf *leaf = data;
++	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
++
++	if (ss && ss->surface == leaf->surface) {
++		leaf->x = x;
++		leaf->y = y;
++	}
++}
++
+ void
+ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double dy,
+ 		double dx_unaccel, double dy_unaccel)
+@@ -3997,8 +4043,14 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 				x11pointer(c, over, sx, sy, 0, 0);
+ #endif
+ 		} else if (l) {
+-			sx = cursor->x - l->scene->node.x;
+-			sy = cursor->y - l->scene->node.y;
++			struct LayerLeaf leaf = {.surface = surface, .x = l->scene->node.x, .y = l->scene->node.y};
++
++			if (surface != l->layer_surface->surface) {
++				wlr_scene_node_for_each_buffer(&l->scene->node, layer_leaf, &leaf);
++				wlr_scene_node_for_each_buffer(&l->popups->node, layer_leaf, &leaf);
++			}
++			sx = cursor->x - leaf.x;
++			sy = cursor->y - leaf.y;
+ 		} else {
+ 			surface = NULL;
+ 		}
+@@ -4065,11 +4117,12 @@ moveresize(const Arg *arg)
+ 		int ex, ey;
+ 		grabc->inertia = grabc->evict = 0;
+ 		drag_shove = 0;
+-		resize_grab_world_x = grabc->geom.x;
+-		resize_grab_world_y = grabc->geom.y;
+ 		ex = grabc->scene->node.x + (int)llround(grabc->geom.width * (grabc->special ? 1.0 : m->zoom_scale));
+ 		ey = grabc->scene->node.y + (int)llround(grabc->geom.height * (grabc->special ? 1.0 : m->zoom_scale));
+ 		wlr_cursor_warp_closest(cursor, NULL, ex, ey);
++		/* The corner may lie off the output: measure from where the pointer really is. */
++		resize_grab_world_x = (grabc->special ? cursor->x : canvas_x(m, cursor->x)) - grabc->geom.width;
++		resize_grab_world_y = (grabc->special ? cursor->y : canvas_y(m, cursor->y)) - grabc->geom.height;
+ 		cursor_grip("se-resize");
+ 		break;
+ 	}
+@@ -5875,6 +5928,7 @@ virtualpointer(struct wl_listener *listener, void *data)
+ 	struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+ 	struct wlr_input_device *device = &event->new_pointer->pointer.base;
+ 
++	LISTEN_STATIC(&device->events.destroy, pointergone);
+ 	wlr_cursor_attach_input_device(cursor, device);
+ 	if (event->suggested_output)
+ 		wlr_cursor_map_input_to_output(cursor, device, event->suggested_output);
+@@ -6530,7 +6584,7 @@ void
+ centerwindow(const Arg *arg)
+ {
+ 	Monitor *m;
+-	int screen_cx, screen_cy, win_cx, win_cy, dx, dy;
++	int dx, dy;
+ 	Client *c = (arg && arg->v) ? (Client *)arg->v : focustop(selmon);
+ 
+ 	if (!c || !c->mon)
+@@ -6538,14 +6592,7 @@ centerwindow(const Arg *arg)
+ 
+ 	m = c->mon;
+ 	camera_stop(m);
+-	screen_cx = (int)llround((m->w.x + m->w.width / 2.0 - m->zoom_pan_x) / m->zoom_scale);
+-	screen_cy = (int)llround((m->w.y + m->w.height / 2.0 - m->zoom_pan_y) / m->zoom_scale);
+-	win_cx    = c->geom.x + c->geom.width  / 2;
+-	win_cy    = c->geom.y + c->geom.height / 2;
+-
+-	dx = screen_cx - win_cx;
+-	dy = screen_cy - win_cy;
+-
++	centre_shift(m, &c->geom, &dx, &dy);
+ 	if (dx == 0 && dy == 0)
+ 		return;
+ 	canvas_translate(m, dx, dy);

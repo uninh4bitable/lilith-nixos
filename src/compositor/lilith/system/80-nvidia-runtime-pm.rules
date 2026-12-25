@@ -1,0 +1,14 @@
+# Let the kernel runtime-suspend the NVIDIA GPU (RTD3, see nvidia-rtd3.conf). PCI devices start with
+# runtime PM forbidden (power/control = on); the driver's fine-grained D3 only acts once it is
+# allowed. These are the rules from NVIDIA's README ("PCI-Express Runtime D3 (RTD3) Power
+# Management"); the official Arch packages do not ship them. Verified suspended on 2026-12-12
+# with the -tkg packages; on 2026-12-14, after the switch to the official ones, power/control
+# read `on` and the idle dGPU drew ~4.5 W with nothing using it.
+# A game, nvidia-smi or any client opening the GPU wakes it; it suspends again when all close.
+# Install: /etc/udev/rules.d/80-nvidia-runtime-pm.rules (from the next boot). Remove to undo.
+# "add" as well as "bind": nvidia is in the initramfs, so the driver binds before these rules
+# exist and the boot coldplug replays only "add" events (a bind-only rule never fired here).
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="on"

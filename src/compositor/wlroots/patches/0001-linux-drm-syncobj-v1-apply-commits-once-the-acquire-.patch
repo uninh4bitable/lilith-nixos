@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 22:39:23 -0400
+Subject: [PATCH] linux-drm-syncobj-v1: apply commits once the acquire point
+ signals
+
+---
+ types/wlr_linux_drm_syncobj_v1.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/types/wlr_linux_drm_syncobj_v1.c b/types/wlr_linux_drm_syncobj_v1.c
+index 988d44e..b8e37d0 100644
+--- a/types/wlr_linux_drm_syncobj_v1.c
++++ b/types/wlr_linux_drm_syncobj_v1.c
+@@ -211,15 +211,21 @@ static void surface_commit_handle_surface_destroy(struct wl_listener *listener,
+ 	surface_commit_destroy(commit);
+ }
+ 
+-// Block the surface commit until the fence materializes
++// Block the surface commit until the fence signals, not merely materializes, as KWin, Hyprland
++// and Smithay do. Applied on submission, a frame still being rendered replaces the shown one and
++// its predecessor is released at once, so a GPU-bound client is never held back: an NVIDIA
++// (PRIME) game juddered whenever the mouse turned its camera.
+ static bool lock_surface_commit(struct wlr_linux_drm_syncobj_surface_v1 *surface,
+ 		struct wlr_drm_syncobj_timeline *timeline, uint64_t point) {
+-	uint32_t flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
++	// The eventfd waits for submission, then the signal; the immediate check needs
++	// WAIT_FOR_SUBMIT to report a point not yet submitted as pending instead of invalid.
++	uint32_t flags = 0;
+ 
+-	bool already_materialized = false;
+-	if (!wlr_drm_syncobj_timeline_check(timeline, point, flags, &already_materialized)) {
++	bool already_signaled = false;
++	if (!wlr_drm_syncobj_timeline_check(timeline, point,
++			DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &already_signaled)) {
+ 		return false;
+-	} else if (already_materialized) {
++	} else if (already_signaled) {
+ 		return true;
+ 	}
+ 
+-- 
+2.56.1
+

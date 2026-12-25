@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:04:00 -0400
+Subject: [PATCH] scene: skip empty visibility updates
+
+Moving an empty tree (such as the drag icon without a drag) walks the
+entire scene with a zero-area query. No leaf can intersect it.
+---
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -649,6 +649,10 @@
+ 
+ static void scene_update_region(struct wlr_scene *scene,
+ 		pixman_region32_t *update_region) {
++	if (pixman_region32_empty(update_region)) {
++		return;
++	}
++
+ 	pixman_region32_t visible;
+ 	pixman_region32_init(&visible);
+ 	pixman_region32_copy(&visible, update_region);

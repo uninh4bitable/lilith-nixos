@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 17:34:42 -0400
+Subject: [PATCH 19/21] fullscreen: honour wp_tearing_control_v1 while scanned
+ out directly
+
+A game that asks for async presentation gets tearing page flips, but only for
+frames where its own toplevel buffer was sampled for direct scan-out (the
+scene's per-buffer output_sample event), never for composited frames, popups,
+overlays or the lock screen. The complete state is tested first and falls back
+to a vsynced flip when the driver refuses; failed-commit retries always use
+vsync. The debug dump reports the last accepted frame's tearing state.
+---
+ Makefile     |  5 ++++-
+ src/ipc.h    |  4 ++--
+ src/lilith.c | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index b5a21ca..a95011a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -24,7 +24,7 @@ lilith.o: lilith.c client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+ 	wlr-output-power-management-unstable-v1-protocol.h xdg-shell-protocol.h \
+-	tablet-v2-protocol.h
++	tablet-v2-protocol.h tearing-control-v1-protocol.h
+ util.o: util.c util.h
+ 
+ WAYLAND_SCANNER   = `$(PKG_CONFIG) --variable=wayland_scanner wayland-scanner`
+@@ -48,6 +48,9 @@ xdg-shell-protocol.h:
+ tablet-v2-protocol.h:
+ 	$(WAYLAND_SCANNER) server-header \
+ 		$(WAYLAND_PROTOCOLS)/unstable/tablet/tablet-unstable-v2.xml $@
++tearing-control-v1-protocol.h:
++	$(WAYLAND_SCANNER) server-header \
++		$(WAYLAND_PROTOCOLS)/staging/tearing-control/tearing-control-v1.xml $@
+ clean:
+ 	rm -f lilith *.o *-protocol.h lilith-*.tar.gz
+ 
+diff --git a/src/ipc.h b/src/ipc.h
+index 5c855fe..0142ac2 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -423,10 +423,10 @@ ipc_debug(IpcBuf *b)
+ 	}
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
+-				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d\n",
++				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d tearing=%d\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
+-				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout);
++				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout, m->tearing);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+diff --git a/src/lilith.c b/src/lilith.c
+index 30ee854..988d33c 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -52,6 +52,7 @@
+ #include <wlr/types/wlr_session_lock_v1.h>
+ #include <wlr/types/wlr_single_pixel_buffer_v1.h>
+ #include <wlr/types/wlr_subcompositor.h>
++#include <wlr/types/wlr_tearing_control_v1.h>
+ #include <wlr/types/wlr_viewporter.h>
+ #include <wlr/types/wlr_virtual_keyboard_v1.h>
+ #include <wlr/types/wlr_virtual_pointer_v1.h>
+@@ -134,6 +135,7 @@ typedef struct {
+ 	struct wl_listener destroy;
+ 	struct wl_listener set_title;
+ 	struct wl_listener fullscreen;
++	struct wl_listener output_sample;
+ 	struct wl_listener set_decoration_mode;
+ 	struct wl_listener destroy_decoration;
+ #ifdef XWAYLAND
+@@ -231,6 +233,7 @@ struct Monitor {
+ 	struct wl_listener frame;
+ 	struct wl_event_source *frame_retry;
+ 	bool retrying, retry_gamma, direct_scanout;
++	bool async_hint, tearing;
+ 	unsigned long commit_failures;
+ 	struct wl_listener destroy;
+ 	struct wl_listener request_state;
+@@ -539,6 +542,7 @@ static const int layermap[] = { LyrBg, LyrBottom, LyrTop, LyrOverlay };
+ static struct wlr_renderer *drw;
+ static struct wlr_allocator *alloc;
+ static struct wlr_compositor *compositor;
++static struct wlr_tearing_control_manager_v1 *tearing_mgr;
+ static struct wlr_session *session;
+ 
+ static struct wlr_tablet_manager_v2 *tablet_mgr;
+@@ -2995,6 +2999,31 @@ spawncentred(Client *c)
+ 	c->geom.height = (int)h;
+ }
+ 
++/* Only an actual direct sample of this toplevel may opt this frame in.
++ * Neither a previous scan-out nor another surface using the same buffer
++ * (a popup, overlay or lock surface) is sufficient. */
++static void
++outputsample(struct wl_listener *listener, void *data)
++{
++	Client *c = wl_container_of(listener, c, output_sample);
++	const struct wlr_scene_output_sample_event *event = data;
++
++	if (event->direct_scanout && c->isfullscreen && c->mon &&
++			c->mon->scene_output == event->output && !locked && tearing_mgr)
++		c->mon->async_hint = wlr_tearing_control_manager_v1_surface_hint_from_surface(
++				tearing_mgr, client_surface(c)) == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC;
++}
++
++static void
++listen_sample(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
++{
++	Client *c = data;
++	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buf);
++
++	if (ss && ss->surface == client_surface(c))
++		LISTEN(&buf->events.output_sample, &c->output_sample, outputsample);
++}
++
+ void
+ mapnotify(struct wl_listener *listener, void *data)
+ {
+@@ -3009,6 +3038,8 @@ mapnotify(struct wl_listener *listener, void *data)
+ 			? wlr_scene_xdg_surface_create(c->scene, c->surface.xdg)
+ 			: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
+ 	c->scene->node.data = c->scene_surface->node.data = c;
++	wl_list_init(&c->output_sample.link);
++	wlr_scene_node_for_each_buffer(&c->scene_surface->node, listen_sample, c);
+ 
+ 	client_get_geometry(c, &c->geom);
+ 
+@@ -3541,6 +3572,7 @@ rendermon(struct wl_listener *listener, void *data)
+ 	if (fabs(m->zoom_scale - 1.0) > 1e-5)
+ 		zoom_apply(m);
+ 
++	m->async_hint = false;
+ 	if (!wlr_scene_output_build_state(m->scene_output, &pending, NULL))
+ 		goto skip;
+ 	/* Building consumes a gamma change even if KMS rejects the frame. */
+@@ -3548,6 +3580,14 @@ rendermon(struct wl_listener *listener, void *data)
+ 		wlr_gamma_control_v1_apply(wlr_gamma_control_manager_v1_get_control(
+ 				scene->gamma_control_manager_v1, output), &pending);
+ 
++	/* Probe the complete state (including cursor and gamma). Even a
++	 * successful test can fail at commit, so retries always use vsync. */
++	if (m->async_hint && !m->retrying) {
++		pending.tearing_page_flip = true;
++		if (!wlr_output_test_state(output, &pending))
++			pending.tearing_page_flip = false;
++	}
++
+ 	if (!wlr_output_commit_state(output, &pending)) {
+ 		int delay = output->refresh > 0 ? (999999 + output->refresh) / output->refresh : 17;
+ 
+@@ -3569,6 +3609,7 @@ rendermon(struct wl_listener *listener, void *data)
+ 		 * Record the accepted frame, never a test or a failed build. */
+ 		m->direct_scanout = pending.buffer && (!output->swapchain ||
+ 				!wlr_swapchain_has_buffer(output->swapchain, pending.buffer));
++		m->tearing = pending.tearing_page_flip;
+ 		m->retry_gamma = false;
+ 	}
+ 	m->retrying = false;
+@@ -3886,6 +3927,7 @@ setup(void)
+ 	wlr_ext_data_control_manager_v1_create(dpy, 1);
+ 	wlr_primary_selection_v1_device_manager_create(dpy);
+ 	wlr_viewporter_create(dpy);
++	tearing_mgr = wlr_tearing_control_manager_v1_create(dpy, 1);
+ 	wlr_single_pixel_buffer_manager_v1_create(dpy);
+ 	wlr_fractional_scale_manager_v1_create(dpy, 1);
+ 	wlr_presentation_create(dpy, backend, 2);
+@@ -4572,6 +4614,7 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 		waiting_geo_client = NULL;
+ 
+ 	popup_zoom_forget_client(c);
++	wl_list_remove(&c->output_sample.link);
+ 	wlr_scene_node_destroy(&c->scene->node);
+ 	printstatus();
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+-- 
+2.56.1
+

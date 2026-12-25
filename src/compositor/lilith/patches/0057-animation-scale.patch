@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Wed, 23 Dec 2026 03:00:00 -0400
+Subject: [PATCH] ipc: animations SCALE, how long the animations take
+
+The shell has a setting for the speed of the desktop, and nothing told the compositor.
+A config that knows no animationscale keeps the request as it was.
+
+---
+diff --git a/src/ipc.h b/src/ipc.h
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -22,6 +22,7 @@
+  *   dpms on|off|toggle            all outputs
+  *   animations on|off|toggle      tag, open/close, canvas and zoom animations (Game Mode);
+  *                                 needs a config that maps animate* to `animations`
++ *   animations SCALE              how long they take, 0.01..10 times what the config says
+  *   spawn CMD                     /bin/sh -c CMD as a child of the compositor
+  *   reload-cursor                 refresh Birthday Parasite after a palette switch
+  *   reload-colors                 re-read the palette file and recolour the scene
+@@ -740,8 +741,12 @@
+ 			animations = 0;
+ 		else if (!strcmp(arg, "toggle"))
+ 			animations = !animations;
++#ifdef LILITH_ANIMATION_SCALE
++		else if (atof(arg) >= 0.01 && atof(arg) <= 10.0)
++			animationscale = atof(arg);
++#endif
+ 		else
+-			reply = "err on|off|toggle\n";
++			reply = "err on|off|toggle|SCALE\n";
+ 		if (!animations)
+ 			closeanim_flush(NULL);
+ 		if (animations)

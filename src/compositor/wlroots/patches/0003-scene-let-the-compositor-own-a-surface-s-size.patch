@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:00:00 -0400
+Subject: [PATCH] scene: let the compositor own a surface's size on the scene
+
+A commit put the surface back at its native position and size, and a compositor
+that scales it had to repair both afterwards. At any zoom but 1 that damaged the
+whole window twice for a single changed character. Only adds to the ABI.
+---
+diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
+index f2adb90..8c1e493 100644
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -133,6 +133,14 @@ struct wlr_scene_surface {
+ 		struct wl_listener surface_destroy;
+ 		struct wl_listener surface_commit;
+ 	} WLR_PRIVATE;
++
++	/**
++	 * For a compositor that shows surfaces at another size than their own. box is
++	 * the node's native position and size; the callback replaces it with the ones
++	 * to use. Without this every commit would go through the native size and back,
++	 * which damages the whole node. NULL keeps the native box.
++	 */
++	void (*project)(struct wlr_scene_surface *scene_surface, struct wlr_box *box);
+ };
+ 
+ /** A scene-graph node displaying a solid-colored rectangle */
+diff --git a/types/scene/subsurface_tree.c b/types/scene/subsurface_tree.c
+index 4e0a3f9..38dfabc 100644
+--- a/types/scene/subsurface_tree.c
++++ b/types/scene/subsurface_tree.c
+@@ -65,6 +65,16 @@ static struct wlr_scene_subsurface_tree *subsurface_tree_from_subsurface(
+ 	return subsurface_tree;
+ }
+ 
++static void subsurface_tree_set_buffer_position(
++		struct wlr_scene_subsurface_tree *subsurface_tree, struct wlr_box box) {
++	struct wlr_scene_surface *scene_surface = subsurface_tree->scene_surface;
++
++	if (scene_surface->project != NULL) {
++		scene_surface->project(scene_surface, &box);
++	}
++	wlr_scene_node_set_position(&scene_surface->buffer->node, box.x, box.y);
++}
++
+ static bool subsurface_tree_reconfigure_clip(
+ 		struct wlr_scene_subsurface_tree *subsurface_tree) {
+ 	if (subsurface_tree->parent) {
+@@ -79,7 +89,10 @@ static bool subsurface_tree_reconfigure_clip(
+ 	if (wlr_box_empty(&subsurface_tree->clip)) {
+ 		scene_surface_set_clip(subsurface_tree->scene_surface, NULL);
+ 		wlr_scene_node_set_enabled(&subsurface_tree->scene_surface->buffer->node, true);
+-		wlr_scene_node_set_position(&subsurface_tree->scene_surface->buffer->node, 0, 0);
++		subsurface_tree_set_buffer_position(subsurface_tree, (struct wlr_box){
++			.width = subsurface_tree->surface->current.width,
++			.height = subsurface_tree->surface->current.height,
++		});
+ 
+ 		return false;
+ 	} else {
+@@ -93,7 +106,7 @@ static bool subsurface_tree_reconfigure_clip(
+ 		wlr_scene_node_set_enabled(&subsurface_tree->scene_surface->buffer->node, intersects);
+ 
+ 		if (intersects) {
+-			wlr_scene_node_set_position(&subsurface_tree->scene_surface->buffer->node, clip.x, clip.y);
++			subsurface_tree_set_buffer_position(subsurface_tree, clip);
+ 			scene_surface_set_clip(subsurface_tree->scene_surface, &clip);
+ 		}
+ 
+diff --git a/types/scene/surface.c b/types/scene/surface.c
+index f0651bc..0d34c89 100644
+--- a/types/scene/surface.c
++++ b/types/scene/surface.c
+@@ -161,7 +161,16 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
+ 
+ 	wlr_scene_buffer_set_opaque_region(scene_buffer, &opaque);
+ 	wlr_scene_buffer_set_source_box(scene_buffer, &src_box);
+-	wlr_scene_buffer_set_dest_size(scene_buffer, width, height);
++	struct wlr_box dst = {
++		.x = scene_surface->clip.x,
++		.y = scene_surface->clip.y,
++		.width = width,
++		.height = height,
++	};
++	if (scene_surface->project != NULL) {
++		scene_surface->project(scene_surface, &dst);
++	}
++	wlr_scene_buffer_set_dest_size(scene_buffer, dst.width, dst.height);
+ 	wlr_scene_buffer_set_transform(scene_buffer, state->transform);
+ 	wlr_scene_buffer_set_opacity(scene_buffer, opacity);
+ 

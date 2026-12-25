@@ -1,0 +1,685 @@
+Real Wall: a reactive ASCII ring, ringed planet or eye in place of the wallpaper.
+
+realwall.h owns the scene node, the clock and the pauses; the geometry, the
+motion and the drawing come from native/real-wall, linked in as libreal_wall.a.
+Needs the painter of compositor/wlroots/patches/0002. A camera change is a push;
+the eye also follows the pointer. At rest, paused or covered it schedules nothing.
+`realwall on|off|ring|planet|eye|reactive|spin|normal|inverted` over IPC. A wallpaper
+set while it is on is remembered, not decoded, and shows again on "off".
+
+--- a/Makefile
++++ b/Makefile
+@@ -12,14 +12,15 @@ LILITHDEVCFLAGS = -g -Wpedantic -Wall -Wextra -Wdeclaration-after-statement \
+ 	-Werror=implicit -Werror=return-type -Werror=incompatible-pointer-types \
+ 	-Wfloat-conversion
+ 
+-PKGS      = wayland-server xkbcommon libinput libdrm fcft pixman-1 $(XLIBS)
++PKGS      = wayland-server xkbcommon libinput libdrm fcft pixman-1 glesv2 $(XLIBS)
+ LILITHCFLAGS = `$(PKG_CONFIG) --cflags $(PKGS)` $(WLR_INCS) $(LILITHCPPFLAGS) $(LILITHDEVCFLAGS) $(CFLAGS)
+ LDLIBS    = `$(PKG_CONFIG) --libs $(PKGS)` $(WLR_LIBS) -lm $(LIBS)
+ 
+ all: lilith
+-lilith: lilith.o util.o
+-	$(CC) lilith.o util.o $(LILITHCFLAGS) $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++# native/real-wall, built and copied here with its header by scripts/lilith/build.sh.
++lilith: lilith.o util.o libreal_wall.a
++	$(CC) lilith.o util.o libreal_wall.a $(LILITHCFLAGS) -Wl,--gc-sections $(LDFLAGS) $(LDLIBS) -o $@
++lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -25,6 +25,9 @@
+  *   reload-cursor                 refresh Birthday Parasite after a palette switch
+  *   reload-colors                 re-read the palette file and recolour the scene
+  *   wallpaper PATH | wallpaper none   canvas wallpaper (decoded once, follows zoom/pan)
++ *   realwall WORD...              on, off, ring, planet, eye, reactive, spin, normal, inverted: the
++ *                                 ASCII object in place of the image; a wallpaper set meanwhile
++ *                                 shows on "off"
+  *   quit                          end the session
+  *
+  * A client that cannot keep up (full socket buffer) is dropped; shells reconnect. */
+@@ -201,7 +204,12 @@ ipc_state_json(IpcBuf *b)
+ 		first = 0;
+ 		ipc_client_json(b, c, focused);
+ 	}
+-	ipc_buf_add(b, "]", 1);
++	ipc_buf_printf(b, "],\"realwall\":{\"on\":%s,\"object\":\"%s\",\"spin\":%s,\"inverted\":%s,\"objects\":[",
++			realwall.on ? "true" : "false", realwall_objects[realwall.object],
++			realwall.spin ? "true" : "false", realwall.inverted ? "true" : "false");
++	for (size_t i = 0; i < LENGTH(realwall_objects); i++)
++		ipc_buf_printf(b, "%s\"%s\"", i ? "," : "", realwall_objects[i]);
++	ipc_buf_printf(b, "]}");
+ 	if (special.root && special.root->special) {
+ 		ipc_buf_printf(b, ",\"special_visible\":%s,\"special\":", special.shown ? "true" : "false");
+ 		ipc_client_json(b, special.root, focused);
+@@ -445,6 +453,14 @@ ipc_debug(IpcBuf *b)
+ 				m->foreign, m->exporter[0] ? m->exporter : "-",
+ 				scanout_policy == ScanoutAll ? "on" : scanout_policy == ScanoutOff ? "off" : "native",
+ 				m->inertia_ms != 0);
++	wl_list_for_each(m, &mons, link)
++		if (m->rw)
++			ipc_buf_printf(b, "realwall %s object=%s spin=%d inverted=%d paused=%d moving=%d due=%d timer=%d "
++					"steps=%lu paints=%lu frames=%lu ticks=%lu\n",
++					m->wlr_output->name, realwall_objects[realwall.object], realwall.spin, realwall.inverted,
++					realwall_paused(m->rw), rw_moving(m->rw->wall), m->rw->due, m->rw->armed,
++					m->rw->steps, m->rw->paints, m->rw->frames,
++					m->rw->ticks);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+@@ -667,6 +683,7 @@ ipc_handle(IpcClient *cl, char *line)
+ 			cursor_awake();
+ 		else
+ 			cursor_freeze();
++		realwall_wake_all();
+ #else
+ 		reply = "err unsupported\n";
+ #endif
+@@ -685,6 +702,9 @@ ipc_handle(IpcClient *cl, char *line)
+ 		palette_reload();
+ 	} else if (!strcmp(line, "wallpaper")) {
+ 		wallpaper_set(strcmp(arg, "none") ? arg : "");
++	} else if (!strcmp(line, "realwall")) {
++		if (!realwall_command(arg))
++			reply = "err on|off|ring|planet|reactive|spin\n";
+ 	} else if (!strcmp(line, "quit")) {
+ 		ipc_write(cl, reply, strlen(reply));
+ 		quit(&a);
+@@ -857,6 +877,7 @@ palette_reload(void)
+ 
+ 	palette_load();
+ 	palette_apply();
++	realwall_palette();
+ 	if (!root_bg)
+ 		return;
+ 	wlr_scene_rect_set_color(root_bg, rootcolor);
+@@ -889,8 +910,20 @@ palette_reload(void)
+ 
+ /* --- runtime wallpaper (wallpaper.h) --- */
+ 
++/* The image an output shows; the path is remembered while Real Wall takes its place. */
+ static void
+ wallpaper_set(const char *path)
++{
++	char *copy = strdup(path ? path : "");
++
++	free(realwall.image);
++	realwall.image = copy;
++	if (!realwall.on)
++		wallpaper_show(path);
++}
++
++static void
++wallpaper_show(const char *path)
+ {
+ 	Monitor *m;
+ 	struct wlr_buffer *img = NULL, *old = wp_image;
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -309,6 +309,7 @@ struct Monitor {
+ 	double wp_zoom, wp_scale, wp_tx, wp_ty;
+ 	struct wlr_box wp_box;
+ 	double wp_k, wp_ox, wp_oy;
++	struct RwView *rw; /* realwall.h */
+ 	struct wlr_scene_buffer *bar_scene;
+ 	struct wlr_box bar_area;
+ 	int showbar;
+@@ -481,6 +482,8 @@ static uint64_t lilith_monotonic_ms(void);
+ static void special_toggle(const Arg *arg);
+ static void special_transfer(const Arg *arg);
+ static void ipc_notify(void);
++static void spawnwallpaper(const Arg *arg);
++static void wallpaper_show(const char *path);
+ static void ipc_client_box(Client *c, struct wlr_box *box);
+ static void spawn(const Arg *arg);
+ static void startdrag(struct wl_listener *listener, void *data);
+@@ -792,6 +795,8 @@ camera_get(Monitor *m)
+ 	};
+ }
+ 
++#include "realwall.h"
++
+ /* Direct scan-out policy (rendermon), also set over IPC. */
+ enum { ScanoutNative, ScanoutAll, ScanoutOff };
+ static int scanout_policy = ScanoutNative;
+@@ -1254,6 +1259,7 @@ cleanup(void)
+ 	}
+ 	cursor_finish();
+ 	wlr_xcursor_manager_destroy(cursor_mgr);
++	realwall_cleanup();
+ 	wallpaper_cleanup();
+ 
+ 	destroykeyboardgroup(&kb_group->destroy, NULL);
+@@ -1307,6 +1313,7 @@ cleanupmon(struct wl_listener *listener, void *data)
+ 	camera_stop(m);
+ 	camera_layout(m, (struct wlr_box){0});
+ 	bar_mon_destroy(m);
++	realwall_mon_destroy(m);
+ 	wallpaper_mon_destroy(m);
+ 	{
+ 		MonitorState *ms, *tmp_ms;
+@@ -2660,6 +2667,8 @@ gpureset(struct wl_listener *listener, void *data)
+ 
+ 	wlr_allocator_destroy(old_alloc);
+ 	wlr_renderer_destroy(old_drw);
++	rw_lost();
++	realwall_repaint();
+ }
+ 
+ void
+@@ -3879,6 +3888,7 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 	}
+ 
+ 	wlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));
++	realwall_look();
+ 
+ 	if (cursor_mode == CurSpawnRegion) {
+ 		double x = round(cursor->x), y = round(cursor->y);
+@@ -4500,6 +4510,7 @@ rendermon(struct wl_listener *listener, void *data)
+ 	canvas_inertia_step(m);
+ 
+ 	zoom_frame(m);
++	realwall_frame(m);
+ 
+ 	/* A flip completion is also a frame event. Don't submit the same frame
+ 	 * forever. Animation steps above can request another frame themselves. */
+@@ -5747,6 +5758,7 @@ updatemons(struct wl_listener *listener, void *data)
+ 
+ 	wlr_output_manager_v1_set_configuration(output_mgr, config);
+ 	cursor_awake();
++	realwall_wake_all();
+ }
+ 
+ void
+@@ -7235,6 +7247,7 @@ zoom_apply(Monitor *m)
+ 
+ 	ipc_camera_changed(m);
+ 	wallpaper_update(m);
++	realwall_camera(m);
+ 	if (selection.ready && selection.mon == m)
+ 		region_project(m);
+ 
+--- /dev/null
++++ b/src/realwall.h
+@@ -0,0 +1,478 @@
++/* Real Wall: a reactive ASCII object in place of the wallpaper image.
++ *
++ * native/real-wall owns the geometry, the motion and the drawing; this file owns the scene node,
++ * the clock and the decision to draw. A push is a change of the camera; the eye also takes the
++ * pointer. While something moves, each frame asks for the next one; at rest, paused or covered
++ * nothing is scheduled at all.
++ *
++ * The node is painted by us inside the render pass (compositor/wlroots/patches/0002). What moved is
++ * not damage to the output but a list of characters and stars to replace in the buffer at hand. */
++#include <malloc.h>
++#include <wlr/render/gles2.h>
++
++#include "real_wall.h"
++
++struct RwView {
++	Monitor *m;
++	RealWall *wall;
++	struct wlr_scene_buffer *node;
++	struct wl_event_source *timer; /* only used by the free spin and an eye that is not calm */
++	struct wlr_box box;
++	double scale;
++	Camera cam;
++	bool due, armed;
++	/* The frame being rendered, from realwall_prepare to realwall_paint. */
++	struct wlr_buffer *target;
++	RwPlace place;
++	pixman_region32_t visible;
++	unsigned long steps, paints, frames, ticks;
++};
++
++static const char *const realwall_objects[] = {[RW_RING] = "ring", [RW_PLANET] = "planet", [RW_EYE] = "eye"};
++
++static struct {
++	bool on, spin, inverted;
++	RwObject object;
++	RwInk ink;   /* from the palette */
++	char *image; /* wallpaper to put back */
++} realwall;
++
++/* Nothing of ours may run: Game Mode, a native fullscreen window, the lock screen, an output that
++ * is off, or an object with no visible pixel. */
++static bool
++realwall_paused(struct RwView *v)
++{
++	Monitor *m = v->m;
++	pixman_box32_t area = rw_area(v->wall);
++
++	if (!animations || locked || m->asleep || !m->wlr_output->enabled
++			|| (m->fullscreen_bg && m->fullscreen_bg->node.enabled))
++		return true;
++	area.x1 = v->box.x + (int)floor(area.x1 / v->scale);
++	area.y1 = v->box.y + (int)floor(area.y1 / v->scale);
++	area.x2 = v->box.x + (int)ceil(area.x2 / v->scale);
++	area.y2 = v->box.y + (int)ceil(area.y2 / v->scale);
++	return pixman_region32_contains_rectangle(&v->node->node.WLR_PRIVATE.visible, &area)
++			== PIXMAN_REGION_OUT;
++}
++
++static void
++realwall_request(struct RwView *v)
++{
++	v->due = true;
++	v->frames++;
++	wlr_output_schedule_frame(v->m->wlr_output);
++}
++
++static int
++realwall_tick(void *data)
++{
++	struct RwView *v = data;
++
++	v->armed = false;
++	v->ticks++;
++	if (realwall_paused(v))
++		rw_halt(v->wall);
++	else if (!v->due)
++		realwall_request(v);
++	return 0;
++}
++
++static void
++realwall_arm(struct RwView *v)
++{
++	int ms = (int)rw_pace(v->wall);
++
++	if (v->armed || !ms)
++		return;
++	if (!v->timer)
++		v->timer = wl_event_loop_add_timer(event_loop, realwall_tick, v);
++	v->armed = v->timer && wl_event_source_timer_update(v->timer, ms) == 0;
++}
++
++static void
++realwall_disarm(struct RwView *v)
++{
++	wl_event_source_timer_update(v->timer, 0);
++	v->armed = false;
++}
++
++/* Something that paused the wall may be over. */
++static void
++realwall_wake(Monitor *m)
++{
++	struct RwView *v = m->rw;
++
++	if (!v || v->due || realwall_paused(v))
++		return;
++	if (rw_moving(v->wall))
++		realwall_request(v);
++	else
++		realwall_arm(v);
++}
++
++static void
++realwall_wake_all(void)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link)
++		realwall_wake(m);
++}
++
++/* The wall has something new. It is not damage, every buffer catches up on its own: this only gets
++ * the frame committed, and tells whoever follows the output's damage, as a recorder does. */
++static void
++realwall_show(struct RwView *v, bool sky)
++{
++	struct wlr_output *o = v->m->wlr_output;
++	pixman_box32_t area = rw_area(v->wall);
++	struct wlr_box box = {area.x1, area.y1, area.x2 - area.x1, area.y2 - area.y1};
++	pixman_region32_t *damage = &v->m->scene_output->WLR_PRIVATE.pending_commit_damage;
++	int w, h;
++
++	wlr_output_transformed_resolution(o, &w, &h);
++	if (sky)
++		box = (struct wlr_box){0, 0, w, h};
++	wlr_box_transform(&box, &box, wlr_output_transform_invert(o->transform), w, h);
++	pixman_region32_union_rect(damage, damage, box.x, box.y, (unsigned)box.width, (unsigned)box.height);
++}
++
++static void
++realwall_frame(Monitor *m)
++{
++	struct RwView *v = m->rw;
++	uint64_t period;
++	uint32_t did;
++	struct timespec now;
++
++	if (!v || !v->due)
++		return;
++	v->due = false;
++	if (realwall_paused(v)) {
++		rw_halt(v->wall);
++		return;
++	}
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	period = m->wlr_output->refresh > 0 ? 1000000000000ull / (uint64_t)m->wlr_output->refresh : 16666667;
++	did = rw_step(v->wall, (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec, period);
++	v->steps++;
++	if (did & (RW_OBJECT | RW_SKY))
++		realwall_show(v, did & RW_SKY);
++	if (did & RW_MOVING)
++		realwall_request(v);
++	else
++		realwall_arm(v);
++}
++
++static struct RwView *
++realwall_view(struct wlr_scene_buffer *node)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link)
++		if (m->rw && m->rw->node == node)
++			return m->rw;
++	return NULL;
++}
++
++/* From the pixels of a buffer to those of the wall. */
++static void
++realwall_map(struct RwView *v, pixman_region32_t *out, const pixman_region32_t *in,
++		enum wl_output_transform t)
++{
++	wlr_region_transform(out, in, t, v->place.width, v->place.height);
++}
++
++/* A frame is about to be rendered to `target`: add what the wall wants repainted there. */
++static void
++realwall_prepare(struct wlr_scene_buffer *node, struct wlr_scene_output *so, struct wlr_buffer *target,
++		const pixman_region32_t *visible, const pixman_region32_t *shared, pixman_region32_t *damage)
++{
++	struct RwView *v = realwall_view(node);
++	enum wl_output_transform t = so->output->transform, inv = wlr_output_transform_invert(t);
++	struct wlr_box o = {0}, r = {.x = 1}, d = {.y = 1};
++	uint32_t lack;
++	int w = target->width, h = target->height;
++
++	if (!v)
++		return;
++	/* Whatever covered the object may be gone since the last frame. */
++	realwall_wake(v->m);
++	v->target = target;
++	wlr_output_transform_coords(t, &w, &h);
++	wlr_box_transform(&o, &o, inv, w, h);
++	wlr_box_transform(&r, &r, inv, w, h);
++	wlr_box_transform(&d, &d, inv, w, h);
++	v->place = (RwPlace){target->width, target->height, {o.x, o.y},
++			{r.x - o.x, r.y - o.y}, {d.x - o.x, d.y - o.y}};
++	realwall_map(v, &v->visible, visible, t);
++	if (!wlr_renderer_is_gles2(drw))
++		return;
++
++	lack = rw_behind(v->wall, target);
++	v->paints += lack != RW_NOTHING;
++	/* Alone, characters and stars are replaced one by one without damage; under something else
++	 * all of it has to be drawn again. */
++	if (lack != RW_NOTHING)
++		pixman_region32_union(damage, damage, lack == RW_EVERYTHING ? visible : shared);
++}
++
++static void
++realwall_paint(struct wlr_scene_buffer *node, struct wlr_scene_output *so, struct wlr_render_pass *pass,
++		const pixman_region32_t *clip)
++{
++	struct RwView *v = realwall_view(node);
++	pixman_region32_t fresh;
++	const pixman_box32_t *seen, *lack;
++	float ground[4];
++	int n, k;
++
++	if (!v)
++		return;
++	if (!wlr_renderer_is_gles2(drw)) {
++		/* No drawing of ours there: the ground alone. */
++		palette_set(ground, realwall.ink.ground << 8 | 0xff);
++		wlr_render_pass_add_rect(pass, &(struct wlr_render_rect_options){
++			.box = {.width = v->place.width, .height = v->place.height},
++			.color = {ground[0], ground[1], ground[2], ground[3]},
++			.clip = clip,
++		});
++		return;
++	}
++	pixman_region32_init(&fresh);
++	realwall_map(v, &fresh, clip, so->output->transform);
++	seen = pixman_region32_rectangles(&v->visible, &n);
++	lack = pixman_region32_rectangles(&fresh, &k);
++	rw_paint(v->wall, v->target, seen, (size_t)n, lack, (size_t)k, &v->place);
++	pixman_region32_fini(&fresh);
++}
++
++static const struct wlr_scene_painter realwall_painter = {
++	.prepare = realwall_prepare,
++	.paint = realwall_paint,
++};
++
++static void
++realwall_mon_destroy(Monitor *m)
++{
++	struct RwView *v = m->rw;
++
++	if (!v)
++		return;
++	m->rw = NULL;
++	if (v->timer)
++		wl_event_source_remove(v->timer);
++	wlr_scene_node_destroy(&v->node->node);
++	pixman_region32_fini(&v->visible);
++	rw_free(v->wall);
++	free(v);
++}
++
++static void
++realwall_point(struct RwView *v)
++{
++	rw_look(v->wall, (cursor->x - v->box.x) * v->scale, (cursor->y - v->box.y) * v->scale);
++}
++
++/* The pointer moved: the eye of every output follows it. The other objects do not mind it. */
++static void
++realwall_look(void)
++{
++	Monitor *m;
++
++	if (!realwall.on || realwall.object != RW_EYE)
++		return;
++	wl_list_for_each(m, &mons, link) {
++		if (m->rw) {
++			realwall_point(m->rw);
++			realwall_wake(m);
++		}
++	}
++}
++
++/* Build the output's wall, or build it again after a change of size, scale, object or colours. */
++static void
++realwall_mon_create(Monitor *m)
++{
++	struct RwView *v, *old = m->rw;
++	struct wlr_box *mb = &m->m;
++	RealWall *wall = NULL;
++	int pw, ph;
++
++	if (old && realwall.on && wlr_box_equal(&old->box, mb) && old->scale == (double)m->wlr_output->scale) {
++		/* Same output: the orientation and the sky stay. */
++		wall = old->wall;
++		old->wall = NULL;
++	}
++	realwall_mon_destroy(m);
++	if (!realwall.on || !m->canvas || mb->width <= 0 || mb->height <= 0)
++		return;
++	wlr_output_transformed_resolution(m->wlr_output, &pw, &ph);
++	v = ecalloc(1, sizeof(*v));
++	v->m = m;
++	v->box = *mb;
++	v->scale = (double)m->wlr_output->scale;
++	v->cam = camera_get(m);
++	pixman_region32_init(&v->visible);
++	v->wall = wall ? wall : rw_new(realwall.object, (uint32_t)pw, (uint32_t)ph);
++	rw_configure(v->wall, realwall.object, realwall.spin, realwall.ink);
++	realwall_point(v);
++	rw_zoom(v->wall, v->cam.zoom, true);
++	v->node = wlr_scene_buffer_create(wallpaper_layer, NULL);
++	if (!v->node)
++		die("realwall: out of memory");
++	wlr_scene_buffer_set_dest_size(v->node, mb->width, mb->height);
++	wlr_scene_node_set_position(&v->node->node, mb->x, mb->y);
++	m->rw = v;
++	wlr_scene_buffer_set_painter(v->node, &realwall_painter);
++	realwall_wake(m);
++}
++
++/* The camera of an output changed: hand the displacement of its content to the wall. */
++static void
++realwall_camera(Monitor *m)
++{
++	struct RwView *v = m->rw;
++	Camera cam, was;
++	double dx, dy, px, py;
++
++	if (!realwall.on)
++		return;
++	if (!v || !wlr_box_equal(&v->box, &m->m) || v->scale != (double)m->wlr_output->scale) {
++		realwall_mon_create(m);
++		return;
++	}
++	cam = camera_get(m);
++	was = v->cam;
++	v->cam = cam;
++	rw_zoom(v->wall, cam.zoom, false);
++	if (realwall_paused(v))
++		return;
++	/* Zooming moves everything but its anchor, the centre or the pointer. Taking whichever of
++	 * the two moved less leaves only the travel. */
++	dx = (was.x - cam.x) * cam.zoom;
++	dy = (was.y - cam.y) * cam.zoom;
++	if (cam.zoom != was.zoom) {
++		px = dx + (cursor->x - m->m.x - m->m.width / 2.0) * (cam.zoom / was.zoom - 1.0);
++		py = dy + (cursor->y - m->m.y - m->m.height / 2.0) * (cam.zoom / was.zoom - 1.0);
++		if (hypot(px, py) < hypot(dx, dy)) {
++			dx = px;
++			dy = py;
++		}
++	}
++	if (dx != 0.0 || dy != 0.0)
++		rw_push(v->wall, dx * v->scale, dy * v->scale);
++	realwall_wake(m);
++}
++
++/* Everything again: the renderer was replaced and took its textures along, or the ink changed. */
++static void
++realwall_repaint(void)
++{
++	Monitor *m;
++
++	if (!realwall.on)
++		return;
++	wl_list_for_each(m, &mons, link)
++		realwall_mon_create(m);
++}
++
++/* Take the theme's colours; true if they are new. */
++static bool
++realwall_dip(void)
++{
++	RwInk ink = rw_ink(palette[PalForeground], palette[PalAccent], palette[PalMuted],
++			palette[PalBackground], palette[PalWall], realwall.inverted);
++	bool fresh = memcmp(&ink, &realwall.ink, sizeof(ink)) != 0;
++
++	realwall.ink = ink;
++	return fresh;
++}
++
++/* The palette was read again: one repaint in place, moving or not. */
++static void
++realwall_palette(void)
++{
++	if (realwall_dip())
++		realwall_repaint();
++}
++
++static void
++realwall_set(bool on, RwObject object, bool spin, bool inverted)
++{
++	Monitor *m;
++	bool was = realwall.on, rebuild = was != on || realwall.object != object;
++
++	if (!rebuild && realwall.spin == spin && realwall.inverted == inverted)
++		return;
++	realwall.on = on;
++	realwall.object = object;
++	realwall.spin = spin;
++	realwall.inverted = inverted;
++	if (on && !was)
++		wallpaper_show(NULL);
++	rebuild |= realwall_dip();
++	wl_list_for_each(m, &mons, link) {
++		if (rebuild) {
++			realwall_mon_create(m);
++		} else if (m->rw) {
++			rw_configure(m->rw->wall, object, spin, realwall.ink);
++			if (!spin && m->rw->armed)
++				realwall_disarm(m->rw);
++			realwall_wake(m);
++		}
++	}
++	if (!on && was) {
++		wallpaper_show(realwall.image);
++	}
++	/* The image and its decoder's leftovers. */
++	malloc_trim(0);
++	ipc_notify();
++}
++
++/* `realwall WORD...`: on, off, an object, reactive, spin, normal, inverted. All or nothing. */
++static bool
++realwall_command(char *arg)
++{
++	bool on = realwall.on, spin = realwall.spin, inverted = realwall.inverted;
++	RwObject object = realwall.object;
++	char *word, *rest = NULL;
++	size_t i;
++	int n = 0;
++
++	for (word = strtok_r(arg, " ", &rest); word; word = strtok_r(NULL, " ", &rest), n++) {
++		for (i = 0; i < LENGTH(realwall_objects) && strcmp(word, realwall_objects[i]); i++);
++		if (i < LENGTH(realwall_objects))
++			object = (RwObject)i;
++		else if (!strcmp(word, "on") || !strcmp(word, "off"))
++			on = word[1] == 'n';
++		else if (!strcmp(word, "reactive") || !strcmp(word, "spin"))
++			spin = *word == 's';
++		else if (!strcmp(word, "normal") || !strcmp(word, "inverted"))
++			inverted = *word == 'i';
++		else
++			return false;
++	}
++	if (n)
++		realwall_set(on, object, spin, inverted);
++	return n > 0;
++}
++
++static void
++spawnwallpaper(const Arg *arg)
++{
++	if (!realwall.on)
++		spawn(arg);
++}
++
++static void
++realwall_cleanup(void)
++{
++	Monitor *m;
++
++	wl_list_for_each(m, &mons, link)
++		realwall_mon_destroy(m);
++	free(realwall.image);
++	realwall.image = NULL;
++}

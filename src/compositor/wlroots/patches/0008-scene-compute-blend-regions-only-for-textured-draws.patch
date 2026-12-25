@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:08:00 -0400
+Subject: [PATCH] scene: compute blend regions only for textured draws
+
+Neither rectangles nor single-pixel buffers consume the blend region.
+Keep its calculation before texture acquisition, which can release a
+buffer, and keep the same clip for transparency highlighting.
+---
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1472,12 +1472,6 @@
+ 	scene_node_get_size(node, &dst_box.width, &dst_box.height);
+ 	transform_output_box(&dst_box, data);
+ 
+-	pixman_region32_t opaque;
+-	pixman_region32_init(&opaque);
+-	scene_node_opaque_region(node, x, y, &opaque);
+-	logical_to_buffer_coords(&opaque, data, false);
+-	pixman_region32_subtract(&opaque, &render_region, &opaque);
+-
+ 	switch (node->type) {
+ 	case WLR_SCENE_NODE_TREE:
+ 		assert(false);
+@@ -1515,9 +1509,16 @@
+ 			break;
+ 		}
+ 
++		pixman_region32_t opaque;
++		pixman_region32_init(&opaque);
++		scene_node_opaque_region(node, x, y, &opaque);
++		logical_to_buffer_coords(&opaque, data, false);
++		pixman_region32_subtract(&opaque, &render_region, &opaque);
++
+ 		struct wlr_texture *texture = scene_buffer_get_texture(scene_buffer,
+ 			data->output->output->renderer);
+ 		if (texture == NULL) {
++			pixman_region32_fini(&opaque);
+ 			scene_output_damage(data->output, &render_region);
+ 			break;
+ 		}
+@@ -1555,10 +1556,10 @@
+ 			});
+ 		}
+ 
++		pixman_region32_fini(&opaque);
+ 		break;
+ 	}
+ 
+-	pixman_region32_fini(&opaque);
+ 	pixman_region32_fini(&render_region);
+ }
+ 

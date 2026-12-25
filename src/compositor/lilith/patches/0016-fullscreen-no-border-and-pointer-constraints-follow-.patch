@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 16:52:57 -0400
+Subject: [PATCH] fullscreen: no border, and pointer constraints follow focus
+
+A fullscreen client kept its border rects clamped to 1x1 px: a line stayed on the top and
+left edges, and the extra nodes above the client prevented direct scan-out. They are now
+0x0 while fullscreen; the windowed path sizes them again on exit.
+
+Every motion cycled through all pointer constraints and activated the last one created, so a
+game's lock was dropped and re-sent on each event and absolute motion leaked out whenever
+another client held a constraint; a oneshot lock died on the first cycle. Only the constraint
+of the surface under the pointer is active now, while its client also has keyboard focus,
+re-evaluated on pointer and keyboard focus changes and when a constraint is created.
+---
+ src/lilith.c | 62 ++++++++++++++++++++++++++++++++++------------------
+ 1 file changed, 41 insertions(+), 21 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 0d0c785..8c840e3 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -371,6 +371,7 @@ static void createpointer(struct wlr_pointer *pointer);
+ static void createpointerconstraint(struct wl_listener *listener, void *data);
+ static void createpopup(struct wl_listener *listener, void *data);
+ static void cursorconstrain(struct wlr_pointer_constraint_v1 *constraint);
++static void constraintrefresh(struct wl_listener *listener, void *data);
+ static void cursorframe(struct wl_listener *listener, void *data);
+ static void cursorwarptohint(void);
+ static void destroydecoration(struct wl_listener *listener, void *data);
+@@ -630,6 +631,8 @@ static struct wl_listener new_input_device = {.notify = inputdevice};
+ static struct wl_listener new_virtual_keyboard = {.notify = virtualkeyboard};
+ static struct wl_listener new_virtual_pointer = {.notify = virtualpointer};
+ static struct wl_listener new_pointer_constraint = {.notify = createpointerconstraint};
++static struct wl_listener pointer_focus_change = {.notify = constraintrefresh};
++static struct wl_listener keyboard_focus_change = {.notify = constraintrefresh};
+ static struct wl_listener new_output = {.notify = createmon};
+ static struct wl_listener new_xdg_toplevel = {.notify = createnotify};
+ static struct wl_listener new_xdg_popup = {.notify = createpopup};
+@@ -1185,6 +1188,8 @@ cleanuplisteners(void)
+ 	wl_list_remove(&new_virtual_keyboard.link);
+ 	wl_list_remove(&new_virtual_pointer.link);
+ 	wl_list_remove(&new_pointer_constraint.link);
++	wl_list_remove(&pointer_focus_change.link);
++	wl_list_remove(&keyboard_focus_change.link);
+ 	wl_list_remove(&new_output.link);
+ 	wl_list_remove(&new_xdg_toplevel.link);
+ 	wl_list_remove(&new_xdg_decoration.link);
+@@ -1732,6 +1737,8 @@ createpointerconstraint(struct wl_listener *listener, void *data)
+ 	pointer_constraint->constraint = data;
+ 	LISTEN(&pointer_constraint->constraint->events.destroy,
+ 			&pointer_constraint->destroy, destroypointerconstraint);
++	/* A game asking while it already has focus is constrained now, not at the next motion. */
++	constraintrefresh(NULL, NULL);
+ }
+ 
+ void
+@@ -1751,7 +1758,31 @@ cursorconstrain(struct wlr_pointer_constraint_v1 *constraint)
+ 		wlr_pointer_constraint_v1_send_deactivated(active_constraint);
+ 
+ 	active_constraint = constraint;
+-	wlr_pointer_constraint_v1_send_activated(constraint);
++	if (constraint)
++		wlr_pointer_constraint_v1_send_activated(constraint);
++}
++
++/* The only constraint that may be active: the one of the surface under the pointer, while its
++ * client also holds the keyboard. Cycling every constraint on each motion (as before) handed
++ * the cursor to whichever was created last, so a game lost its lock to a window behind it, and
++ * a one-shot lock was destroyed by the first deactivation. Requiring the keyboard lets Alt+Tab
++ * and Super+Tab take the cursor back from a locked game. */
++void
++constraintrefresh(struct wl_listener *listener, void *data)
++{
++	struct wlr_surface *ps = seat->pointer_state.focused_surface;
++	struct wlr_surface *ks = seat->keyboard_state.focused_surface;
++	struct wlr_pointer_constraint_v1 *constraint = NULL;
++	Client *pc = NULL, *kc = NULL;
++
++	if (ps && ks && (constraint = wlr_pointer_constraints_v1_constraint_for_surface(
++			pointer_constraints, ps, seat))) {
++		toplevel_from_wlr_surface(ps, &pc, NULL);
++		toplevel_from_wlr_surface(ks, &kc, NULL);
++		if (!pc || pc != kc)
++			constraint = NULL;
++	}
++	cursorconstrain(constraint);
+ }
+ 
+ void
+@@ -3079,7 +3110,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 	Client *c = NULL, *w = NULL;
+ 	LayerSurface *l = NULL;
+ 	struct wlr_surface *surface = NULL;
+-	struct wlr_pointer_constraint_v1 *constraint;
+ 
+ 	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
+ 
+@@ -3116,9 +3146,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 				relative_pointer_mgr, seat, (uint64_t)time * 1000,
+ 				dx, dy, dx_unaccel, dy_unaccel);
+ 
+-		wl_list_for_each(constraint, &pointer_constraints->constraints, link)
+-			cursorconstrain(constraint);
+-
+ 		if (active_constraint && cursor_mode != CurResize && cursor_mode != CurMove) {
+ 			toplevel_from_wlr_surface(active_constraint->surface, &c, NULL);
+ 			if (c && active_constraint->surface == seat->pointer_state.focused_surface) {
+@@ -3850,6 +3877,8 @@ setup(void)
+ 			&new_virtual_pointer);
+ 
+ 	seat = wlr_seat_create(dpy, "seat0");
++	wl_signal_add(&seat->pointer_state.events.focus_change, &pointer_focus_change);
++	wl_signal_add(&seat->keyboard_state.events.focus_change, &keyboard_focus_change);
+ 	wl_signal_add(&seat->events.request_set_cursor, &request_cursor);
+ 	wl_signal_add(&seat->events.request_set_selection, &request_set_sel);
+ 	wl_signal_add(&seat->events.request_set_primary_selection, &request_set_psel);
+@@ -5600,24 +5629,15 @@ zoom_update_scene_client(Client *c)
+ 	ob = c->obw;
+ 
+ 	if (c->isfullscreen) {
++		/* The monitor box in output coordinates, with no border at all. The rects keep their
++		 * nodes for when it leaves; at 0x0 they draw nothing, so no line is left on the top
++		 * and left edges and nothing sits above the client to stop direct scanout. */
+ 		wlr_scene_node_set_position(&c->scene->node, c->geom.x, c->geom.y);
+ 		wlr_scene_node_set_position(&c->scene_surface->node, c->bw, c->bw);
+-		wlr_scene_rect_set_size(c->inner_border[0], MAX(1, w - 2*ob), MAX(1, ib));
+-		wlr_scene_node_set_position(&c->inner_border[0]->node, ob, ob);
+-		wlr_scene_rect_set_size(c->inner_border[1], MAX(1, w - 2*ob), MAX(1, ib));
+-		wlr_scene_node_set_position(&c->inner_border[1]->node, ob, MAX(0, h - ob - ib));
+-		wlr_scene_rect_set_size(c->inner_border[2], MAX(1, ib), MAX(1, h - 2*ob));
+-		wlr_scene_node_set_position(&c->inner_border[2]->node, ob, ob);
+-		wlr_scene_rect_set_size(c->inner_border[3], MAX(1, ib), MAX(1, h - 2*ob));
+-		wlr_scene_node_set_position(&c->inner_border[3]->node, MAX(0, w - ob - ib), ob);
+-		wlr_scene_rect_set_size(c->outer_border[0], MAX(1, w), MAX(1, ob));
+-		wlr_scene_node_set_position(&c->outer_border[0]->node, 0, 0);
+-		wlr_scene_rect_set_size(c->outer_border[1], MAX(1, w), MAX(1, ob));
+-		wlr_scene_node_set_position(&c->outer_border[1]->node, 0, MAX(0, h - ob));
+-		wlr_scene_rect_set_size(c->outer_border[2], MAX(1, ob), MAX(1, h - 2*ob));
+-		wlr_scene_node_set_position(&c->outer_border[2]->node, 0, ob);
+-		wlr_scene_rect_set_size(c->outer_border[3], MAX(1, ob), MAX(1, h - 2*ob));
+-		wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, w - ob), ob);
++		for (int i = 0; i < 4; i++) {
++			wlr_scene_rect_set_size(c->inner_border[i], 0, 0);
++			wlr_scene_rect_set_size(c->outer_border[i], 0, 0);
++		}
+ 		return;
+ 	}
+ 
+-- 
+2.56.1
+

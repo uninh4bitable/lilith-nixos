@@ -1,0 +1,11 @@
+# Written by Birthday (desk.rs); `lilithctl reload-colors` applies it.
+background = #060001ff
+surface = #120102ff
+foreground = #e80c2cff
+muted = #b00a25ff
+accent = #8c001aff
+urgent = #ff1a38ff
+border = #120102ff
+border_focus = #a8001fff
+wall = #520000ff
+deep = #58000fff

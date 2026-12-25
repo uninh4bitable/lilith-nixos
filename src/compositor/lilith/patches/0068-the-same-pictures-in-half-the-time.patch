@@ -1,0 +1,1216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 04:20:00 -0400
+Subject: [PATCH] windows: the same pictures in half the time
+
+Before a window can open or close, the compositor works out all of its motion, on the thread that also moves the
+pointer: 7 ms for one of 700 x 500, 13 for one of the whole screen. Now it is 3 and 7, and what the guts take in
+each frame is a third less. Every number that comes out is the same to the last bit, and so is every picture.
+
+The threads of a net are worked out side by side and summed up in their old order. What does not change from step
+to step is worked out once. Pieces that are still in a throat, or swallowed, are only carried along. Guts whose
+boxes do not touch are not compared knot by knot. The letters are sampled without a division for each point. And
+one function of the shader that nothing called is gone.
+
+---
+diff -Nru a/src/window_ascii.h b/src/window_ascii.h
+--- a/src/window_ascii.h
++++ b/src/window_ascii.h
+@@ -235,7 +235,6 @@
+ "vec3 ramp(float v){v=clamp(v,0.,1.)*4.;\n"
+ " vec3 c=mix(ink[1],ink[2],clamp(v,0.,1.));c=mix(c,ink[3],clamp(v-1.,0.,1.));\n"
+ " c=mix(c,ink[4],clamp(v-2.,0.,1.));return mix(c,ink[5],clamp(v-3.,0.,1.));}\n"
+-"vec2 turned(vec2 v,float a){float c=cos(a),s=sin(a);return vec2(c*v.x-s*v.y,s*v.x+c*v.y);}\n"
+ /* Where the point of a piece is by then: the net is a cubic B-spline, so nothing in it has a crease. */
+ "vec2 flown(uint piece,vec2 q,float t){\n"
+ " vec4 b=texelFetch(table,ivec2(0,int(piece)),0);vec3 n=vec3(textureSize(flow,0));\n"
+@@ -486,6 +485,31 @@
+ 	return (float)(asc_hash(a, b) >> 8) / 16777216.0f;
+ }
+ 
++/* hypotf(), fminf() and fmaxf() without the calls that they are when errno and NaN matter. */
++static inline float
++asc_far(float x, float y)
++{
++	return (float)sqrt((double)x * x + (double)y * y);
++}
++
++static inline float
++asc_min(float a, float b)
++{
++	return a < b ? a : b;
++}
++
++static inline int
++asc_least(int a, int b)
++{
++	return a < b ? a : b;
++}
++
++static inline float
++asc_max(float a, float b)
++{
++	return a > b ? a : b;
++}
++
+ static uint8_t
+ asc_byte(float v)
+ {
+@@ -498,15 +522,25 @@
+ 	return v < lo ? lo : v > hi ? hi : v;
+ }
+ 
+-/* Smooth chance over the grid, so that what is eaten is eaten in patches. */
++/* Smooth chance over the grid, so that what is eaten is eaten in patches. The corners of a patch are kept for the
++ * next place, which mostly lies in the same one. */
++typedef struct { int x, y, known; float v[4]; } AscPatch;
++
+ static float
+-asc_patch(float x, float y, uint32_t seed)
++asc_patch(AscPatch *p, float x, float y, uint32_t seed)
+ {
+-	int ix = (int)floorf(x), iy = (int)floorf(y), i;
+-	float fx = x - (float)ix, fy = y - (float)iy, v[4];
++	const int ix = (int)floorf(x), iy = (int)floorf(y);
++	const float *v = p->v;
++	float fx = x - (float)ix, fy = y - (float)iy;
++	int i;
+ 
+-	for (i = 0; i < 4; i++)
+-		v[i] = asc_roll((uint32_t)(ix + (i & 1)) * 7919u + (uint32_t)(iy + (i >> 1)), seed);
++	if (!p->known || p->x != ix || p->y != iy) {
++		for (i = 0; i < 4; i++)
++			p->v[i] = asc_roll((uint32_t)(ix + (i & 1)) * 7919u + (uint32_t)(iy + (i >> 1)), seed);
++		p->x = ix;
++		p->y = iy;
++		p->known = 1;
++	}
+ 	fx *= fx * (3 - 2 * fx);
+ 	fy *= fy * (3 - 2 * fy);
+ 	return (v[0] * (1 - fx) + v[1] * fx) * (1 - fy) + (v[2] * (1 - fx) + v[3] * fx) * fy;
+@@ -527,12 +561,15 @@
+ }
+ 
+ /* The heart: two beats that run through the flesh from where it was struck, or from where it is born once it is
+- * whole. t: how much of the transition is over. beat() of the shader. */
+-static float
+-asc_beat(float r, float t, int opens)
++ * whole. t: how much of the transition is over; late: how much later it gets here. beat() of the shader. */
++static inline float
++asc_beat(float late, float t, int opens)
+ {
+-	const float one = opens ? 0.500f : 0.030f, two = opens ? 0.640f : 0.135f;
+-	return asc_smooth(0, 0.02f, t) * (asc_bump((t - one - r * 0.075f) / 0.020f) + 0.8f * asc_bump((t - two - r * 0.075f) / 0.026f));
++	const float one = (t - (opens ? 0.500f : 0.030f) - late) / 0.020f, two = (t - (opens ? 0.640f : 0.135f) - late) / 0.026f;
++
++	if (one * one > 9 && two * two > 9)
++		return 0;
++	return asc_smooth(0, 0.02f, t) * (asc_bump(one) + 0.8f * asc_bump(two));
+ }
+ 
+ /* How far a gut is out of the bar. It shoots up, holds on and swallows, and hauls what it has got back
+@@ -558,10 +595,11 @@
+ 
+ 	for (g = 0; g < a->guts; g++) {
+ 		const AscGut *gut = &a->gut[g];
+-		const float dx = gut->goal[0] - gut->root[0], dy = gut->goal[1] - gut->root[1], far = hypotf(dx, dy) + 1;
+-		const float *p1 = gut->bow[0], *p2 = gut->bow[1], wide = gut->does == AscHeaps ? 0.10f * far : fminf(56, far * 0.12f) * (gut->does == AscEats ? 1 : 1.5f);
+-		float q[K][2], v[K][2] = {{0}};
++		const float dx = gut->goal[0] - gut->root[0], dy = gut->goal[1] - gut->root[1], far = asc_far(dx, dy) + 1;
++		const float *p1 = gut->bow[0], *p2 = gut->bow[1], wide = gut->does == AscHeaps ? 0.10f * far : asc_min(56, far * 0.12f) * (gut->does == AscEats ? 1 : 1.5f);
++		float q[K][2], v[K][2] = {{0}}, swell[K];
+ 		for (k = 0; k < K; k++) {
++			swell[k] = sinf(3.1416f * asc_min(1, (float)k / (K - 1) * 1.15f));
+ 			q[k][0] = gut->root[0];
+ 			q[k][1] = gut->root[1];
+ 		}
+@@ -571,7 +609,7 @@
+ 				row[(k + 1) * 2] = q[k][0];
+ 				row[(k + 1) * 2 + 1] = q[k][1];
+ 				if (k)
+-					len += hypotf(q[k][0] - q[k - 1][0], q[k][1] - q[k - 1][1]);
++					len += asc_far(q[k][0] - q[k - 1][0], q[k][1] - q[k - 1][1]);
+ 			}
+ 			for (i = 0; i < 2; i++) {
+ 				row[i] = 2 * row[2 + i] - row[4 + i];
+@@ -583,18 +621,19 @@
+ 			for (s = 0; s < ASC_STEPS; s++) {
+ 				const float t = ((float)(z * ASC_STEPS + s) + 0.5f) * dt, out = asc_out(gut, t);
+ 				const float grope = asc_smooth(0.10f, 0.30f, t) * (gut->does == AscFeels ? 0.20f : gut->does == AscEats ? 0.05f : 0) * far;
++				const float gropes[2] = {grope > 0 ? sinf(t * 23 + gut->phase * 3) : 0, grope > 0 ? cosf(t * 29 + gut->phase * 5) : 0};
+ 				for (k = 1; k < K; k++) {
+ 					const float u = (float)k / (K - 1), e = out * u, f = 1 - e, w = 95 - 45 * u;
+-					const float squirm = sinf(3.1416f * fminf(1, u * 1.15f)) * out * wide;
+-					const float bow = squirm * sinf(e * far / 50 - t * 41 + gut->phase) + squirm * 0.4f * sinf(e * far / 27 + t * 57 + gut->phase * 2);
++					const float squirm = swell[k] * out * wide;
++					const float bow = out > 0 ? squirm * sinf(e * far / 50 - t * 41 + gut->phase) + squirm * 0.4f * sinf(e * far / 27 + t * 57 + gut->phase * 2) : 0;
+ 					float to[2], along[2], len2;
+ 					for (i = 0; i < 2; i++) {
+ 						to[i] = f * f * f * gut->root[i] + 3 * f * f * e * p1[i] + 3 * f * e * e * p2[i] + e * e * e * gut->goal[i];
+ 						along[i] = 3 * f * f * (p1[i] - gut->root[i]) + 6 * f * e * (p2[i] - p1[i]) + 3 * e * e * (gut->goal[i] - p2[i]);
+ 					}
+-					len2 = hypotf(along[0], along[1]) + 1e-3f;
+-					to[0] += -along[1] / len2 * bow + grope * u * u * sinf(t * 23 + gut->phase * 3);
+-					to[1] += along[0] / len2 * bow + grope * u * u * 0.6f * cosf(t * 29 + gut->phase * 5);
++					len2 = asc_far(along[0], along[1]) + 1e-3f;
++					to[0] += -along[1] / len2 * bow + grope * u * u * gropes[0];
++					to[1] += along[0] / len2 * bow + grope * u * u * 0.6f * gropes[1];
+ 					for (i = 0; i < 2; i++) {
+ 						v[k][i] += (w * w * (to[i] - q[k][i]) - 0.9f * w * v[k][i]) * dt;
+ 						q[k][i] += v[k][i] * dt;
+@@ -612,7 +651,7 @@
+ asc_place(const Ascii *a, const float q[2], float sticks, float gone, const float now[3], float to[2])
+ {
+ 	const float b[2] = {(float)a->on[0] + q[0], (float)a->on[1] + q[1]};
+-	const float far = hypotf(fmaxf(0, fabsf(b[0] - a->bar[0]) - 260 * a->dot), b[1] - a->bar[1]) / a->span;
++	const float far = asc_far(asc_max(0, fabsf(b[0] - a->bar[0]) - 260 * a->dot), b[1] - a->bar[1]) / a->span;
+ 	const float near = 1 - asc_smooth(0.06f, 1, far);
+ 	const float s = sticks * (near + (1 - near) * 0.78f * asc_smooth(0.16f, 0.50f, gone));
+ 
+@@ -632,34 +671,56 @@
+ 	to[1] = p[1] + (n[1] - p[1]) * f;
+ }
+ 
++/* From one end of a bond to the other, as far as that is more than at rest, and how far that is. */
++static inline float
++asc_apart(const AscBond *b, const float (*q)[2], float d[2])
++{
++	const float (*one)[2] = q + b->one, (*two)[2] = q + b->two;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		d[i] = b->rest[i];
++		d[i] += two[0][i] * b->hold[1][0] - one[0][i] * b->hold[0][0];
++		d[i] += two[1][i] * b->hold[1][1] - one[1][i] * b->hold[0][1];
++		d[i] += two[ASC_NET][i] * b->hold[1][2] - one[ASC_NET][i] * b->hold[0][2];
++		d[i] += two[ASC_NET + 1][i] * b->hold[1][3] - one[ASC_NET + 1][i] * b->hold[0][3];
++	}
++	return asc_far(d[0], d[1]);
++}
++
++/* Pulls at both ends. */
++static inline void
++asc_tug(const AscBond *b, float (*f)[2], float tug, const float d[2])
++{
++	static const int mesh[4] = {0, 1, ASC_NET, ASC_NET + 1};
++	const float by[2] = {tug * d[0], tug * d[1]};
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		float *one = f[b->one + mesh[i]], *two = f[b->two + mesh[i]];
++		one[0] += by[0] * b->hold[0][i];
++		one[1] += by[1] * b->hold[0][i];
++		two[0] -= by[0] * b->hold[1][i];
++		two[1] -= by[1] * b->hold[1][i];
++	}
++}
++
+ /* Works a bond: holds as skin does until the pieces part, then as a sinew does, until it is drawn too
+  * far. */
+ static void
+ asc_pull(AscBond *b, const float (*q)[2], float (*f)[2], float t, float parted)
+ {
+-	static const int mesh[4] = {0, 1, ASC_NET, ASC_NET + 1};
+-	float d[2] = {b->rest[0], b->rest[1]}, len, tug;
+-	int i;
++	float d[2], len;
+ 
+ 	if (t >= b->snaps)
+ 		return;
+-	for (i = 0; i < 4; i++) {
+-		d[0] += q[b->two + mesh[i]][0] * b->hold[1][i] - q[b->one + mesh[i]][0] * b->hold[0][i];
+-		d[1] += q[b->two + mesh[i]][1] * b->hold[1][i] - q[b->one + mesh[i]][1] * b->hold[0][i];
+-	}
+-	len = hypotf(d[0], d[1]);
++	len = asc_apart(b, q, d);
+ 	if (t > parted && len > b->limit) {
+ 		b->snaps = t;
+ 		return;
+ 	}
+ 	/* The more it is drawn out, the harder it pulls. */
+-	tug = t < parted ? 900 : 90 + 520 * len / b->limit;
+-	for (i = 0; i < 4; i++) {
+-		f[b->one + mesh[i]][0] += tug * d[0] * b->hold[0][i];
+-		f[b->one + mesh[i]][1] += tug * d[1] * b->hold[0][i];
+-		f[b->two + mesh[i]][0] -= tug * d[0] * b->hold[1][i];
+-		f[b->two + mesh[i]][1] -= tug * d[1] * b->hold[1][i];
+-	}
++	asc_tug(b, f, t < parted ? 900 : 90 + 520 * len / b->limit, d);
+ }
+ 
+ /* Writes down where the pieces are at a moment: how far each knot is from where it was, or `share` of that, with a
+@@ -682,10 +743,10 @@
+ 			float *to = row + (i / N + 1) * line + (i % N + 1) * 2;
+ 			to[0] = by[0];
+ 			to[1] = by[1];
+-			box[0] = fminf(box[0], at[0]);
+-			box[1] = fminf(box[1], at[1]);
+-			box[2] = fmaxf(box[2], at[0]);
+-			box[3] = fmaxf(box[3], at[1]);
++			box[0] = asc_min(box[0], at[0]);
++			box[1] = asc_min(box[1], at[1]);
++			box[2] = asc_max(box[2], at[0]);
++			box[3] = asc_max(box[3], at[1]);
+ 		}
+ 		/* The rim goes on as the net ends. */
+ 		for (i = 1; i <= N; i++)
+@@ -702,32 +763,81 @@
+ }
+ 
+ /* The threads of a net, along its meshes and across them, each `swell` times as long as at rest and shorter where
+- * its ends are at ease. */
++ * its ends are at ease. How hard they pull is worked out for all of them side by side, also for those that would
++ * leave the net, which nobody asks for. */
++#if defined(__GNUC__) && !defined(__clang__)
++__attribute__((optimize("no-math-errno")))  /* else each root is a call that can fail */
++#endif
+ static void
+ asc_weave(const float (*pq)[2], const float (*pv)[2], float (*pf)[2], const float rest[4], const float *ease, float stiff, float swell)
+ {
+-	enum { N = ASC_NET, NN = ASC_NET * ASC_NET };
+-	static const int thread[4][2] = {{1, 0}, {0, 1}, {1, 1}, {-1, 1}};
++	enum { N = ASC_NET, NN = ASC_NET * ASC_NET, ALL = NN + N + 2 };
++	static const int thread[4] = {1, N, N + 1, N - 1};
++	float x[ALL] = {0}, y[ALL] = {0}, vx[ALL] = {0}, vy[ALL] = {0}, soft[ALL] = {0}, tug[4][NN][2];
+ 	int i, k;
+ 
+ 	for (i = 0; i < NN; i++) {
+-		const int c = i % N, r = i / N;
++		x[i] = pq[i][0];
++		y[i] = pq[i][1];
++		vx[i] = pv[i][0];
++		vy[i] = pv[i][1];
++		soft[i] = ease[i];
++	}
++	for (k = 0; k < 4; k++) {
++		const int to = thread[k];
++		const float slack = rest[k] * swell * 0.5f, most = stiff * 1.6f;
++		float px[NN], py[NN];
++		for (i = 0; i < NN; i++) {
++			const float ex = x[i + to] - x[i], ey = y[i + to] - y[i], len = sqrtf(ex * ex + ey * ey) + 1e-3f;
++			const float t = stiff * (len - slack * (soft[i] + soft[i + to])) / len
++					+ 5.0f * ((vx[i + to] - vx[i]) * ex + (vy[i + to] - vy[i]) * ey) / (len * len);
++			/* A thread does not hold any load. */
++			const float low = t < -stiff ? -stiff : t, holds = low > most ? most : low;
++			px[i] = holds * ex;
++			py[i] = holds * ey;
++		}
++		for (i = 0; i < NN; i++) {
++			tug[k][i][0] = px[i];
++			tug[k][i][1] = py[i];
++		}
++	}
++	for (i = 0; i < NN; i++)
+ 		for (k = 0; k < 4; k++) {
+-			const int c1 = c + thread[k][0], r1 = r + thread[k][1], j = r1 * N + c1;
+-			float ex, ey, len, tug;
+-			if (c1 < 0 || c1 >= N || r1 >= N)
++			const int j = i + thread[k];
++			if (j >= NN || (k == 3 ? i % N == 0 : k != 1 && i % N == N - 1))
+ 				continue;
+-			ex = pq[j][0] - pq[i][0];
+-			ey = pq[j][1] - pq[i][1];
+-			len = sqrtf(ex * ex + ey * ey) + 1e-3f;
+-			tug = stiff * (len - rest[k] * swell * 0.5f * (ease[i] + ease[j])) / len
+-					+ 5.0f * ((pv[j][0] - pv[i][0]) * ex + (pv[j][1] - pv[i][1]) * ey) / (len * len);
+-			/* A thread does not hold any load. */
+-			tug = asc_clamp(tug, -stiff, stiff * 1.6f);
+-			pf[i][0] += tug * ex;
+-			pf[i][1] += tug * ey;
+-			pf[j][0] -= tug * ex;
+-			pf[j][1] -= tug * ey;
++			pf[i][0] += tug[k][i][0];
++			pf[i][1] += tug[k][i][1];
++			pf[j][0] -= tug[k][i][0];
++			pf[j][1] -= tug[k][i][1];
++		}
++}
++
++/* What there is to know of the muscles of a piece before it moves: which way the waves run through it and how fast,
++ * and for each knot how late it is in them, how far it is from the blow and how much later that gets there. */
++typedef struct { float wx, wy, beats, rest[4], way[ASC_NET * ASC_NET], struck[ASC_NET * ASC_NET], late[ASC_NET * ASC_NET]; } AscMuscle;
++
++static void
++asc_muscles(const Ascii *a, uint32_t seed, const float (*home)[2], AscMuscle *out)
++{
++	enum { N = ASC_NET, NN = ASC_NET * ASC_NET };
++	int piece, i;
++
++	for (piece = 0; piece < a->pieces; piece++, out++) {
++		const AscPiece *p = &a->piece[piece];
++		const uint32_t own = seed * 31u + (uint32_t)piece;
++		const float turn = 6.2832f * asc_roll(own, 26), wave = 5.5f / (0.5f * (p->size[0] + p->size[1]) + 1);
++		out->wx = cosf(turn);
++		out->wy = sinf(turn);
++		out->beats = 36 + 14 * asc_roll(own, 27);
++		out->rest[0] = p->size[0] / (N - 1);
++		out->rest[1] = p->size[1] / (N - 1);
++		out->rest[2] = out->rest[3] = asc_far(out->rest[0], out->rest[1]);
++		for (i = 0; i < NN; i++) {
++			const float *at = home[piece * NN + i];
++			out->way[i] = (at[0] * out->wx + at[1] * out->wy) * wave;
++			out->struck[i] = asc_far(at[0] - a->hit[0], at[1] - a->hit[1]) + 1;
++			out->late[i] = out->struck[i] / a->radius * 0.075f;
+ 		}
+ 	}
+ }
+@@ -745,14 +855,14 @@
+ 				continue;
+ 			for (k = 1; k <= ASC_ROPE; k++)
+ 				for (i = 0; i < 2; i++) {
+-					a->box[z][i] = fminf(a->box[z][i], row[k * 2 + i] - round);
+-					a->box[z][i + 2] = fmaxf(a->box[z][i + 2], row[k * 2 + i] + round);
++					a->box[z][i] = asc_min(a->box[z][i], row[k * 2 + i] - round);
++					a->box[z][i + 2] = asc_max(a->box[z][i + 2], row[k * 2 + i] + round);
+ 				}
+ 		}
+ 	/* What has once been passed over may still have characters in it. */
+ 	for (z = 1; z < ASC_TIMES; z++)
+ 		for (i = 0; i < 4; i++)
+-			a->box[z][i] = i < 2 ? fminf(a->box[z][i], a->box[z - 1][i]) : fmaxf(a->box[z][i], a->box[z - 1][i]);
++			a->box[z][i] = i < 2 ? asc_min(a->box[z][i], a->box[z - 1][i]) : asc_max(a->box[z][i], a->box[z - 1][i]);
+ }
+ 
+ /* The motion of the pieces. Each is a net of knots with a mass, held by springs along its threads and
+@@ -770,6 +880,7 @@
+ 	const float dt = 1.0f / (float)((ASC_TIMES - 1) * ASC_STEPS), R = a->radius;
+ 	static float home[ASC_PIECES * NN][2], q[ASC_PIECES * NN][2], v[ASC_PIECES * NN][2], f[ASC_PIECES * NN][2];
+ 	static uint8_t eaten[ASC_PIECES * NN];
++	AscMuscle muscle[ASC_PIECES];
+ 	int piece, z, s, i, many[ASC_PIECES] = {0};
+ 
+ 	asc_wind(a, rope);
+@@ -781,6 +892,7 @@
+ 			q[piece * NN + i][0] = home[piece * NN + i][0] = p->from[0] + p->size[0] * (float)(i % N) / (N - 1);
+ 			q[piece * NN + i][1] = home[piece * NN + i][1] = p->from[1] + p->size[1] * (float)(i / N) / (N - 1);
+ 		}
++	asc_muscles(a, seed, (const float (*)[2])home, muscle);
+ 	for (z = 0; z < ASC_TIMES; z++) {
+ 		asc_note(a, z, (const float (*)[2])q, (const float (*)[2])home, 1, flow);
+ 		if (z == ASC_TIMES - 1)
+@@ -789,7 +901,7 @@
+ 			const float t = ((float)(z * ASC_STEPS + s) + 0.5f) * dt;
+ 			memset(f, 0, (size_t)(a->pieces * NN) * sizeof(*f));
+ 			for (i = 0; i < bonds; i++)
+-				asc_pull(&bond[i], (const float (*)[2])q, f, t, fmaxf(a->piece[bond[i].piece[0]].leaves, a->piece[bond[i].piece[1]].leaves));
++				asc_pull(&bond[i], (const float (*)[2])q, f, t, asc_max(a->piece[bond[i].piece[0]].leaves, a->piece[bond[i].piece[1]].leaves));
+ 			for (piece = 0; piece < a->pieces; piece++) {
+ 				const AscPiece *p = &a->piece[piece];
+ 				AscGut *gut = &a->gut[p->gut];
+@@ -801,32 +913,31 @@
+ 				const float kick = asc_smooth(p->leaves - 0.02f, p->leaves + 0.03f, t) - asc_smooth(p->leaves + 0.03f, p->leaves + 0.10f, t);
+ 				const float stiff = 1500 * (1 - 0.985f * asc_smooth(p->leaves + 0.10f, p->leaves + 0.46f, t));
+ 				const float swell = 1 + 0.22f * asc_smooth(p->leaves, p->leaves + 0.30f, t), clings = 1 + 7 * free_ * (1 - asc_smooth(0.34f, 0.62f, t));
+-				const float turn = 6.2832f * asc_roll(own, 26), wx = cosf(turn), wy = sinf(turn), wave = 5.5f / (0.5f * (p->size[0] + p->size[1]) + 1);
+-				const float beats = 36 + 14 * asc_roll(own, 27), throws = 95 * R * free_ * (1 - 0.6f * asc_smooth(0.6f, 0.9f, t));
+-				const float ox = p->middle[0] - gut->goal[0], oy = p->middle[1] - gut->goal[1], far = hypotf(ox, oy) + 1;
++				const AscMuscle *m = &muscle[piece];
++				const float throws = 95 * R * free_ * (1 - 0.6f * asc_smooth(0.6f, 0.9f, t));
++				const int open_ = t > p->leaves && asc_out(gut, t) > 0.05f;
++				const float ox = p->middle[0] - gut->goal[0], oy = p->middle[1] - gut->goal[1], far = asc_far(ox, oy) + 1;
+ 				const float out = kick * 16 * R * (0.7f + 0.9f * asc_roll(own, 22)), spin = kick * 16 * (4.4f * asc_roll(own, 24) - 2.2f);
+ 				const float haul = 90 * asc_smooth(p->leaves + 0.12f, p->leaves + 0.36f, t) + 160 * asc_smooth(p->leaves + 0.36f, p->leaves + 0.60f, t);
+-				float rest[4], ease[NN], mouth[2];
+-				rest[0] = p->size[0] / (N - 1);
+-				rest[1] = p->size[1] / (N - 1);
+-				rest[2] = rest[3] = hypotf(rest[0], rest[1]);
++				float ease[NN], mouth[2];
+ 				asc_mouth(rope, p->gut, t, mouth);
+-				for (i = 0; i < NN; i++) {
++				for (i = 0; i < NN && many[piece] < NN; i++) {
+ 					const float hx = home[piece * NN + i][0], hy = home[piece * NN + i][1];
+ 					const float dx = pq[i][0] - mouth[0], dy = pq[i][1] - mouth[1], d2 = dx * dx + dy * dy + soft;
+-					const float bx = hx - a->hit[0], by = hy - a->hit[1], b = hypotf(bx, by) + 1, blow = 62 * R * asc_beat(b / R, t, 0) / b;
+-					float g = -suck / (d2 * sqrtf(d2)) - haul, way = (hx * wx + hy * wy) * wave - t * beats, sway;
+-					if (!in[i] && t > p->leaves && d2 < gut->r * gut->r * 1.7f + soft && asc_out(gut, t) > 0.05f) {
++					const float bx = hx - a->hit[0], by = hy - a->hit[1], blow = 62 * R * asc_beat(m->late[i], t, 0) / m->struck[i];
++					float g = -suck / (d2 * sqrtf(d2)) - haul, way = m->way[i] - t * m->beats, sway;
++					if (!in[i] && open_ && d2 < gut->r * gut->r * 1.7f + soft) {
+ 						in[i] = 1;
+ 						if (++many[piece] == NN / 3 && gut->bites < ASC_BITES)
+ 							gut->bite[gut->bites++] = t;
+ 					}
+-					sway = throws * sinf(way);
+-					ease[i] = 1 - 0.30f * free_ * sinf(way + 1.6f);
+-					pf[i][0] += g * dx + blow * bx - sway * wy + out * ox / far - spin * (pq[i][1] - p->middle[1]);
+-					pf[i][1] += g * dy + blow * by + sway * wx + out * oy / far + spin * (pq[i][0] - p->middle[0]) + 7 * R * free_;
++					sway = free_ > 0 ? throws * sinf(way) : 0;
++					ease[i] = free_ > 0 ? 1 - 0.30f * free_ * sinf(way + 1.6f) : 1;
++					pf[i][0] += g * dx + blow * bx - sway * m->wy + out * ox / far - spin * (pq[i][1] - p->middle[1]);
++					pf[i][1] += g * dy + blow * by + sway * m->wx + out * oy / far + spin * (pq[i][0] - p->middle[0]) + 7 * R * free_;
+ 				}
+-				asc_weave((const float (*)[2])pq, (const float (*)[2])pv, pf, rest, ease, stiff, swell);
++				if (many[piece] < NN)
++					asc_weave((const float (*)[2])pq, (const float (*)[2])pv, pf, m->rest, ease, stiff, swell);
+ 				for (i = 0; i < NN; i++) {
+ 					if (in[i]) {
+ 						/* Swallowed: it goes where the mouth goes. */
+@@ -857,17 +968,17 @@
+ asc_birth(Ascii *a, uint32_t seed, float *rope, float *flow, AscBond *bond, int bonds)
+ {
+ 	enum { N = ASC_NET, NN = ASC_NET * ASC_NET };
+-	static const int mesh[4] = {0, 1, N, N + 1};
+ 	const float dt = 1.0f / (float)((ASC_TIMES - 1) * ASC_STEPS), R = a->radius;
+ 	static float home[ASC_PIECES * NN][2], q[ASC_PIECES * NN][2], v[ASC_PIECES * NN][2], f[ASC_PIECES * NN][2], comes[ASC_PIECES * NN];
+-	float lands[ASC_PIECES], far[ASC_PIECES];
++	float lands[ASC_PIECES], far[ASC_PIECES], near[ASC_PIECES * NN], breath[ASC_PIECES * NN][2], lump[ASC_PIECES * NN][2];
++	AscMuscle muscle[ASC_PIECES];
+ 	int piece, z, s, i, j, k;
+ 
+ 	asc_wind(a, rope);
+ 	memset(v, 0, sizeof(v));
+ 	for (piece = 0; piece < a->pieces; piece++) {
+ 		const AscGut *gut = &a->gut[a->piece[piece].gut];
+-		far[piece] = hypotf(a->piece[piece].middle[0] - gut->goal[0], a->piece[piece].middle[1] - gut->goal[1]);
++		far[piece] = asc_far(a->piece[piece].middle[0] - gut->goal[0], a->piece[piece].middle[1] - gut->goal[1]);
+ 	}
+ 	for (piece = 0; piece < a->pieces; piece++) {
+ 		AscPiece *p = &a->piece[piece];
+@@ -879,19 +990,25 @@
+ 				before += far[j] > far[piece] || (far[j] == far[piece] && j < piece);
+ 				all++;
+ 			}
+-		p->born = 0.15f + gut->comes + fminf(0.065f, 0.20f / (float)all) * ((float)before + 0.5f * asc_roll(seed * 31u + (uint32_t)piece, 25));
++		p->born = 0.15f + gut->comes + asc_min(0.065f, 0.20f / (float)all) * ((float)before + 0.5f * asc_roll(seed * 31u + (uint32_t)piece, 25));
+ 		lands[piece] = p->born + 0.25f;
+ 		p->leaves = 1 - lands[piece];
+ 		if (gut->bites < ASC_BITES)
+ 			gut->bite[gut->bites++] = 1 - p->born;
+ 		for (i = 0; i < NN; i++) {
+ 			float *to = home[piece * NN + i];
+-			const float dx = p->middle[0] - gut->goal[0], dy = p->middle[1] - gut->goal[1], len = hypotf(dx, dy) + 1;
++			const float dx = p->middle[0] - gut->goal[0], dy = p->middle[1] - gut->goal[1], len = asc_far(dx, dy) + 1;
+ 			to[0] = p->from[0] + p->size[0] * (float)(i % N) / (N - 1);
+ 			to[1] = p->from[1] + p->size[1] * (float)(i / N) / (N - 1);
+ 			comes[piece * NN + i] = p->born + 0.055f * asc_clamp(0.5f - ((to[0] - p->middle[0]) * dx + (to[1] - p->middle[1]) * dy) / len / (p->size[0] + p->size[1]) * 1.4f, 0, 1);
++			near[piece * NN + i] = expf(-((to[0] - gut->goal[0]) * (to[0] - gut->goal[0]) + (to[1] - gut->goal[1]) * (to[1] - gut->goal[1])) / (0.09f * R * R));
++			for (k = 0; k < 2; k++)
++				lump[piece * NN + i][k] = 0.45f * gut->r * (asc_roll(seed * 31u + (uint32_t)piece, 100u + (uint32_t)(i * 2 + k)) - 0.5f);
++			breath[piece * NN + i][0] = to[1] * 3.1f / R;
++			breath[piece * NN + i][1] = to[0] * 2.6f / R;
+ 		}
+ 	}
++	asc_muscles(a, seed, (const float (*)[2])home, muscle);
+ 	for (i = 0; i < bonds; i++)
+ 		bond[i].snaps = 0;
+ 	for (z = 0; z < ASC_TIMES; z++) {
+@@ -904,24 +1021,16 @@
+ 			memset(f, 0, (size_t)(a->pieces * NN) * sizeof(*f));
+ 			for (i = 0; i < bonds; i++) {
+ 				AscBond *b = &bond[i];
+-				const float met = asc_smooth(0, 0.10f, u - fmaxf(lands[b->piece[0]], lands[b->piece[1]]) + 0.06f);
+-				float d[2] = {b->rest[0], b->rest[1]}, len, tug;
+-				if (u < fmaxf(a->piece[b->piece[0]].born, a->piece[b->piece[1]].born) + 0.06f)
++				float d[2], len, met;
++				if (u < asc_max(a->piece[b->piece[0]].born, a->piece[b->piece[1]].born) + 0.06f)
+ 					continue;
+-				for (k = 0; k < 4; k++)
+-					for (j = 0; j < 2; j++)
+-						d[j] += q[b->two + mesh[k]][j] * b->hold[1][k] - q[b->one + mesh[k]][j] * b->hold[0][k];
+-				len = hypotf(d[0], d[1]);
++				met = asc_smooth(0, 0.10f, u - asc_max(lands[b->piece[0]], lands[b->piece[1]]) + 0.06f);
++				len = asc_apart(b, (const float (*)[2])q, d);
+ 				if (b->snaps <= 0 && met <= 0 && len > b->limit * 2.5f)
+ 					continue;
+ 				if (b->snaps <= 0)
+ 					b->snaps = 1 - u;
+-				tug = (90 + 260 * fminf(2, len / b->limit)) * (1 - met) + 900 * met;
+-				for (k = 0; k < 4; k++)
+-					for (j = 0; j < 2; j++) {
+-						f[b->one + mesh[k]][j] += tug * d[j] * b->hold[0][k];
+-						f[b->two + mesh[k]][j] -= tug * d[j] * b->hold[1][k];
+-					}
++				asc_tug(b, f, (90 + 260 * asc_min(2, len / b->limit)) * (1 - met) + 900 * met, d);
+ 			}
+ 			for (piece = 0; piece < a->pieces; piece++) {
+ 				const AscPiece *p = &a->piece[piece];
+@@ -931,41 +1040,40 @@
+ 				const float age = u - p->born, down = asc_smooth(p->born + 0.06f, lands[piece], u);
+ 				const float pull = 11 + 27 * down, slows = 2 * pull * (0.30f - 0.08f * down);
+ 				const float swell = 0.30f + 0.70f * asc_smooth(0, 0.13f, age) + 0.14f * asc_bump((age - 0.15f) / 0.05f);
+-				const float turn = 6.2832f * asc_roll(own, 26), wx = cosf(turn), wy = sinf(turn), wave = 5.5f / (0.5f * (p->size[0] + p->size[1]) + 1);
+-				const float beats = 36 + 14 * asc_roll(own, 27), fights = asc_smooth(0.02f, 0.08f, age) * (1 - asc_smooth(0.20f, 0.36f, age)), throws = 85 * R * fights;
++				const AscMuscle *m = &muscle[piece];
++				const float fights = asc_smooth(0.02f, 0.08f, age) * (1 - asc_smooth(0.20f, 0.36f, age)), throws = 85 * R * fights;
+ 				const float holds = asc_smooth(lands[piece] - 0.08f, lands[piece], u) * (1 - asc_smooth(gut->goes + 0.066f, gut->goes + 0.076f, u));
+-				float rest[4], ease[NN], mouth[2], was[2], lip[2], tugs[2];
+-				rest[0] = p->size[0] / (N - 1);
+-				rest[1] = p->size[1] / (N - 1);
+-				rest[2] = rest[3] = hypotf(rest[0], rest[1]);
++				float ease[NN], mouth[2], was[2], lip[2], tugs[2];
+ 				asc_mouth(rope, p->gut, 1 - u, mouth);
+ 				asc_mouth(rope, p->gut, 1 - u + 2 * dt, was);
+ 				for (k = 0; k < 2; k++) {
+ 					lip[k] = (mouth[k] - was[k]) / (2 * dt);
+ 					tugs[k] = asc_clamp(mouth[k] - gut->goal[k], -110, 110) * 800 * holds;
+ 				}
+-				for (i = 0; i < NN; i++) {
++				for (i = 0; i < NN && age >= 0; i++) {
+ 					const float *to = home[piece * NN + i];
+-					const float bx = to[0] - a->hit[0], by = to[1] - a->hit[1], b = hypotf(bx, by) + 1, blow = 62 * R * asc_beat(b / R, u, 1) / b;
+-					const float gx = to[0] - gut->goal[0], gy = to[1] - gut->goal[1], grip = holds > 0 ? expf(-(gx * gx + gy * gy) / (0.09f * R * R)) : 0;
+-					const float way = (to[0] * wx + to[1] * wy) * wave - u * beats, sway = throws * sinf(way);
+-					ease[i] = 1 - 0.30f * fights * sinf(way + 1.6f);
++					const float bx = to[0] - a->hit[0], by = to[1] - a->hit[1], blow = 62 * R * asc_beat(m->late[i], u, 1) / m->struck[i];
++					const float grip = holds > 0 ? near[piece * NN + i] : 0;
++					const float way = m->way[i] - u * m->beats, sway = fights > 0 ? throws * sinf(way) : 0;
++					ease[i] = fights > 0 ? 1 - 0.30f * fights * sinf(way + 1.6f) : 1;
+ 					if (u < comes[piece * NN + i])
+ 						continue;
+-					pf[i][0] += pull * pull * (to[0] - pq[i][0]) - slows * pv[i][0] + blow * bx - sway * wy + grip * tugs[0];
+-					pf[i][1] += pull * pull * (to[1] - pq[i][1]) - slows * pv[i][1] + blow * by + sway * wx + grip * tugs[1];
++					pf[i][0] += pull * pull * (to[0] - pq[i][0]) - slows * pv[i][0] + blow * bx - sway * m->wy + grip * tugs[0];
++					pf[i][1] += pull * pull * (to[1] - pq[i][1]) - slows * pv[i][1] + blow * by + sway * m->wx + grip * tugs[1];
+ 					/* One body breathes, and is never quite still. */
+-					pf[i][0] += whole * 9 * R * sinf(to[1] * 3.1f / R - u * 47);
+-					pf[i][1] += whole * 11 * R * sinf(to[0] * 2.6f / R - u * 41 + 1);
++					if (whole > 0) {
++						pf[i][0] += whole * 9 * R * sinf(breath[piece * NN + i][0] - u * 47);
++						pf[i][1] += whole * 11 * R * sinf(breath[piece * NN + i][1] - u * 41 + 1);
++					}
+ 				}
+-				asc_weave((const float (*)[2])pq, (const float (*)[2])pv, pf, rest, ease, 1500, swell);
++				if (age >= 0)
++					asc_weave((const float (*)[2])pq, (const float (*)[2])pv, pf, m->rest, ease, 1500, swell);
+ 				for (i = 0; i < NN; i++) {
+ 					const float *to = home[piece * NN + i], out = comes[piece * NN + i];
+ 					if (u < out) {
+ 						/* Still in the throat: a crumpled lump. */
+-						const float lump = 0.45f * gut->r;
+ 						for (k = 0; k < 2; k++) {
+-							pq[i][k] = mouth[k] + lump * (asc_roll(own, 100u + (uint32_t)(i * 2 + k)) - 0.5f);
++							pq[i][k] = mouth[k] + lump[piece * NN + i][k];
+ 							pv[i][k] = lip[k];
+ 						}
+ 						if (u + dt >= out) {
+@@ -1011,10 +1119,10 @@
+ 			for (r = 0; r < ASC_NET; r++)
+ 				for (c = 0; c < ASC_NET; c++) {
+ 					const float *q = row + (r + 1) * line + (c + 1) * 2;
+-					float across = hypotf(1 + (q[2] - q[-2]) / (2 * w), (q[3] - q[-1]) / (2 * w));
+-					float down = hypotf((q[line] - q[-line]) / (2 * h), 1 + (q[line + 1] - q[1 - line]) / (2 * h));
+-					out[j].drawn[l][r * ASC_NET + c] = fmaxf(across, down);
+-					out[j].away[l][r * ASC_NET + c] = hypotf(p->from[0] + w * (float)c + q[0] - mouth[0],
++					float across = asc_far(1 + (q[2] - q[-2]) / (2 * w), (q[3] - q[-1]) / (2 * w));
++					float down = asc_far((q[line] - q[-line]) / (2 * h), 1 + (q[line + 1] - q[1 - line]) / (2 * h));
++					out[j].drawn[l][r * ASC_NET + c] = asc_max(across, down);
++					out[j].away[l][r * ASC_NET + c] = asc_far(p->from[0] + w * (float)c + q[0] - mouth[0],
+ 							p->from[1] + h * (float)r + q[1] - mouth[1]);
+ 				}
+ 		}
+@@ -1038,7 +1146,7 @@
+ 		if (t > *loose)
+ 			return 0;
+ 		if (drawn > shows)
+-			*reads = fminf(*reads, t);
++			*reads = asc_min(*reads, t);
+ 		if (o[0] * w[0] + o[1] * w[1] + o[ASC_NET] * w[2] + o[ASC_NET + 1] * w[3] < a->gut[p->gut].r * 0.9f && t > p->leaves) {
+ 			*loose = t;
+ 			return 1;
+@@ -1059,8 +1167,8 @@
+ 	const float w = (float)a->width, h = (float)a->height, bx = (float)(o->bar[0] - o->x), by = (float)(o->bar[1] - o->y);
+ 	const int eat = w * h < 90000 ? 2 : w * h < 260000 ? 3 : w * h < 900000 ? 4 : 5, first = asc_roll(7, seed) < 0.5f;
+ 	/* As thick as the window is big, and as the way to it is long: a gut, not a thread. */
+-	const float dot = (float)o->dot, way = hypotf(bx - w / 2, by - h / 2) / dot;
+-	const float r = fmaxf(asc_clamp(a->radius * 0.080f, 13, 40), fminf(24, way * 0.021f)) * sqrtf(dot);
++	const float dot = (float)o->dot, way = asc_far(bx - w / 2, by - h / 2) / dot;
++	const float r = asc_max(asc_clamp(a->radius * 0.080f, 13, 40), asc_min(24, way * 0.021f)) * sqrtf(dot);
+ 	int g, i;
+ 
+ 	a->guts = eat + 7;
+@@ -1114,7 +1222,7 @@
+ 	/* It is torn open, or bitten, where the pointer is: one of them goes right there, and the others
+ 	 * crowd around it, more of them when all of the window has to come out of there. */
+ 	for (g = i = 4; g < 4 + eat; g++)
+-		if (hypotf(a->gut[g].goal[0] - a->hit[0], a->gut[g].goal[1] - a->hit[1]) < hypotf(a->gut[i].goal[0] - a->hit[0], a->gut[i].goal[1] - a->hit[1]))
++		if (asc_far(a->gut[g].goal[0] - a->hit[0], a->gut[g].goal[1] - a->hit[1]) < asc_far(a->gut[i].goal[0] - a->hit[0], a->gut[i].goal[1] - a->hit[1]))
+ 			i = g;
+ 	for (g = 4; g < 4 + eat; g++) {
+ 		AscGut *t = &a->gut[g];
+@@ -1130,7 +1238,7 @@
+ 		}
+ 	}
+ 	/* From mouth to bar in a sixth of the time. */
+-	a->speed = 6 * hypotf(bx - w / 2, by - h / 2) + 6 * r;
++	a->speed = 6 * asc_far(bx - w / 2, by - h / 2) + 6 * r;
+ }
+ 
+ /* Lets two neighbouring characters of two pieces hold on to each other. */
+@@ -1174,11 +1282,11 @@
+ 		int eats = 0, left = 0;
+ 		for (n = 0; n < most && (n == 0 || (i + n) % cols) && cell[i + n].piece == cell[i].piece && cell[i + n].life == gone; n++) {
+ 			loose += (float)cell[i + n].loose / 255;
+-			first = fminf(first, (float)cell[i + n].loose / 255);
++			first = asc_min(first, (float)cell[i + n].loose / 255);
+ 		}
+ 		if (gone)
+ 			continue;
+-		loose = fminf(first + 0.35f * (loose / (float)n - first), a->opens ? 0.84f : 0.68f);
++		loose = asc_min(first + 0.35f * (loose / (float)n - first), a->opens ? 0.84f : 0.68f);
+ 		at[0] = (float)cell[i].home[0] + cw * (float)n / 2;
+ 		at[1] = (float)cell[i].home[1];
+ 		if (!under) {
+@@ -1194,14 +1302,14 @@
+ 				continue;
+ 			asc_mouth(rope, g, loose + 0.12f, to);
+ 			/* They do not all agree on which is nearest. */
+-			far = hypotf(to[0] - at[0], to[1] - at[1]) * (0.75f + 0.5f * asc_roll(s, 63u + (uint32_t)g));
++			far = asc_far(to[0] - at[0], to[1] - at[1]) * (0.75f + 0.5f * asc_roll(s, 63u + (uint32_t)g));
+ 			if (far < best) {
+ 				best = far;
+ 				eats = g;
+ 				left = to[0] < at[0];
+ 			}
+ 		}
+-		life = fminf((0.13f + 0.13f * fminf(1.4f, best / a->radius) + 0.06f * asc_roll(s, 62)) * (a->opens ? 0.75f : 1), 0.90f - loose);
++		life = asc_min((0.13f + 0.13f * asc_min(1.4f, best / a->radius) + 0.06f * asc_roll(s, 62)) * (a->opens ? 0.75f : 1), 0.90f - loose);
+ 		for (k = 0; k < n; k++) {
+ 			AscCell *c = &cell[i + k];
+ 			c->mate = (uint8_t)(n + (left ? 128 : 0));
+@@ -1226,7 +1334,7 @@
+ 	const int struck = o->points && at[0] >= 0 && at[0] <= 1 && at[1] >= 0 && at[1] <= 1;
+ 	const float hit[2] = {w * (struck ? asc_clamp(at[0], 0.05f, 0.95f) : 0.3f + 0.4f * asc_roll(1, seed)),
+ 		h * (struck ? asc_clamp(at[1], 0.05f, 0.95f) : 0.3f + 0.4f * asc_roll(2, seed))};
+-	const float span = hypotf(fmaxf(hit[0], w - hit[0]), fmaxf(hit[1], h - hit[1])), torn = 0.055f * sqrtf(w * h);
++	const float span = asc_far(asc_max(hit[0], w - hit[0]), asc_max(hit[1], h - hit[1])), torn = 0.055f * sqrtf(w * h);
+ 	int n = 5 + cells / 280, i, j, k, c, r, count, bonds = 0, edges = 0, sinews;
+ 	float (*site)[2], *flow = NULL, *rope = NULL;
+ 	AscBond *bond = NULL;
+@@ -1234,6 +1342,8 @@
+ 	uint8_t *owner, *second, *deep;
+ 	AscCell *cell = NULL;
+ 	int had[ASC_GUTS] = {0};
++	AscPatch jag[2] = {{0}}, patch = {0};
++	float num[ASC_PIECES] = {0}, to[ASC_PIECES][2];
+ 
+ 	n = n > ASC_PIECES ? ASC_PIECES : n;
+ 	n = n > cells ? cells : n;
+@@ -1250,7 +1360,7 @@
+ 	a->bar[0] = (float)o->bar[0];
+ 	a->bar[1] = (float)o->bar[1];
+ 	a->dot = (float)o->dot;
+-	a->span = fmaxf(300, 0.75f * hypotf((float)o->x + w / 2 - a->bar[0], (float)o->y + h / 2 - a->bar[1]));
++	a->span = asc_max(300, 0.75f * asc_far((float)o->x + w / 2 - a->bar[0], (float)o->y + h / 2 - a->bar[1]));
+ 	asc_reaches(a, o, seed);
+ #define MIDDLE_X(i) ((float)a->from[0] + ((float)((i) % cols) + 0.5f) * cw)
+ #define MIDDLE_Y(i) ((float)a->from[1] + ((float)((i) / cols) + 0.5f) * ch)
+@@ -1261,8 +1371,8 @@
+ 			uint32_t s = seed + (uint32_t)(i * 16 + k);
+ 			float px = asc_roll(s, 11) * w, py = asc_roll(s, 12) * h, near = 1e9f;
+ 			for (j = 0; j < i; j++)
+-				near = fminf(near, hypotf(px - site[j][0], py - site[j][1]));
+-			near /= 0.30f + hypotf(px - hit[0], py - hit[1]) / span;
++				near = asc_min(near, asc_far(px - site[j][0], py - site[j][1]));
++			near /= 0.30f + asc_far(px - hit[0], py - hit[1]) / span;
+ 			if (near > far) {
+ 				far = near;
+ 				site[i][0] = px;
+@@ -1273,8 +1383,8 @@
+ 	for (i = 0; i < cells; i++) {
+ 		float cx = MIDDLE_X(i), cy = MIDDLE_Y(i), one = 1e18f, two = 1e18f;
+ 		/* The cut is torn, not sawn. */
+-		float jx = (asc_patch(cx / torn / 1.6f, cy / torn / 1.6f, seed ^ 5u) - 0.5f) * 2.6f * torn;
+-		float jy = (asc_patch(cx / torn / 1.6f, cy / torn / 1.6f, seed ^ 6u) - 0.5f) * 2.6f * torn;
++		float jx = (asc_patch(&jag[0], cx / torn / 1.6f, cy / torn / 1.6f, seed ^ 5u) - 0.5f) * 2.6f * torn;
++		float jy = (asc_patch(&jag[1], cx / torn / 1.6f, cy / torn / 1.6f, seed ^ 6u) - 0.5f) * 2.6f * torn;
+ 		for (j = 0; j < n; j++) {
+ 			const float ax = cx + jx - site[j][0], ay = cy + jy - site[j][1], d = ax * ax + ay * ay;
+ 			if (d < one) {
+@@ -1297,48 +1407,50 @@
+ 				|| owner[i - cols] != own || owner[i + cols] != own)
+ 			v = 0;
+ 		else
+-			v = (int)fminf(fminf((float)v, (float)deep[i - 1] + 1), (float)deep[i - cols] + 2);
++			v = asc_least(v, asc_least(deep[i - 1] + 1, deep[i - cols] + 2));
+ 		deep[i] = (uint8_t)v;
+ 	}
+ 	for (i = cells; i-- > 0;)
+ 		if (deep[i])
+-			deep[i] = (uint8_t)fminf(fminf((float)deep[i], (float)deep[i + 1] + 1), (float)deep[i + cols] + 2);
++			deep[i] = (uint8_t)asc_least(deep[i], asc_least(deep[i + 1] + 1, deep[i + cols] + 2));
++	for (j = 0; j < n; j++) {
++		a->piece[j] = (AscPiece){.from = {1e9f, 1e9f}};
++		to[j][0] = to[j][1] = -1e9f;
++	}
++	for (i = 0; i < cells; i++) {
++		const float cx = MIDDLE_X(i), cy = MIDDLE_Y(i);
++		AscPiece *p = &a->piece[owner[i]];
++		p->middle[0] += cx;
++		p->middle[1] += cy;
++		p->from[0] = asc_min(p->from[0], cx - cw / 2);
++		p->from[1] = asc_min(p->from[1], cy - ch / 2);
++		to[owner[i]][0] = asc_max(to[owner[i]][0], cx + cw / 2);
++		to[owner[i]][1] = asc_max(to[owner[i]][1], cy + ch / 2);
++		num[owner[i]]++;
++	}
+ 	for (j = 0; j < n; j++) {
+ 		AscPiece *p = &a->piece[j];
+-		float num = 0, to[2] = {-1e9f, -1e9f};
+-		*p = (AscPiece){.from = {1e9f, 1e9f}};
+-		for (i = 0; i < cells; i++) {
+-			float cx = MIDDLE_X(i), cy = MIDDLE_Y(i);
+-			if (owner[i] != j)
+-				continue;
+-			p->middle[0] += cx;
+-			p->middle[1] += cy;
+-			p->from[0] = fminf(p->from[0], cx - cw / 2);
+-			p->from[1] = fminf(p->from[1], cy - ch / 2);
+-			to[0] = fmaxf(to[0], cx + cw / 2);
+-			to[1] = fmaxf(to[1], cy + ch / 2);
+-			num++;
+-		}
+-		if (num < 1) {
++		float least = 1e9f;
++		if (num[j] < 1) {
+ 			*p = (AscPiece){.middle = {site[j][0], site[j][1]}, .from = {site[j][0], site[j][1]}};
+-			to[0] = p->from[0] + cw;
+-			to[1] = p->from[1] + ch;
+-			num = 1;
+-		}
+-		p->middle[0] /= num;
+-		p->middle[1] /= num;
+-		p->size[0] = to[0] - p->from[0];
+-		p->size[1] = to[1] - p->from[1];
++			to[j][0] = p->from[0] + cw;
++			to[j][1] = p->from[1] + ch;
++			num[j] = 1;
++		}
++		p->middle[0] /= num[j];
++		p->middle[1] /= num[j];
++		p->size[0] = to[j][0] - p->from[0];
++		p->size[1] = to[j][1] - p->from[1];
+ 		/* The gut that is nearest has it, if it does not have more than the others. */
+-		for (k = 0, num = 1e9f; k < a->guts; k++) {
+-			float far = hypotf(p->middle[0] - a->gut[k].goal[0], p->middle[1] - a->gut[k].goal[1]) * (1 + 0.25f * (float)had[k]);
+-			if (a->gut[k].does == AscEats && far < num) {
+-				num = far;
++		for (k = 0; k < a->guts; k++) {
++			float far = asc_far(p->middle[0] - a->gut[k].goal[0], p->middle[1] - a->gut[k].goal[1]) * (1 + 0.25f * (float)had[k]);
++			if (a->gut[k].does == AscEats && far < least) {
++				least = far;
+ 				p->gut = k;
+ 			}
+ 		}
+ 		had[p->gut]++;
+-		p->leaves = 0.13f + 0.10f * fminf(1, num / a->radius) + 0.04f * asc_roll(seed * 31u + (uint32_t)j, 25);
++		p->leaves = 0.13f + 0.10f * asc_min(1, least / a->radius) + 0.04f * asc_roll(seed * 31u + (uint32_t)j, 25);
+ 	}
+ 	flow = malloc((size_t)(ASC_TIMES * ASC_WIDE * ASC_WIDE * n) * 2 * sizeof(*flow));
+ 	rope = malloc((size_t)(ASC_TIMES * ASC_GUTS * (ASC_ROPE + 3)) * 2 * sizeof(*rope));
+@@ -1373,10 +1485,11 @@
+ 		AscCell *u = &cell[i], *q = &cell[cells + i];
+ 		const AscPiece *p = &a->piece[owner[i]];
+ 		const float in = asc_clamp((float)deep[i] / 9, 0, 1), grain = asc_roll((uint32_t)i, seed ^ 77u);
++		const float away = asc_far(MIDDLE_X(i) - hit[0], MIDDLE_Y(i) - hit[1]);
+ 		float noise, reads, loose;
+ 		c = i % cols;
+ 		r = i / cols;
+-		noise = asc_patch((float)c / 5.0f, (float)r / 2.5f, seed ^ 9u);
++		noise = asc_patch(&patch, (float)c / 5.0f, (float)r / 2.5f, seed ^ 9u);
+ 		q->home[0] = (int16_t)(a->from[0] + c * a->cell[0]);
+ 		q->home[1] = (int16_t)(a->from[1] + r * a->cell[1]);
+ 		q->piece = owner[i];
+@@ -1386,17 +1499,17 @@
+ 		q->grain = asc_byte(grain);
+ 		*u = *q;
+ 		u->kind = AscUnder;
+-		loose = 0.24f + 0.24f * noise + 0.20f * asc_roll((uint32_t)i, seed ^ 81u) + 0.10f * hypotf(MIDDLE_X(i) - hit[0], MIDDLE_Y(i) - hit[1]) / span;
++		loose = 0.24f + 0.24f * noise + 0.20f * asc_roll((uint32_t)i, seed ^ 81u) + 0.10f * away / span;
+ 		/* What the pieces come to lie on is thrown up just before they are there. Nothing hangs about in the air. */
+ 		if (a->opens)
+-			loose = fminf(p->leaves + 0.03f + 0.06f * noise + 0.05f * asc_roll((uint32_t)i, seed ^ 81u), 0.80f);
++			loose = asc_min(p->leaves + 0.03f + 0.06f * noise + 0.05f * asc_roll((uint32_t)i, seed ^ 81u), 0.80f);
+ 		u->loose = asc_byte(loose);
+-		q->cracks = asc_byte(0.010f + 0.09f * hypotf(MIDDLE_X(i) - hit[0], MIDDLE_Y(i) - hit[1]) / span);
+-		loose = hypotf(MIDDLE_X(i) - hit[0], MIDDLE_Y(i) - hit[1]) / span;
++		q->cracks = asc_byte(0.010f + 0.09f * away / span);
++		loose = away / span;
+ 		loose = 0.50f + 0.06f * loose + 0.16f * in + 0.20f * noise;
+ 		if (a->opens) {
+ 			/* Out of the mouth it is itself at once, if it is not drawn out too far; and it heals from the middle. */
+-			q->cracks = asc_byte(0.30f - 0.20f * hypotf(MIDDLE_X(i) - hit[0], MIDDLE_Y(i) - hit[1]) / span);
++			q->cracks = asc_byte(0.30f - 0.20f * away / span);
+ 			loose = 1.02f - p->born;
+ 		}
+ 		reads = loose - (a->opens ? 0.02f : 0.16f);
+@@ -1418,7 +1531,7 @@
+ 		/* Swallowed, it is only gone; torn off, it is a worm. */
+ 		if (asc_strain(a, strain, owner[i], MIDDLE_X(i), MIDDLE_Y(i), 1.40f + 0.5f * in + 0.6f * noise, 2.4f + 0.7f * in + 1.6f * noise + 0.5f * grain, &reads, &loose))
+ 			q->life = 1;
+-		reads = fminf(reads, loose - 0.04f);
++		reads = asc_min(reads, loose - 0.04f);
+ 		q->reads = asc_byte(reads);
+ 		q->loose = asc_byte(loose);
+ 	}
+@@ -1430,11 +1543,11 @@
+ 	for (i = 0; i < sinews; i++) {
+ 		const AscBond *b = &bond[i * bonds / sinews];
+ 		const AscCell *one = &cell[cells + b->from[0]], *two = &cell[cells + b->from[1]];
+-		const float born = fmaxf(a->piece[b->piece[0]].leaves, a->piece[b->piece[1]].leaves);
++		const float born = asc_max(a->piece[b->piece[0]].leaves, a->piece[b->piece[1]].leaves);
+ 		for (k = 0; k < ASC_STRAND; k++)
+ 			cell[count++] = (AscCell){.home = {one->home[0], one->home[1]}, .other = {two->home[0], two->home[1]},
+ 				.piece = b->piece[0], .mate = b->piece[1], .kind = AscSinew, .cracks = asc_byte(born),
+-				.reads = asc_byte(fminf(b->snaps, 0.80f)), .grain = asc_byte(asc_roll((uint32_t)i, seed ^ 92u)), .along = (uint8_t)k};
++				.reads = asc_byte(asc_min(b->snaps, 0.80f)), .grain = asc_byte(asc_roll((uint32_t)i, seed ^ 92u)), .along = (uint8_t)k};
+ 	}
+ #undef MIDDLE_X
+ #undef MIDDLE_Y
+@@ -1514,12 +1627,22 @@
+ 	const uint8_t *px = f->px + letter * f->width * f->height;
+ 	const int n = ASC_ACROSS * ASC_DOWN;
+ 	float mean = 0, norm = 1e-6f;
+-	int i, x, y;
++	int i, x, y, ink[ASC_ACROSS * ASC_DOWN] = {0};
+ 
+-	memset(out, 0, (size_t)n * sizeof(*out));
+-	for (y = 0; y < f->height * ASC_DOWN; y++)
+-		for (x = 0; x < f->width * ASC_ACROSS; x++)
+-			out[y / f->height * ASC_ACROSS + x / f->width] += px[y / ASC_DOWN * f->width + x / ASC_ACROSS];
++	/* Each pixel is ASC_ACROSS x ASC_DOWN points, so that a place gets as many as the letter has pixels: first
++	 * across one line of them, which is then as good for all points down that line. */
++	for (y = 0; y < f->height; y++) {
++		const uint8_t *line = px + y * f->width;
++		int across[ASC_ACROSS] = {0};
++		for (i = 0; i < ASC_ACROSS; i++)
++			for (x = i * f->width; x < (i + 1) * f->width; x++)
++				across[i] += line[x / ASC_ACROSS];
++		for (x = y * ASC_DOWN; x < (y + 1) * ASC_DOWN; x++)
++			for (i = 0; i < ASC_ACROSS; i++)
++				ink[x / f->height * ASC_ACROSS + i] += across[i];
++	}
++	for (i = 0; i < n; i++)
++		out[i] = (float)ink[i];
+ 	for (i = 0; i < n; i++)
+ 		mean += out[i] / (float)n;
+ 	for (i = 0; i < n; i++)
+@@ -1702,7 +1825,7 @@
+ static void
+ asc_lips(const Ascii *a, int g, float gone, float mouth[4], float lip[4])
+ {
+-	const float *p = a->knot[g][ASC_ROPE - 1], *q = a->knot[g][ASC_ROPE - 2], far = hypotf(p[0] - q[0], p[1] - q[1]) + 1e-3f;
++	const float *p = a->knot[g][ASC_ROPE - 1], *q = a->knot[g][ASC_ROPE - 2], far = asc_far(p[0] - q[0], p[1] - q[1]) + 1e-3f;
+ 	int i;
+ 
+ 	asc_mouth(a->path, g, gone, mouth + 2);
+@@ -1728,7 +1851,7 @@
+ 		const float q[2] = {p[k * 2] + (n[k * 2] - p[k * 2]) * f, p[k * 2 + 1] + (n[k * 2 + 1] - p[k * 2 + 1]) * f};
+ 		asc_place(a, q, 1, gone, now, to[k]);
+ 		if (k)
+-			len += hypotf(to[k][0] - to[k - 1][0], to[k][1] - to[k - 1][1]);
++			len += asc_far(to[k][0] - to[k - 1][0], to[k][1] - to[k - 1][1]);
+ 	}
+ 	return len;
+ }
+@@ -1783,7 +1906,7 @@
+ 				continue;
+ 			to[0] = a->knot[d->gut[j]][d->knot[j]][0] - d->at[0];
+ 			to[1] = a->knot[d->gut[j]][d->knot[j]][1] - d->at[1];
+-			len = hypotf(to[0], to[1]) + 1e-3f;
++			len = asc_far(to[0], to[1]) + 1e-3f;
+ 			if (len > d->holds || out[d->gut[j]] < a->gut[d->gut[j]].r) {
+ 				/* It tears. */
+ 				d->gut[j] = -1;
+@@ -1791,10 +1914,10 @@
+ 				continue;
+ 			}
+ 			hangs++;
+-			if (hypotf(a->pace[d->gut[j]][d->knot[j]][0], a->pace[d->gut[j]][d->knot[j]][1]) > 1500 * a->dot)
++			if (asc_far(a->pace[d->gut[j]][d->knot[j]][0], a->pace[d->gut[j]][d->knot[j]][1]) > 1500 * a->dot)
+ 				d->holds *= 1 - 5 * dt;
+ 			/* It gives way for as long as it hangs. */
+-			tug = fmaxf(0, len - 0.22f * d->holds) * 75 / (1 + 6 * d->age);
++			tug = asc_max(0, len - 0.22f * d->holds) * 75 / (1 + 6 * d->age);
+ 			for (k = 0; k < 2; k++)
+ 				d->speed[k] += (tug * to[k] / len + (k ? 5 : 16) * (a->pace[d->gut[j]][d->knot[j]][k] - d->speed[k])) * dt;
+ 		}
+@@ -1826,7 +1949,7 @@
+ 			if (out[g] < 5 * a->gut[g].r)
+ 				continue;
+ 			for (k = 2; k < ASC_ROPE; k++)
+-				if (hypotf(d->at[0] - a->knot[g][k][0], d->at[1] - a->knot[g][k][1]) < a->gut[g].r * 0.8f) {
++				if (asc_far(d->at[0] - a->knot[g][k][0], d->at[1] - a->knot[g][k][1]) < a->gut[g].r * 0.8f) {
+ 					d->gut[0] = g;
+ 					d->knot[0] = k;
+ 					d->holds = asc_dice(a, 30, 90) * a->dot;
+@@ -1867,7 +1990,7 @@
+ 		for (i = 0; i < gut->bites; i++)
+ 			if (gone > gut->bite[i] - 0.03f)
+ 				lump[k] += asc_bump((along - (gone - gut->bite[i]) * a->speed) / (gut->r * 1.9f));
+-		lump[k] = fminf(lump[k], 1.3f);
++		lump[k] = asc_min(lump[k], 1.3f);
+ 		along += len[k];
+ 	}
+ }
+@@ -1878,7 +2001,7 @@
+ asc_gulp(Ascii *a, int g, bool up)
+ {
+ 	enum { K = ASC_ROPE };
+-	const float *p = a->knot[g][K - 1], *q = a->knot[g][K - 3], far = hypotf(p[0] - q[0], p[1] - q[1]) + 1, hard = (up ? -1500 : 1100) * a->dot;
++	const float *p = a->knot[g][K - 1], *q = a->knot[g][K - 3], far = asc_far(p[0] - q[0], p[1] - q[1]) + 1, hard = (up ? -1500 : 1100) * a->dot;
+ 	const float way[2] = {(p[0] - q[0]) / far, (p[1] - q[1]) / far};
+ 	int k, i;
+ 
+@@ -1897,6 +2020,16 @@
+ 	}
+ }
+ 
++/* Makes a box large enough for a place. */
++static inline void
++asc_hold(float box[4], const float *at)
++{
++	box[0] = asc_min(box[0], at[0]);
++	box[1] = asc_min(box[1], at[1]);
++	box[2] = asc_max(box[2], at[0]);
++	box[3] = asc_max(box[3], at[1]);
++}
++
+ /* The guts for so many seconds. The muscles in them are after something (asc_after), hardest where they
+  * are grown into the bar and where they have a hold; what is in between follows with its weight, sags
+  * and whips. A lump in one is heavy, and wants room from the others. Then what cannot be is put right: they are
+@@ -1922,17 +2055,17 @@
+ 			float far;
+ 			for (i = 0; i < 2; i++)
+ 				lure[i] = h->at[i] - to[g][K - 1][i];
+-			far = hypotf(lure[0], lure[1]) + 1;
++			far = asc_far(lure[0], lure[1]) + 1;
+ 			for (i = 0; i < 2; i++)
+-				lure[i] *= 0.72f * fminf(1, 300 * a->dot / far) * fminf(1, out[g] / (300 * a->dot));
++				lure[i] *= 0.72f * asc_min(1, 300 * a->dot / far) * asc_min(1, out[g] / (300 * a->dot));
+ 		}
+ 		len[g][0] = 0;
+ 		for (k = 1; k < K; k++)
+-			len[g][k] = hypotf(to[g][k][0] - to[g][k - 1][0], to[g][k][1] - to[g][k - 1][1]);
++			len[g][k] = asc_far(to[g][k][0] - to[g][k - 1][0], to[g][k][1] - to[g][k - 1][1]);
+ 		asc_lumps(a, g, gone, len[g], lump[g]);
+ 		for (k = 0; k < K; k++) {
+ 			const float u = (float)k / (K - 1), belly = sinf(3.1416f * u);
+-			const float tone = fminf(95, (thin ? 24 - 12 * belly : gut->does == AscEats ? 38 - 20 * belly : 28 - 8 * belly) * (1 + 2 * home));
++			const float tone = asc_min(95, (thin ? 24 - 12 * belly : gut->does == AscEats ? 38 - 20 * belly : 28 - 8 * belly) * (1 + 2 * home));
+ 			float *p = a->knot[g][k], *v = a->pace[g][k], push[3], dx, dy, near;
+ 			for (i = 0; i < 3; i++)
+ 				old[g][k][i] = p[i];
+@@ -1944,10 +2077,10 @@
+ 			}
+ 			dx = p[0] - h->at[0];
+ 			dy = p[1] - h->at[1];
+-			near = h->here ? asc_bump(hypotf(dx, dy) / (gut->r + 55 * a->dot)) : 0;
++			near = h->here ? asc_bump(asc_far(dx, dy) / (gut->r + 55 * a->dot)) : 0;
+ 			push[0] = tone * tone * (to[g][k][0] + lure[0] * u * u - p[0]) - 0.62f * tone * v[0];
+-			push[1] = tone * tone * (to[g][k][1] + lure[1] * u * u - p[1]) - 0.62f * tone * v[1] + 2400 * a->dot * (1 + 1.5f * lump[g][k]) * (1 - fminf(1, home));
+-			push[2] = 90 * (layer * fminf(1, u * 4) - p[2]) - 9 * v[2];
++			push[1] = tone * tone * (to[g][k][1] + lure[1] * u * u - p[1]) - 0.62f * tone * v[1] + 2400 * a->dot * (1 + 1.5f * lump[g][k]) * (1 - asc_min(1, home));
++			push[2] = 90 * (layer * asc_min(1, u * 4) - p[2]) - 9 * v[2];
+ 			/* It is never quite still, and what goes through it pushes it aside. */
+ 			push[0] += belly * 1500 * a->dot * sinf(u * 11 - t * 12 + gut->phase);
+ 			push[1] += belly * 1100 * a->dot * cosf(u * 8 - t * 9 + gut->phase * 2);
+@@ -1961,6 +2094,7 @@
+ 	}
+ 	a->touch[0] = -1;
+ 	for (round = 0; round < 2; round++) {
++		float within[ASC_GUTS][4];
+ 		for (g = 0; g < a->guts; g++)
+ 			for (k = 1; k < K; k++) {
+ 				float *p = a->knot[g][k - 1], *q = a->knot[g][k], d[3], far, by;
+@@ -1974,12 +2108,28 @@
+ 					q[i] -= by * d[i] * (k > 1 ? 0.5f : 1);
+ 				}
+ 			}
++		/* Most of them are nowhere near each other: the box around a gut says so at once. It only ever grows
++		 * when a knot is pushed. */
++		for (g = 0; g < a->guts; g++) {
++			float *in = within[g];
++			in[0] = in[1] = 1e9f;
++			in[2] = in[3] = -1e9f;
++			for (k = 2; k < K; k++)
++				asc_hold(in, a->knot[g][k]);
++		}
+ 		for (g = 0; g < a->guts; g++)
+ 			for (j = g + 1; j < a->guts; j++) {
+-				const float both = 1.05f * (a->gut[g].r + a->gut[j].r);
++				const float both = 1.05f * (a->gut[g].r + a->gut[j].r), *in = within[j];
+ 				if (out[g] < 3 * a->gut[g].r || out[j] < 3 * a->gut[j].r)
+ 					continue;
+-				for (k = 2; k < K; k++)
++				if (in[0] - within[g][2] >= both * 1.3f || within[g][0] - in[2] >= both * 1.3f
++						|| in[1] - within[g][3] >= both * 1.3f || within[g][1] - in[3] >= both * 1.3f)
++					continue;
++				for (k = 2; k < K; k++) {
++					const float *at = a->knot[g][k];
++					if (in[0] - at[0] >= both * 1.3f || at[0] - in[2] >= both * 1.3f
++							|| in[1] - at[1] >= both * 1.3f || at[1] - in[3] >= both * 1.3f)
++						continue;
+ 					for (l = 2; l < K; l++) {
+ 						float *p = a->knot[g][k], *q = a->knot[j][l], d[3], far, room, by;
+ 						d[0] = q[0] - p[0];
+@@ -1998,6 +2148,8 @@
+ 							p[i] -= by * d[i];
+ 							q[i] += by * d[i];
+ 						}
++						asc_hold(within[g], p);
++						asc_hold(within[j], q);
+ 						if (a->touch[0] < 0 || asc_dice(a, 0, 1) < 0.1f) {
+ 							a->touch[0] = g;
+ 							a->touch[1] = k;
+@@ -2005,15 +2157,16 @@
+ 							a->touch[3] = l;
+ 						}
+ 					}
++				}
+ 			}
+ 	}
+ 	for (g = 0; g < a->guts; g++)
+ 		for (k = 0; k < K; k++) {
+ 			/* As much flesh as before: drawn out it is thin. */
+ 			const int m = k ? k : 1, n = k < K - 1 ? k + 1 : k;
+-			const float is = hypotf(a->knot[g][n][0] - a->knot[g][m - 1][0], a->knot[g][n][1] - a->knot[g][m - 1][1]);
++			const float is = asc_far(a->knot[g][n][0] - a->knot[g][m - 1][0], a->knot[g][n][1] - a->knot[g][m - 1][1]);
+ 			const float was = len[g][m] + (n > m ? len[g][n] : 0), full = was < 6 ? 1 : asc_clamp(sqrtf(was / (is + 1)), 0.60f, 1.5f);
+-			a->fat[g][k] += (full - a->fat[g][k]) * fminf(1, 15 * dt);
++			a->fat[g][k] += (full - a->fat[g][k]) * asc_min(1, 15 * dt);
+ 			for (i = 0; i < 3; i++)
+ 				a->pace[g][k][i] = asc_clamp((a->knot[g][k][i] - old[g][k][i]) / dt, -9000, 9000);
+ 		}
+@@ -2027,7 +2180,7 @@
+ asc_stir(Ascii *a, const AscHand *h, double gone, double seconds)
+ {
+ 	enum { W = ASC_SKIN_W, H = ASC_SKIN_H };
+-	const float dx = (float)a->out[0] / (W - 1), dy = (float)a->out[1] / (H - 1), wide = 0.075f * hypotf((float)a->out[0], (float)a->out[1]);
++	const float dx = (float)a->out[0] / (W - 1), dy = (float)a->out[1] / (H - 1), wide = 0.075f * asc_far((float)a->out[0], (float)a->out[1]);
+ 	const int steps = (int)ceil(fmin(seconds, 0.05) * 120);
+ 	const float dt = steps ? (float)(fmin(seconds, 0.05) / steps) : 0, held = asc_held(gone);
+ 	float along[W][2], down[H][2], most = 0, off = 0, out[ASC_GUTS] = {0};
+@@ -2076,7 +2229,7 @@
+ 	}
+ 	for (y = 1; y < H - 1; y++)
+ 		for (x = 1; x < W - 1; x++)
+-			most = fmaxf(most, fmaxf(fabsf(a->drawn[y][x][0]), fabsf(a->drawn[y][x][1])));
++			most = asc_max(most, asc_max(fabsf(a->drawn[y][x][0]), fabsf(a->drawn[y][x][1])));
+ 	if (steps) {
+ 		a->live[0] = a->live[1] = 1e9f;
+ 		a->live[2] = a->live[3] = -1e9f;
+@@ -2086,23 +2239,23 @@
+ 		if (a->gut[g].does == AscEats) {
+ 			asc_lips(a, g, (float)gone, mouth, lip);
+ 			asc_place(a, mouth + 2, asc_smooth(0.10f, 0.42f, (float)gone), (float)gone, h->now, lip);
+-			off = fmaxf(off, fmaxf(fabsf(mouth[0] - lip[0]), fabsf(mouth[1] - lip[1])));
++			off = asc_max(off, asc_max(fabsf(mouth[0] - lip[0]), fabsf(mouth[1] - lip[1])));
+ 		}
+ 		/* As long as it is, not as it is meant to be. */
+ 		for (k = 1, out[g] = 0; k < ASC_ROPE; k++)
+-			out[g] += hypotf(a->knot[g][k][0] - a->knot[g][k - 1][0], a->knot[g][k][1] - a->knot[g][k - 1][1]);
++			out[g] += asc_far(a->knot[g][k][0] - a->knot[g][k - 1][0], a->knot[g][k][1] - a->knot[g][k - 1][1]);
+ 		if (out[g] < a->gut[g].r * 0.5f)
+ 			continue;
+ 		for (k = 0; k < ASC_ROPE; k++)
+ 			for (i = 0; i < 2; i++) {
+-				a->live[i] = fminf(a->live[i], a->knot[g][k][i] - a->gut[g].r * 5.5f);
+-				a->live[i + 2] = fmaxf(a->live[i + 2], a->knot[g][k][i] + a->gut[g].r * 5.5f);
++				a->live[i] = asc_min(a->live[i], a->knot[g][k][i] - a->gut[g].r * 5.5f);
++				a->live[i + 2] = asc_max(a->live[i + 2], a->knot[g][k][i] + a->gut[g].r * 5.5f);
+ 			}
+ 	}
+ 	for (k = 0; k < ASC_DROPS && steps; k++)
+ 		for (i = 0; i < 2 && a->drop[k].kind >= 0; i++) {
+-			a->live[i] = fminf(a->live[i], a->drop[k].at[i] - 60);
+-			a->live[i + 2] = fmaxf(a->live[i + 2], a->drop[k].at[i] + 60);
++			a->live[i] = asc_min(a->live[i], a->drop[k].at[i] - 60);
++			a->live[i + 2] = asc_max(a->live[i + 2], a->drop[k].at[i] + 60);
+ 		}
+ 	a->strays = held * most + off * asc_smooth(0.10f, 0.26f, (float)gone);
+ }
+@@ -2120,7 +2273,7 @@
+ 	for (i = 0; i < 4; i++) {
+ 		const float moves = now[i % 2] + seen[i] * now[2], stays = (float)a->on[i % 2] + seen[i];
+ 		box[i] = gone <= 0 ? now[i % 2] + (i < 2 ? 0 : (float)(i == 2 ? a->width : a->height)) * now[2]
+-				: i < 2 ? fminf(fminf(moves, stays) - aside, a->live[i]) : fmaxf(fmaxf(moves, stays) + aside, a->live[i]);
++				: i < 2 ? asc_min(asc_min(moves, stays) - aside, a->live[i]) : asc_max(asc_max(moves, stays) + aside, a->live[i]);
+ 	}
+ }
+ 
+@@ -2147,7 +2300,7 @@
+ 	static const float wet[ASC_KINDS][3] = {{1, 0.80f, 0.74f}, {1, 0.93f, 0.86f}, {0.98f, 0.96f, 0.66f}, {0.93f, 0.68f, 0.78f}};
+ 	static const float theme[ASC_KINDS] = {0.34f, 0.18f, 0.12f, 0.20f};
+ 	/* A theme without a colour leaves the meat as red as it is. */
+-	const float most = fmaxf(0.01f, fmaxf(red[0], fmaxf(red[1], red[2]))), hue = 1 - fminf(red[0], fminf(red[1], red[2])) / most;
++	const float most = asc_max(0.01f, asc_max(red[0], asc_max(red[1], red[2]))), hue = 1 - asc_min(red[0], asc_min(red[1], red[2])) / most;
+ 	int kind, shade, i;
+ 
+ 	for (kind = 0; kind < ASC_KINDS; kind++) {
+@@ -2155,14 +2308,14 @@
+ 		for (i = 0; i < 3; i++)
+ 			own[i] = meat[kind][i] + (red[i] - meat[kind][i]) * theme[kind] * hue;
+ 		/* Always darker than what it lies on. */
+-		even = powf(fminf(1, (kind == 1 ? 0.58f : 0.44f) * asc_shine(ground) / fmaxf(asc_shine(own), 0.001f)), 1 / 2.2f);
++		even = powf(asc_min(1, (kind == 1 ? 0.58f : 0.44f) * asc_shine(ground) / asc_max(asc_shine(own), 0.001f)), 1 / 2.2f);
+ 		for (shade = 0; shade < ASC_SHADES; shade++) {
+-			const float v = (float)shade / (ASC_SHADES - 1), lit = powf(fminf(1, v / 0.62f), 1.25f), high = fmaxf(0, (v - 0.62f) / 0.38f);
++			const float v = (float)shade / (ASC_SHADES - 1), lit = powf(asc_min(1, v / 0.62f), 1.25f), high = asc_max(0, (v - 0.62f) / 0.38f);
+ 			for (i = 0; i < 4; i++) {
+ 				const int c = i < 3 ? i : 0;
+ 				const float body = own[c] * even, dark = body * 0.10f, under = dark + (body * 0.60f - dark) * lit;
+ 				const float ink = dark * 2.4f + (body * 1.12f - dark * 2.4f) * lit;
+-				dye[0][kind * ASC_SHADES + shade][i] = i < 3 ? asc_byte(ink + (wet[kind][c] - ink) * fminf(1, high * 0.92f + 0.08f * lit)) : 255;
++				dye[0][kind * ASC_SHADES + shade][i] = i < 3 ? asc_byte(ink + (wet[kind][c] - ink) * asc_min(1, high * 0.92f + 0.08f * lit)) : 255;
+ 				dye[1][kind * ASC_SHADES + shade][i] = i < 3 ? asc_byte(under + (body - under) * high * 0.75f) : 255;
+ 			}
+ 		}
+@@ -2180,12 +2333,12 @@
+ 	float blood[3], most, spread, warm, drained, one;
+ 	int kind, shade, i;
+ 
+-	spread = fmaxf(red[0], fmaxf(red[1], red[2])) - fminf(red[0], fminf(red[1], red[2]));
++	spread = asc_max(red[0], asc_max(red[1], red[2])) - asc_min(red[0], asc_min(red[1], red[2]));
+ 	for (i = 0; i < 3; i++)
+ 		blood[i] = spread < 0.01f ? 0.64f : red[i];
+-	most = fmaxf(0.01f, fmaxf(blood[0], fmaxf(blood[1], blood[2])));
+-	warm = asc_clamp((blood[0] - fmaxf(blood[1], blood[2])) / most * 1.6f, 0, 1);
+-	drained = 1 - fminf(1, spread / most * 2);
++	most = asc_max(0.01f, asc_max(blood[0], asc_max(blood[1], blood[2])));
++	warm = asc_clamp((blood[0] - asc_max(blood[1], blood[2])) / most * 1.6f, 0, 1);
++	drained = 1 - asc_min(1, spread / most * 2);
+ 	one = ground[0] + ground[1] + ground[2] > 0 ? 0.75f : 0;
+ 	a->day = asc_shine(ground) > 0.18f;
+ 	if (a->day)
+@@ -2194,12 +2347,12 @@
+ 		float body[3], gleam[3], own[3], even;
+ 		for (i = 0; i < 3; i++)
+ 			own[i] = kind == 3 ? raw[i] + (meat[3][i] - raw[i]) * warm : meat[kind][i];
+-		even = powf(asc_shine(own) / fmaxf(asc_shine(blood), 0.001f), 1 / 2.2f) * (1 + pales[kind] * fmaxf(0.5f * (1 - warm), drained));
++		even = powf(asc_shine(own) / asc_max(asc_shine(blood), 0.001f), 1 / 2.2f) * (1 + pales[kind] * asc_max(0.5f * (1 - warm), drained));
+ 		for (i = 0; i < 3; i++) {
+ 			const float share = theme[kind] + (1 - theme[kind]) * one;
+ 			const float words = asc_shine(pale) > asc_shine(ground) ? pale[i] : blood[i] + (1 - blood[i]) * 0.82f;
+ 			const float rose = words + (blood[i] - words) / 3;
+-			body[i] = own[i] + (fminf(1, blood[i] * even) - own[i]) * share;
++			body[i] = own[i] + (asc_min(1, blood[i] * even) - own[i]) * share;
+ 			gleam[i] = wet[kind][i] + (rose - wet[kind][i]) * 0.60f;
+ 			gleam[i] += (blood[i] - gleam[i]) * one * 0.6f;
+ 		}
+@@ -2278,7 +2431,7 @@
+ 			memcpy(row[k + 1], a->knot[g][k], sizeof(a->knot[g][k]));
+ 			row[k + 1][3] = a->fat[g][k];
+ 			if (k)
+-				row[ASC_ROPE + 2][0] += hypotf(row[k + 1][0] - row[k][0], row[k + 1][1] - row[k][1]);
++				row[ASC_ROPE + 2][0] += asc_far(row[k + 1][0] - row[k][0], row[k + 1][1] - row[k][1]);
+ 		}
+ 		for (i = 0; i < 4; i++) {
+ 			row[0][i] = 2 * row[1][i] - row[2][i];
+@@ -2287,7 +2440,7 @@
+ 	}
+ 	for (i = 0; i < ASC_DROPS; i++) {
+ 		const AscDrop *d = &a->drop[i];
+-		const float fast = hypotf(d->speed[0], d->speed[1]) + 1, tail = fminf(fast * 0.02f, d->r * 2.4f) / fast;
++		const float fast = asc_far(d->speed[0], d->speed[1]) + 1, tail = asc_min(fast * 0.02f, d->r * 2.4f) / fast;
+ 		int hangs = 0;
+ 		if (d->kind < 0 || wet <= 0)
+ 			continue;
+@@ -2298,7 +2451,7 @@
+ 				continue;
+ 			to[0][0] = p ? p[0] : d->at[0] - d->speed[0] * tail;
+ 			to[0][1] = p ? p[1] : d->at[1] - d->speed[1] * tail;
+-			to[0][2] = p && d->gut[1] >= 0 ? 0.30f * hypotf(p[0] - d->at[0], p[1] - d->at[1]) : 0;
++			to[0][2] = p && d->gut[1] >= 0 ? 0.30f * asc_far(p[0] - d->at[0], p[1] - d->at[1]) : 0;
+ 			to[0][3] = (p ? p[2] + a->gut[d->gut[k]].r : d->z) + 4;
+ 			to[1][0] = d->at[0];
+ 			to[1][1] = d->at[1];

@@ -1,0 +1,217 @@
+Subject: [PATCH] xwayland: keep X picking right for menus, drags and edges
+
+Patch 0035 aligned, in X, only the managed windows overlapping the window
+that takes the pointer. Three gaps remained in that one mechanism:
+
+- Override-redirect menus and tooltips stayed where their client put them,
+  at an offset from their owner's old X position, so another app's tooltip
+  could take a click. A window now moves with its override-redirect windows.
+- With a button held nothing was aligned, so an X drag source found its
+  drop target in stale X positions. While a held button keeps the pointer
+  on an X window, the windows at its root point and the one drawn under
+  the cursor take their canvas offset from it, and that one is raised.
+- A motion fit moved the whole window onto the X screen. Xwayland reads
+  input before the X requests sent with it, so the point stayed where the
+  clamp put it and a click after that motion landed displaced. The window
+  now moves only as far as the clamp puts the point, which is exact in
+  either order, also while a button is held.
+
+diff --git a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -695,6 +695,7 @@ static void maprequestx11(struct wl_listener *listener, void *data);
+ static void mapoverride(Client *c);
+ static void setgeometryx11(struct wl_listener *listener, void *data);
+ static void sethints(struct wl_listener *listener, void *data);
++static void x11pointer(Client *c, Client *over, double sx, double sy, int crossing, int refresh);
+ static void xwaylandready(struct wl_listener *listener, void *data);
+ static struct wl_listener new_xwayland_surface = {.notify = createnotifyx11};
+ static struct wl_listener xwayland_ready = {.notify = xwaylandready};
+@@ -3643,11 +3644,17 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 			&& surface != seat->pointer_state.focused_surface
+ 			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
+ 		double ox, oy, kx, ky;
++		Client *over = c;
+ 		c = w;
+ 		surface = seat->pointer_state.focused_surface;
+ 		if (surface_map(surface, &ox, &oy, &kx, &ky)) {
+ 			sx = (cursor->x - ox) * kx;
+ 			sy = (cursor->y - oy) * ky;
++#ifdef XWAYLAND
++			/* An X drag source finds its drop target at the root point. */
++			if (c && client_is_x11(c) && !client_is_unmanaged(c) && surface == client_surface(c))
++				x11pointer(c, over, sx, sy, 0, 0);
++#endif
+ 		} else if (l) {
+ 			sx = cursor->x - l->scene->node.x;
+ 			sy = cursor->y - l->scene->node.y;
+@@ -3793,21 +3800,72 @@ outputmgrtest(struct wl_listener *listener, void *data)
+ }
+ 
+ #ifdef XWAYLAND
+-/* Rootless Xwayland adds the surface-local position to the window's X origin, clamps that
+- * root point to the X screen and hands the event to the X window found there by X stacking.
+- * Lilith leaves X origins where they were last configured (D21) and wlroots stacks X windows by
+- * scene position, so a window drawn elsewhere could own that point: Steam's clicks went to
+- * RustCord. Before a managed X window takes the pointer, keep its root point on the X screen,
+- * give each X window overlapping it in X its canvas offset from it, and raise it. A fullscreen
+- * window spans its output, so the windows it overlaps leave the X screen instead. Xwayland
+- * re-picks under the sprite whenever windows move or restack. On entry this window moves only
+- * as far as the clamp puts the point, correct whichever socket Xwayland reads first. */
++/* Each X client places its override-redirect windows (menus, tooltips) at offsets from its own
++ * X position, and Lilith draws them at those offsets from it (positionx11). They are the scene
++ * trees in the owner's content other than its surface. */
++#define x11each_owned(w, o, n) \
++	wl_list_for_each(n, &(w)->content->children, link) \
++		if ((o = n->data) && o != (w) && o->owner == (w))
++
++static int
++x11covers(Client *w, const struct wlr_box *box)
++{
++	struct wlr_xwayland_surface *xs = w->surface.xwayland;
++	struct wlr_box b = {xs->x, xs->y, xs->width, xs->height};
++	struct wlr_scene_node *n;
++	Client *o;
++
++	if (wlr_box_intersection(&b, &b, box))
++		return 1;
++	x11each_owned(w, o, n) {
++		xs = o->surface.xwayland;
++		b = (struct wlr_box){xs->x, xs->y, xs->width, xs->height};
++		if (wlr_box_intersection(&b, &b, box))
++			return 1;
++	}
++	return 0;
++}
++
++/* Move a managed X window and its override-redirect windows by the same amount. */
+ static void
+-x11pointer(Client *c, double sx, double sy, int crossing, int refresh)
++x11move(Client *w, int dx, int dy)
++{
++	struct wlr_xwayland_surface *xs = w->surface.xwayland;
++	struct wlr_scene_node *n;
++	Client *o;
++
++	dx = MAX(INT16_MIN, MIN(xs->x + dx, INT16_MAX - xs->width)) - xs->x;
++	dy = MAX(INT16_MIN, MIN(xs->y + dy, INT16_MAX - xs->height)) - xs->y;
++	if (!dx && !dy)
++		return;
++	wlr_xwayland_surface_configure(xs, xs->x + dx, xs->y + dy, xs->width, xs->height);
++	x11each_owned(w, o, n) {
++		xs = o->surface.xwayland;
++		/* The scene keeps its offset from the owner, and so does X. */
++		o->geom.x = MAX(INT16_MIN, MIN(xs->x + dx, INT16_MAX - xs->width));
++		o->geom.y = MAX(INT16_MIN, MIN(xs->y + dy, INT16_MAX - xs->height));
++		wlr_xwayland_surface_configure(xs, o->geom.x, o->geom.y, xs->width, xs->height);
++	}
++}
++
++/* Rootless Xwayland adds the surface-local position to the X origin of the window with the
++ * pointer, clamps that root point to the X screen and hands the event to the X window found
++ * there by X stacking; X clients also find drop targets there (XDND). Lilith leaves X origins
++ * where they were last configured (D21) and wlroots stacks X windows by scene position, so a
++ * window drawn elsewhere could own that point: Steam's clicks went to RustCord. Here c has the
++ * pointer and over is the client drawn under the cursor, which differs only while a button held
++ * on c keeps the pointer there. Keep the root point on the X screen, give each X window that
++ * could own it its canvas offset from c, together with its override-redirect windows, and raise
++ * the window drawn there. A fullscreen c spans its output, so the windows it overlaps leave the
++ * X screen instead. Xwayland re-picks under the sprite whenever windows move or restack.
++ * Xwayland reads input before the X requests sent with it, so c moves only as far as the clamp
++ * puts the point: any other move would leave the point displaced until the next motion. */
++static void
++x11pointer(Client *c, Client *over, double sx, double sy, int crossing, int refresh)
+ {
+ 	struct wlr_xwayland_surface *xs = c->surface.xwayland, *ws;
+-	struct wlr_box root, box, wbox;
+-	int lx = (int)sx, ly = (int)sy, px, py, x, y, dx, dy, moved = 0;
++	struct wlr_box root, box;
++	int px = xs->x + (int)sx, py = xs->y + (int)sy, dx, dy, x, y, moved = 0;
+ 	Client *w;
+ 
+ 	/* Xwayland's screen spans from 0 to the far edge of the outputs. */
+@@ -3816,52 +3874,41 @@ x11pointer(Client *c, double sx, double sy, int crossing, int refresh)
+ 		return;
+ 	root.width += root.x;
+ 	root.height += root.y;
+-	px = xs->x + lx;
+-	py = xs->y + ly;
+-	if (!c->isfullscreen && lx >= 0 && ly >= 0 && lx < xs->width && ly < xs->height
+-			&& !seat->pointer_state.button_count
+-			&& (px < 0 || py < 0 || px >= root.width || py >= root.height)) {
+-		x = MAX(0, MIN(px, root.width - 1)) - lx;
+-		y = MAX(0, MIN(py, root.height - 1)) - ly;
+-		/* Later motion is physical and corrects the point, so fit the whole window
+-		 * once rather than move it at every step. */
+-		if (!crossing && !refresh) {
+-			x = xs->width <= root.width ? MAX(0, MIN(xs->x, root.width - xs->width))
+-					: MAX(root.width - xs->width, MIN(root.width / 2 - lx, 0));
+-			y = xs->height <= root.height ? MAX(0, MIN(xs->y, root.height - xs->height))
+-					: MAX(root.height - xs->height, MIN(root.height / 2 - ly, 0));
+-		}
+-		wlr_xwayland_surface_configure(xs, x, y, xs->width, xs->height);
++	x = MAX(0, MIN(px, root.width - 1)) - px;
++	y = MAX(0, MIN(py, root.height - 1)) - py;
++	if ((x || y) && !c->isfullscreen) {
++		x11move(c, x, y);
++		px += x;
++		py += y;
+ 		moved = 1;
+ 	}
+-	if (!crossing && !refresh && !moved)
+-		return;
++	if (over && client_is_unmanaged(over))
++		over = over->owner;
++	if (over == c) {
++		if (!crossing && !refresh && !moved)
++			return;
++		box = (struct wlr_box){xs->x, xs->y, xs->width, xs->height};
++	} else {
++		box = (struct wlr_box){px, py, 1, 1};
++	}
+ 
+-	box = (struct wlr_box){xs->x, xs->y, xs->width, xs->height};
+ 	dx = xs->x - (c->geom.x + (int)c->bw);
+ 	dy = xs->y - (c->geom.y + (int)c->bw);
+ 	wl_list_for_each(w, &clients, link) {
+ 		if (w == c || !client_is_x11(w) || client_is_unmanaged(w) || w->isfullscreen
+-				|| !client_surface(w) || !client_surface(w)->mapped || !w->scene->node.enabled)
++				|| !client_surface(w) || !client_surface(w)->mapped || !w->scene->node.enabled
++				|| (w != over && !x11covers(w, &box)))
+ 			continue;
+ 		ws = w->surface.xwayland;
+-		wbox = (struct wlr_box){ws->x, ws->y, ws->width, ws->height};
+-		if (!wlr_box_intersection(&wbox, &box, &wbox))
+-			continue;
+-		if (c->isfullscreen) {
+-			x = root.width;
+-			y = ws->y;
+-		} else {
+-			x = MAX(INT16_MIN, MIN(w->geom.x + (int)w->bw + dx, INT16_MAX - ws->width));
+-			y = MAX(INT16_MIN, MIN(w->geom.y + (int)w->bw + dy, INT16_MAX - ws->height));
+-		}
+-		if (x != ws->x || y != ws->y)
+-			wlr_xwayland_surface_configure(ws, x, y, ws->width, ws->height);
++		x = c->isfullscreen ? root.width : w->geom.x + (int)w->bw + dx;
++		y = c->isfullscreen ? ws->y : w->geom.y + (int)w->bw + dy;
++		x11move(w, x - ws->x, y - ws->y);
+ 	}
+ 	/* wlroots orders only the X windows inside one scene update. It returns at once
+ 	 * when this window is already on top. */
+-	if (!c->isfullscreen && !wl_list_empty(&xs->stack_link))
+-		wlr_xwayland_surface_restack(xs, NULL, XCB_STACK_MODE_ABOVE);
++	if (over && client_is_x11(over) && !client_is_unmanaged(over) && !over->isfullscreen
++			&& !wl_list_empty(&over->surface.xwayland->stack_link))
++		wlr_xwayland_surface_restack(over->surface.xwayland, NULL, XCB_STACK_MODE_ABOVE);
+ }
+ #endif
+ 
+@@ -3881,7 +3928,7 @@ pointerfocus(Client *c, struct wlr_surface *surface, double sx, double sy,
+ 	}
+ #ifdef XWAYLAND
+ 	if (c && client_is_x11(c) && !client_is_unmanaged(c) && surface == client_surface(c))
+-		x11pointer(c, sx, sy, surface != seat->pointer_state.focused_surface, !time);
++		x11pointer(c, c, sx, sy, surface != seat->pointer_state.focused_surface, !time);
+ #endif
+ 
+ 	if (!time) {

@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 21:43:23 -0400
+Subject: [PATCH] Composite buffers from another GPU instead of scanning them
+ out
+
+An NVIDIA game rendered through PRIME hands Lilith a linear dmabuf that
+nvidia-drm exported; scanned out directly by the Intel display engine it
+juddered whenever the camera moved. Such buffers are now composited by
+the display GPU, as Hyprland and Plasma do, while the display GPU's own
+buffers keep direct scan-out (and async flips). The verdict is cached per
+dmabuf inode and applied with the public per-output render lock.
+
+`scanout native|on|off` sets the policy at runtime for comparisons;
+`debug` shows foreign=, exporter= and scanout= per output.
+---
+ src/ipc.h    |  23 +++++++++-
+ src/lilith.c | 117 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 138 insertions(+), 2 deletions(-)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index 0142ac2..33cf440 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -423,10 +423,13 @@ ipc_debug(IpcBuf *b)
+ 	}
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
+-				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d tearing=%d\n",
++				"commit_seq=%" PRIu32 " commit_failures=%lu direct_scanout=%d tearing=%d "
++				"foreign=%d exporter=%s scanout=%s\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
+-				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout, m->tearing);
++				m->wlr_output->commit_seq, m->commit_failures, m->direct_scanout, m->tearing,
++				m->foreign, m->exporter[0] ? m->exporter : "-",
++				scanout_policy == ScanoutAll ? "on" : scanout_policy == ScanoutOff ? "off" : "native");
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+@@ -629,6 +632,22 @@ ipc_handle(IpcClient *cl, char *line)
+ 			ipc_dpms(-1);
+ 		else
+ 			reply = "err on|off|toggle\n";
++	} else if (!strcmp(line, "scanout")) {
++		/* native: own-GPU buffers only (default); on: any buffer; off: always composite. */
++		if (!strcmp(arg, "native"))
++			scanout_policy = ScanoutNative;
++		else if (!strcmp(arg, "on"))
++			scanout_policy = ScanoutAll;
++		else if (!strcmp(arg, "off"))
++			scanout_policy = ScanoutOff;
++		else
++			reply = "err native|on|off\n";
++		if (strncmp(reply, "err", 3)) {
++			Monitor *m;
++
++			wl_list_for_each(m, &mons, link)
++				wlr_output_schedule_frame(m->wlr_output);
++		}
+ 	} else if (!strcmp(line, "animations")) {
+ #ifdef LILITH_RUNTIME_ANIMATIONS
+ 		if (!strcmp(arg, "on"))
+diff --git a/src/lilith.c b/src/lilith.c
+index b42b9b8..6ac23a6 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -6,6 +6,7 @@
+ #include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -14,6 +15,7 @@
+ #include <wlr/backend/libinput.h>
+ #include <wlr/render/allocator.h>
+ #include <wlr/render/swapchain.h>
++#include <wlr/types/wlr_buffer.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_alpha_modifier_v1.h>
+ #include <wlr/types/wlr_compositor.h>
+@@ -243,6 +245,9 @@ struct Monitor {
+ 	bool retrying, retry_gamma, direct_scanout;
+ 	int retries; /* retries spent on the frame being submitted */
+ 	int tear_backoff; /* frames to wait before probing async flips again */
++	char exporter[32]; /* dmabuf exporter of our own buffers on this output, e.g. "i915" */
++	bool foreign; /* last frame had a full-output buffer from another GPU */
++	bool scanout_locked; /* we hold a wlr_output_lock_attach_render on it */
+ 	bool async_hint, tearing;
+ 	unsigned long commit_failures;
+ 	struct wl_listener destroy;
+@@ -737,6 +742,10 @@ camera_get(Monitor *m)
+ 	};
+ }
+ 
++/* Direct scan-out policy (rendermon), also set over IPC. */
++enum { ScanoutNative, ScanoutAll, ScanoutOff };
++static int scanout_policy = ScanoutNative;
++
+ #include "ipc.h"
+ 
+ void
+@@ -3674,6 +3683,101 @@ retryframe(void *data)
+ 	return 0;
+ }
+ 
++/* Direct scan-out of a buffer that another GPU exported (PRIME: an NVIDIA game on an Intel
++ * display) showed stale frames: the camera shook whenever the mouse moved it. Such buffers are
++ * composited by the display GPU, as Hyprland and Plasma do; its own buffers still go straight
++ * to the plane. `lilithctl scanout on|off|native` overrides this, for comparisons. */
++/* The driver that exported a dmabuf, from the kernel's fdinfo ("i915"; "drm" for nvidia-drm). */
++static int
++dmabuf_exporter(int fd, char *name, size_t len)
++{
++	char path[64], line[128], *v;
++	FILE *f;
++	int found = 0;
++
++	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
++	if (!(f = fopen(path, "re")))
++		return 0;
++	while (!found && fgets(line, sizeof(line), f)) {
++		if (strncmp(line, "exp_name:", 9))
++			continue;
++		for (v = line + 9; *v == ' ' || *v == '\t'; v++);
++		v[strcspn(v, "\n")] = '\0';
++		/* Exporter names are short ("i915", "drm", "amdgpu"); a longer one is not ours. */
++		if (strlen(v) < len) {
++			memcpy(name, v, strlen(v) + 1);
++			found = *name != '\0';
++		}
++	}
++	fclose(f);
++	return found;
++}
++
++static int
++output_exporter(Monitor *m)
++{
++	struct wlr_swapchain *sc = m->wlr_output->swapchain;
++	struct wlr_dmabuf_attributes attr;
++	size_t i;
++
++	if (m->exporter[0])
++		return 1;
++	for (i = 0; sc && i < WLR_SWAPCHAIN_CAP; i++)
++		if (sc->slots[i].buffer && wlr_buffer_get_dmabuf(sc->slots[i].buffer, &attr)
++				&& dmabuf_exporter(attr.fd[0], m->exporter, sizeof(m->exporter)))
++			return 1;
++	return 0;
++}
++
++struct ForeignScan {
++	Monitor *m;
++	bool foreign;
++};
++
++static void
++foreign_buffer_iter(struct wlr_scene_buffer *sb, int sx, int sy, void *data)
++{
++	/* A game swaps between a few buffers: remember their verdict by dmabuf inode, which,
++	 * unlike a pointer or an fd number, is not reused while the buffer lives. */
++	static struct { ino_t ino; bool foreign; } cache[8];
++	static unsigned int next;
++	struct ForeignScan *fs = data;
++	struct wlr_client_buffer *cb;
++	struct wlr_dmabuf_attributes attr;
++	struct wlr_buffer *buf;
++	struct stat st;
++	char name[32];
++	int w, h;
++	unsigned int i;
++
++	if (fs->foreign || !(buf = sb->buffer))
++		return;
++	w = sb->dst_width > 0 ? sb->dst_width : buf->width;
++	h = sb->dst_height > 0 ? sb->dst_height : buf->height;
++	/* Only a buffer covering the whole output can be scanned out on its own. */
++	if (sx > fs->m->m.x || sy > fs->m->m.y
++			|| sx + w < fs->m->m.x + fs->m->m.width || sy + h < fs->m->m.y + fs->m->m.height)
++		return;
++	if (!wlr_buffer_get_dmabuf(buf, &attr)
++			&& (!(cb = wlr_client_buffer_get(buf)) || !cb->source
++				|| !wlr_buffer_get_dmabuf(cb->source, &attr)))
++		return;
++	if (fstat(attr.fd[0], &st) < 0)
++		return;
++	for (i = 0; i < LENGTH(cache); i++) {
++		if (cache[i].ino == st.st_ino) {
++			fs->foreign = cache[i].foreign;
++			return;
++		}
++	}
++	if (!output_exporter(fs->m) || !dmabuf_exporter(attr.fd[0], name, sizeof(name)))
++		return;
++	fs->foreign = strcmp(name, fs->m->exporter) != 0;
++	i = next++ % LENGTH(cache);
++	cache[i].ino = st.st_ino;
++	cache[i].foreign = fs->foreign;
++}
++
+ void
+ rendermon(struct wl_listener *listener, void *data)
+ {
+@@ -3718,6 +3822,19 @@ rendermon(struct wl_listener *listener, void *data)
+ 		zoom_apply(m);
+ 
+ 	m->async_hint = false;
++	{
++		struct ForeignScan fs = {.m = m, .foreign = false};
++		bool lock;
++
++		if (scanout_policy == ScanoutNative)
++			wlr_scene_node_for_each_buffer(&scene->tree.node, foreign_buffer_iter, &fs);
++		m->foreign = fs.foreign;
++		lock = scanout_policy == ScanoutOff || fs.foreign;
++		if (lock != m->scanout_locked) {
++			wlr_output_lock_attach_render(m->wlr_output, lock);
++			m->scanout_locked = lock;
++		}
++	}
+ 	if (!wlr_scene_output_build_state(m->scene_output, &pending, NULL))
+ 		goto skip;
+ 	/* Building consumes a gamma change even if KMS rejects the frame. */
+-- 
+2.56.1
+

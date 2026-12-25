@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:00:00 -0400
+Subject: [PATCH] canvas: keep a scaled window's projection across its commits
+
+Needs wlroots patch 0003. A commit no longer sends the window through its native size, so only what the client changed is painted again at any zoom.
+---
+diff --git a/node b/node
+new file mode 100644
+index 0000000..50ae9d7
+--- /dev/null
++++ b/node
+@@ -0,0 +1,9 @@
++src/window_glitch.h:125:		n->ink->node.data = &closeanims;
++src/window_glitch.h:475:	a->tree->node.data = a;
++src/window_glitch.h:513:	CloseAnim *a = c->open_tree ? c->open_tree->node.data : NULL;
++src/window_glitch.h:535:	CloseAnim *a = c->open_tree ? c->open_tree->node.data : NULL;
++src/lilith.c:2091:	CanvasBuffer *b = ss->buffer->node.data;
++src/lilith.c:2100:	CanvasBuffer *b = buf->node.data;
++src/lilith.c:3747:		c->inner_border[i]->node.data = c;
++src/lilith.c:3751:		c->outer_border[i]->node.data = c;
++src/lilith.c:5919:			CloseAnim *a = node->parent->node.data;
+diff --git a/src/lilith.c b/src/lilith.c
+index f4c2841..a7cb9d3 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2026,6 +2026,7 @@ typedef struct {
+ 	Client *client;
+ 	struct wlr_scene_buffer *buffer;
+ 	struct wlr_box src, dst;
++	int x, y; /* where dst puts the node in its tree */
+ 	struct wl_listener commit, destroy;
+ } CanvasBuffer;
+ 
+@@ -2081,6 +2082,18 @@ canvas_buffer_destroy(struct wl_listener *listener, void *data)
+ 	queue_pointer_refresh();
+ }
+ 
++/* wlroots places a surface at its native box on every commit. While that box is
++ * the one last projected, keep the projection: going back and forth would damage
++ * the whole window. Anything else is repaired by canvas_buffer_commit. */
++static void
++canvas_buffer_project(struct wlr_scene_surface *ss, struct wlr_box *box)
++{
++	CanvasBuffer *b = ss->buffer->node.data;
++
++	if (b && !wlr_box_empty(&b->src) && wlr_box_equal(box, &b->src))
++		*box = (struct wlr_box){b->x, b->y, b->dst.width, b->dst.height};
++}
++
+ static bool
+ canvas_accepts_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
+ {
+@@ -2146,6 +2159,7 @@ project_tree(Client *c, struct wlr_scene_tree *tree, int x, int y,
+ 			b = node->data = ecalloc(1, sizeof(*b));
+ 			b->buffer = buf;
+ 			buf->point_accepts_input = canvas_accepts_input;
++			ss->project = canvas_buffer_project;
+ 			LISTEN(&ss->surface->events.commit, &b->commit, canvas_buffer_commit);
+ 			LISTEN(&node->events.destroy, &b->destroy, canvas_buffer_destroy);
+ 		}
+@@ -2170,7 +2184,9 @@ project_tree(Client *c, struct wlr_scene_tree *tree, int x, int y,
+ 			queue_pointer_refresh();
+ 		b->src = src;
+ 		b->dst = dst;
+-		wlr_scene_node_set_position(node, dst.x - x, dst.y - y);
++		b->x = dst.x - x;
++		b->y = dst.y - y;
++		wlr_scene_node_set_position(node, b->x, b->y);
+ 		wlr_scene_buffer_set_dest_size(buf, dst.width, dst.height);
+ 		wlr_scene_buffer_set_filter_mode(buf, zoomnearest && !c->isfullscreen
+ 				? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);

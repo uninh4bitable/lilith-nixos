@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 17:40:21 -0400
+Subject: [PATCH 20/21] input: confine and warp windowed clients where the
+ camera draws them
+
+Pointer confinement compared the cursor with the client's canvas geometry and
+cursorwarptohint warped to it, while a window under a zoomed or panning camera
+is drawn elsewhere and scaled. At zoom 0.6 a confined window let the cursor
+reach 1359,812 with the window drawn at 718..1203 x 341..706. Both now map
+through the drawn position and scale (the zoomed CurPressed mapping); a
+fullscreen client stays 1:1 at the monitor origin.
+---
+ src/lilith.c | 40 ++++++++++++++++++++++++++++++++++------
+ 1 file changed, 34 insertions(+), 6 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 988d33c..c32cb20 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -1808,16 +1808,40 @@ cursorframe(struct wl_listener *listener, void *data)
+ 	wlr_seat_pointer_notify_frame(seat);
+ }
+ 
++/* Where a client's surface is drawn: its top-left in layout coordinates and the surface units per
++ * layout pixel. Windows follow the canvas camera (as in the zoomed CurPressed mapping in
++ * motionnotify); a fullscreen client is always 1:1 at the monitor origin. */
++static void
++client_surface_map(Client *c, double *ox, double *oy, double *kx, double *ky)
++{
++	*ox = c->geom.x + c->bw;
++	*oy = c->geom.y + c->bw;
++	*kx = *ky = 1.0;
++	if (!c->isfullscreen && c->mon && (fabs(c->mon->zoom_scale - 1.0) >= 1e-9 || c->mon->pan_anim)) {
++		double s = c->mon->zoom_scale;
++		int bw_s = MAX(1, (int)llround((double)c->bw * s));
++		int inner_w = MAX(1, (int)llround((double)c->geom.width * s) - 2 * bw_s);
++		int inner_h = MAX(1, (int)llround((double)c->geom.height * s) - 2 * bw_s);
++
++		*ox = c->scene->node.x + bw_s;
++		*oy = c->scene->node.y + bw_s;
++		*kx = (double)MAX(1, c->geom.width - 2 * c->bw) / inner_w;
++		*ky = (double)MAX(1, c->geom.height - 2 * c->bw) / inner_h;
++	}
++}
++
+ void
+ cursorwarptohint(void)
+ {
+ 	Client *c = NULL;
+ 	double sx = active_constraint->current.cursor_hint.x;
+ 	double sy = active_constraint->current.cursor_hint.y;
++	double ox, oy, kx, ky;
+ 
+ 	toplevel_from_wlr_surface(active_constraint->surface, &c, NULL);
+ 	if (c && active_constraint->current.cursor_hint.enabled) {
+-		wlr_cursor_warp(cursor, NULL, sx + c->geom.x + c->bw, sy + c->geom.y + c->bw);
++		client_surface_map(c, &ox, &oy, &kx, &ky);
++		wlr_cursor_warp(cursor, NULL, ox + sx / kx, oy + sy / ky);
+ 		wlr_seat_pointer_warp(active_constraint->seat, sx, sy);
+ 	}
+ }
+@@ -3193,12 +3217,16 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 		if (active_constraint && cursor_mode != CurResize && cursor_mode != CurMove) {
+ 			toplevel_from_wlr_surface(active_constraint->surface, &c, NULL);
+ 			if (c && active_constraint->surface == seat->pointer_state.focused_surface) {
+-				sx = cursor->x - c->geom.x - c->bw;
+-				sy = cursor->y - c->geom.y - c->bw;
++				/* The region is in surface units; the cursor moves in layout pixels. */
++				double ox, oy, kx, ky;
++
++				client_surface_map(c, &ox, &oy, &kx, &ky);
++				sx = (cursor->x - ox) * kx;
++				sy = (cursor->y - oy) * ky;
+ 				if (wlr_region_confine(&active_constraint->region, sx, sy,
+-						sx + dx, sy + dy, &sx_confined, &sy_confined)) {
+-					dx = sx_confined - sx;
+-					dy = sy_confined - sy;
++						sx + dx * kx, sy + dy * ky, &sx_confined, &sy_confined)) {
++					dx = (sx_confined - sx) / kx;
++					dy = (sy_confined - sy) / ky;
+ 				}
+ 
+ 				if (active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED)
+-- 
+2.56.1
+

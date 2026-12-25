@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 04:40:00 -0400
+Subject: [PATCH] windows: the last one leaves nothing behind
+
+After a few windows the GPU kept 10 to 17 MB that nobody used. Mesa puts small textures together in blocks and only
+looks which of them are empty when it needs one more, and after the last window it never does. The sweep that
+runs then asks for a few textures, which makes it look, and comes a third time for what that has set free. At rest it is
+68 MB now, however many windows there were, against 78 to 85, and 62 with the animations off.
+
+---
+diff -Nru a/src/window_glitch.h b/src/window_glitch.h
+--- a/src/window_glitch.h
++++ b/src/window_glitch.h
+@@ -98,10 +98,29 @@
+ static AscTools windowfx_tools;
+ static struct wl_event_source *windowfx_warmer;
+ 
++/* Textures of less than a megabyte share blocks, and Mesa only looks which blocks are empty when it needs another:
++ * after the last window never, and all of them would stay. So ask for a few of a large size and of a small one,
++ * more than what is open has room for. Nobody writes to them. */
++static void
++windowfx_stock(void)
++{
++	GLuint idle[4];
++	int i;
++
++	glGenTextures(4, idle);
++	for (i = 0; i < 4; i++) {
++		glBindTexture(GL_TEXTURE_2D, idle[i]);
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, i < 2 ? 700 : 240, i < 2 ? 700 : 240, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
++	}
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glDeleteTextures(4, idle);
++}
++
+ /* Freed is not given back: Mesa keeps the memory of a texture for whoever wants one next. It looks
+  * for what nobody has wanted for over a second only when some buffer goes that it cannot keep, marks
+  * that the first time and lets go of it the second. After the last window of the day neither comes.
+- * So, twice: a small buffer that is shared, which is what it cannot keep. And once the heap that the
++ * So, twice: a small buffer that is shared, which is what it cannot keep. And once more, as the
++ * blocks that windowfx_stock() empties only come to it the first time. At the end the heap that the
+  * shader compiler leaves. After that nothing here wakes up until the next window. The programs go
+  * first, also when the window that they were made for never came. */
+ static int
+@@ -123,6 +142,8 @@
+ 		if (!chain || !(crumb = wlr_allocator_create_buffer(alloc, 64, 64, &chain->format)))
+ 			continue;
+ 		if (windowfx_enter(&was, &display)) {
++			if (windowfx_sweeps == 2)
++				windowfx_stock();
+ 			wlr_gles2_renderer_get_buffer_fbo(drw, crumb);
+ 			wlr_buffer_drop(crumb);
+ 			windowfx_leave(was, display);
+@@ -130,7 +151,7 @@
+ 			wlr_buffer_drop(crumb);
+ 		break;
+ 	}
+-	if (--windowfx_sweeps > 0)
++	if (windowfx_sweeps-- > 0)
+ 		wl_event_source_timer_update(windowfx_sweeper, WINDOWFX_SWEEP);
+ 	else
+ 		malloc_trim(0);

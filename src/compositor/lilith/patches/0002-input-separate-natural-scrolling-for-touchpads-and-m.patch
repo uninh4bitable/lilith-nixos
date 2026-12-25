@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 11 Dec 2026 22:13:45 -0400
+Subject: [PATCH 02/11] input: separate natural scrolling for touchpads and
+ mice
+
+natural_scrolling now only applies to devices with tap support (touchpads);
+mice follow the new mouse_natural_scrolling option.
+---
+ src/lilith.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index f462e6b..a597b4f 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -1572,8 +1572,11 @@ createpointer(struct wlr_pointer *pointer)
+ 			libinput_device_config_tap_set_button_map(device, button_map);
+ 		}
+ 
++		/* Touchpads (devices with tap) and mice get separate natural-scroll settings. */
+ 		if (libinput_device_config_scroll_has_natural_scroll(device))
+-			libinput_device_config_scroll_set_natural_scroll_enabled(device, natural_scrolling);
++			libinput_device_config_scroll_set_natural_scroll_enabled(device,
++				libinput_device_config_tap_get_finger_count(device)
++				? natural_scrolling : mouse_natural_scrolling);
+ 
+ 		if (libinput_device_config_dwt_is_available(device))
+ 			libinput_device_config_dwt_set_enabled(device, disable_while_typing);
+-- 
+2.56.1
+

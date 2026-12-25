@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:06:00 -0400
+Subject: [PATCH] scene: test overlap without clipping each leaf
+
+Iterators consume the original node origin. Test for positive overlap
+directly, widening before adding each extent. Touching edges and empty
+boxes still miss.
+---
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -233,10 +233,12 @@
+ 		break;
+ 	case WLR_SCENE_NODE_RECT:
+ 	case WLR_SCENE_NODE_BUFFER:;
+-		struct wlr_box node_box = { .x = lx, .y = ly };
+-		scene_node_get_size(node, &node_box.width, &node_box.height);
+-
+-		if (wlr_box_intersection(&node_box, &node_box, box) &&
++		int width, height;
++		scene_node_get_size(node, &width, &height);
++
++		if (width > 0 && height > 0 && box->width > 0 && box->height > 0 &&
++				lx < (int64_t)box->x + box->width && box->x < (int64_t)lx + width &&
++				ly < (int64_t)box->y + box->height && box->y < (int64_t)ly + height &&
+ 				iterator(node, lx, ly, user_data)) {
+ 			return true;
+ 		}

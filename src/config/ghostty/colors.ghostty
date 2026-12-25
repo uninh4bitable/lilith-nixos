@@ -1,0 +1,24 @@
+# Written by Birthday (apply-app-theme.py); included by config.ghostty.
+background = 000000
+foreground = ed93a0
+cursor-color = efd6da
+cursor-text = 000000
+selection-background = 610512
+selection-foreground = efd6da
+palette = 0=#290506
+palette = 1=#e80c2c
+palette = 2=#c16f52
+palette = 3=#e96b6d
+palette = 4=#c87a90
+palette = 5=#ea4f66
+palette = 6=#e47880
+palette = 7=#ed93a0
+palette = 8=#a55472
+palette = 9=#ff1a38
+palette = 10=#d49177
+palette = 11=#ef8f91
+palette = 12=#eaa0ae
+palette = 13=#f4b4b4
+palette = 14=#f0a9ac
+palette = 15=#efd6da
+custom-shader = flesh.glsl

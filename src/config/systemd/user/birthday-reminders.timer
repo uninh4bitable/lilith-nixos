@@ -1,0 +1,9 @@
+[Unit]
+Description=Looks once a minute whether an event is due
+
+[Timer]
+OnCalendar=minutely
+Persistent=true
+
+[Install]
+WantedBy=timers.target

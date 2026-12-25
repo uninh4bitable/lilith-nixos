@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 11 Dec 2026 22:13:45 -0400
+Subject: [PATCH 03/11] output: honour the mode of monitor rules
+
+createmon() set the preferred mode after applying the matching rule, which
+discarded every rule's mode index and custom resolution. It also requested
+adaptive-sync state even when disabled, which backends without VRR
+(headless, nested) reject, failing the first modeset.
+---
+ src/lilith.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index a597b4f..a19e2f9 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -1399,7 +1399,10 @@ createmon(struct wl_listener *listener, void *data)
+ 			wlr_output_state_set_scale(&state, r->scale);
+ 			wlr_output_state_set_transform(&state, r->rr);
+ 
+-			wlr_output_state_set_adaptive_sync_enabled(&state, r->adaptive);
++			/* Only request VRR when wanted: backends without it (headless,
++			 * nested) reject any adaptive-sync state, even "disabled". */
++			if (r->adaptive)
++				wlr_output_state_set_adaptive_sync_enabled(&state, 1);
+ 
+ 			if(r->mode == -1)
+ 				wlr_output_state_set_custom_mode(&state, r->resx, r->resy,
+@@ -1457,7 +1460,10 @@ createmon(struct wl_listener *listener, void *data)
+ 		m->zoom_start_pan_y = 0.0;
+ 		m->zoom_popups_dirty = 0;
+ 	}
+-	wlr_output_state_set_mode(&state, wlr_output_preferred_mode(wlr_output));
++	/* The preferred mode only when no monitor rule picked one: setting it
++	 * unconditionally discarded every rule's mode and custom resolution. */
++	if (!(state.committed & WLR_OUTPUT_STATE_MODE) && wlr_output_preferred_mode(wlr_output))
++		wlr_output_state_set_mode(&state, wlr_output_preferred_mode(wlr_output));
+ 
+ 	LISTEN(&wlr_output->events.frame, &m->frame, rendermon);
+ 	LISTEN(&wlr_output->events.destroy, &m->destroy, cleanupmon);
+-- 
+2.56.1
+

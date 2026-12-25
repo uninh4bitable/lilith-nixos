@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 10:05:55 -0400
+Subject: [PATCH 06/11] zoom: step the animation by wlr_output->refresh, not
+ current_mode
+
+current_mode is NULL while an output runs a custom mode, which the headless backend always
+does, so the first animated zoom on such an output dereferenced NULL and the compositor
+segfaulted in zoom_frame. wlr_output->refresh is set for fixed and custom modes alike;
+when it is 0 (unknown) the step assumes 60 Hz.
+---
+ src/lilith.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 968fc58..23b58c0 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -5529,7 +5529,7 @@ zoom_apply(Monitor *m)
+ void
+ zoom_frame(Monitor *m)
+ {
+-	double t, u, target_s, end_pan_x, end_pan_y;
++	double t, u, target_s, end_pan_x, end_pan_y, hz;
+ 
+ 	if (m->zoom_anim_t >= 1.0)
+ 		return;
+@@ -5538,8 +5538,10 @@ zoom_frame(Monitor *m)
+ 	end_pan_x = m->zoom_anchor_fx - m->zoom_anchor_lx * target_s;
+ 	end_pan_y = m->zoom_anchor_fy - m->zoom_anchor_ly * target_s;
+ 
+-	m->zoom_anim_t += 1.0 / (zoomduration *
+-		((double)m->wlr_output->current_mode->refresh / 1000.0));
++	/* current_mode is NULL on an output running a custom mode (the headless backend always
++	 * does); wlr_output->refresh is set for both kinds, and 0 when unknown. */
++	hz = m->wlr_output->refresh > 0 ? m->wlr_output->refresh / 1000.0 : 60.0;
++	m->zoom_anim_t += 1.0 / (zoomduration * hz);
+ 	if (m->zoom_anim_t > 1.0)
+ 		m->zoom_anim_t = 1.0;
+ 
+-- 
+2.56.1
+

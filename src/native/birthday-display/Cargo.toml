@@ -1,0 +1,20 @@
+[package]
+name = "birthday-display"
+version = "0.1.0"
+description = "Birthday Display Engine: night light and colour profiles through wlr-gamma-control"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# wayland-rs with its pure-Rust backend: no libwayland-client at run time.
+wayland-client = "0.31"
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
+# Already pulled in by wayland-backend; used directly for poll, timerfd and inotify.
+rustix = { version = "1", features = ["event", "time", "fs"] }
+# Local time (localtime_r/mktime/tzset) and signalfd.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

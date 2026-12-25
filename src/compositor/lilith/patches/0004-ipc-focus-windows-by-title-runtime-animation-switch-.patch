@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tool <tool@localhost>
+Date: Fri, 11 Dec 2026 22:23:11 -0400
+Subject: [PATCH 04/11] ipc: focus windows by title; runtime animation switch
+ for Game Mode
+
+---
+ src/ipc.h | 29 ++++++++++++++++++++++++-----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index a62589e..e03a53a 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -10,12 +10,15 @@
+  *   tag N | toggletag N           move / toggle the focused window on tag N
+  *   focus APP_ID                  focus the first window with that app id, switching
+  *                                 tag and panning it into view; "err none" if absent
++ *   focus-title TITLE             the same, matching the exact window title
+  *   activewindow                  focused window: app id, title, on-screen box
+  *   place X Y W H                 geometry (layout coordinates) for the window waiting for
+  *                                 its spawn region, or else for the next window to map
+  *   close | fullscreen | center | home | zoomfit | zoomreset | zoom DELTA
+  *   bar show|hide|toggle          the built-in bar
+  *   dpms on|off|toggle            all outputs
++ *   animations on|off|toggle      tag, open/close, canvas and zoom animations (Game Mode);
++ *                                 needs a config that maps animate* to `animations`
+  *   spawn CMD                     /bin/sh -c CMD as a child of the compositor
+  *   reload-colors                 re-read the palette file and recolour the scene
+  *   wallpaper PATH | wallpaper none   canvas wallpaper (decoded once, follows zoom/pan)
+@@ -251,16 +254,19 @@ ipc_notify(void)
+ 		ipc_idle = wl_event_loop_add_idle(event_loop, ipc_flush_state, NULL);
+ }
+ 
++/* First mapped window whose app id (exact, then case-insensitive) or title matches. */
+ static Client *
+-ipc_find_appid(const char *id)
++ipc_find(const char *key, int by_title)
+ {
+ 	Client *c;
+ 
+ 	wl_list_for_each(c, &clients, link)
+-		if (client_surface(c)->mapped && !strcmp(client_get_appid(c), id))
++		if (client_surface(c)->mapped && !strcmp(by_title ? client_get_title(c) : client_get_appid(c), key))
+ 			return c;
++	if (by_title)
++		return NULL;
+ 	wl_list_for_each(c, &clients, link)
+-		if (client_surface(c)->mapped && !strcasecmp(client_get_appid(c), id))
++		if (client_surface(c)->mapped && !strcasecmp(client_get_appid(c), key))
+ 			return c;
+ 	return NULL;
+ }
+@@ -339,8 +345,8 @@ ipc_handle(IpcClient *cl, char *line)
+ 			tag(&a);
+ 		else
+ 			toggletag(&a);
+-	} else if (!strcmp(line, "focus")) {
+-		Client *c = *arg ? ipc_find_appid(arg) : NULL;
++	} else if (!strcmp(line, "focus") || !strcmp(line, "focus-title")) {
++		Client *c = *arg ? ipc_find(arg, line[5] == '-') : NULL;
+ 		if (!c) {
+ 			reply = "err none\n";
+ 		} else {
+@@ -406,6 +412,19 @@ ipc_handle(IpcClient *cl, char *line)
+ 			ipc_dpms(-1);
+ 		else
+ 			reply = "err on|off|toggle\n";
++	} else if (!strcmp(line, "animations")) {
++#ifdef LILITH_RUNTIME_ANIMATIONS
++		if (!strcmp(arg, "on"))
++			animations = 1;
++		else if (!strcmp(arg, "off"))
++			animations = 0;
++		else if (!strcmp(arg, "toggle"))
++			animations = !animations;
++		else
++			reply = "err on|off|toggle\n";
++#else
++		reply = "err unsupported\n";
++#endif
+ 	} else if (!strcmp(line, "spawn")) {
+ 		const char *argv[] = { "/bin/sh", "-c", arg, NULL };
+ 		if (!*arg) {
+-- 
+2.56.1
+

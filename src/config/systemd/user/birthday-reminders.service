@@ -1,0 +1,6 @@
+[Unit]
+Description=Birthday calendar reminders
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/birthdayctl calendar notify

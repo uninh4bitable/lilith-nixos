@@ -1,0 +1,15 @@
+[package]
+name = "birthday-idle"
+version = "0.1.0"
+description = "Event-driven Wayland idle timers and logind sleep handshake for Birthday"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+dbus = { version = "0.9", features = ["stdfd"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
+serde_json = "1"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }

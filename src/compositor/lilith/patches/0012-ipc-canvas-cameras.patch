@@ -1,0 +1,993 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 15:13:27 -0400
+Subject: [PATCH 12/12] ipc: canvas cameras
+
+Invert the scene transform at the full output centre. Report logical
+pixels relative to home, positive right and down. Preserve the view on
+layout changes and output reconnects.
+
+Start canvas_shift and the centre-anchored zoom in the same dispatch.
+Translate the canvas origin and client geometry together, retaining the
+subpixel remainder in the pan transform. At unit zoom, zoom_pan is zero.
+Use the displayed frame when retargeting or interrupting either motion.
+
+Coalesce camera changes per output at 33 ms intervals and send a final
+stationary sample without rebuilding the window list.
+---
+ src/ipc.h    | 133 +++++++++++++++++--
+ src/lilith.c | 415 ++++++++++++++++++++++++++++++++---------------------------
+ 2 files changed, 352 insertions(+), 196 deletions(-)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index 719f484..f9f9335 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -3,7 +3,7 @@
+  * Socket: $XDG_RUNTIME_DIR/lilith.$WAYLAND_DISPLAY.sock, exported to children as
+  * LILITH_SOCKET. One request per line; each gets one reply line ("ok", "err <why>"
+  * or a JSON object), except "subscribe", which streams a JSON "state" object now and
+- * after every change, coalesced to one per event-loop pass. Requests:
++ * after state changes, plus lightweight camera events during motion. Requests:
+  *
+  *   subscribe | state             state stream / one state object
+  *   view N | toggleview N         tag N (1..TAGCOUNT; 0 = all tags)
+@@ -15,6 +15,8 @@
+  *   place X Y W H                 geometry (layout coordinates) for the window waiting for
+  *                                 its spawn region, or else for the next window to map
+  *   close | fullscreen | center | home | zoomfit | zoomreset | zoom DELTA
++ *   camera [OUTPUT]               centre relative to home (+right, +down), zoom, size
++ *   camera-goto X Y ZOOM [OUTPUT] move the view, defaulting to the focused output
+  *   bar show|hide|toggle          the built-in bar
+  *   dpms on|off|toggle            all outputs
+  *   animations on|off|toggle      tag, open/close, canvas and zoom animations (Game Mode);
+@@ -164,6 +166,7 @@ ipc_state_json(IpcBuf *b)
+ 	ipc_buf_printf(b, "{\"event\":\"state\",\"tagcount\":%d,\"locked\":%s,\"outputs\":[",
+ 			TAGCOUNT, locked ? "true" : "false");
+ 	wl_list_for_each(m, &mons, link) {
++		Camera cam = camera_get(m);
+ 		uint32_t occ = 0, urg = 0;
+ 		wl_list_for_each(c, &clients, link) {
+ 			if (c->mon != m)
+@@ -178,10 +181,11 @@ ipc_state_json(IpcBuf *b)
+ 		ipc_buf_add(b, "{\"name\":", 8);
+ 		ipc_buf_str(b, m->wlr_output->name);
+ 		ipc_buf_printf(b, ",\"focused\":%s,\"active\":%" PRIu32 ",\"occupied\":%" PRIu32
+-				",\"urgent\":%" PRIu32 ",\"zoom\":%.3f,\"bar\":%s,\"asleep\":%s"
++				",\"urgent\":%" PRIu32 ",\"zoom\":%.3f,\"cam_x\":%.3f,\"cam_y\":%.3f"
++				",\"bar\":%s,\"asleep\":%s"
+ 				",\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
+ 				m == selmon ? "true" : "false", m->tagset[m->seltags], occ, urg,
+-				m->zoom_scale, m->showbar ? "true" : "false", m->asleep ? "true" : "false",
++				cam.zoom, cam.x, cam.y, m->showbar ? "true" : "false", m->asleep ? "true" : "false",
+ 				m->m.x, m->m.y, m->m.width, m->m.height);
+ 	}
+ 	ipc_buf_add(b, "],\"clients\":[", 13);
+@@ -224,13 +228,10 @@ ipc_write(IpcClient *cl, const char *s, size_t n)
+ }
+ 
+ static void
+-ipc_flush_state(void *data)
++ipc_broadcast(IpcBuf b)
+ {
+ 	IpcClient *cl, *tmp;
+-	IpcBuf b = {0};
+ 
+-	ipc_idle = NULL;
+-	ipc_state_json(&b);
+ 	if (b.s) {
+ 		wl_list_for_each_safe(cl, tmp, &ipc_clients, link)
+ 			if (cl->subscribed && ipc_write(cl, b.s, b.len) < 0)
+@@ -239,6 +240,77 @@ ipc_flush_state(void *data)
+ 	free(b.s);
+ }
+ 
++static void
++ipc_flush_state(void *data)
++{
++	IpcBuf b = {0};
++
++	ipc_idle = NULL;
++	ipc_state_json(&b);
++	ipc_broadcast(b);
++}
++
++static void
++ipc_camera_json(IpcBuf *b, Monitor *m, int event, int moving)
++{
++	Camera cam = camera_get(m);
++
++	ipc_buf_printf(b, event ? "{\"event\":\"camera\",\"output\":" : "{\"output\":");
++	ipc_buf_str(b, m->wlr_output->name);
++	ipc_buf_printf(b, ",\"x\":%.17g,\"y\":%.17g,\"zoom\":%.17g", cam.x, cam.y, cam.zoom);
++	if (event)
++		ipc_buf_printf(b, ",\"moving\":%s}\n", moving ? "true" : "false");
++	else
++		ipc_buf_printf(b, ",\"width\":%d,\"height\":%d}\n", m->m.width, m->m.height);
++}
++
++/* Sample at most once per 33 ms. Keep one last tick after a moving
++ * sample so release, cancellation and the last inertia step always settle. */
++static int
++ipc_camera_tick(void *data)
++{
++	Monitor *m = data;
++	IpcBuf b = {0};
++	int moving = m->camera_dirty && (m->pan_anim || m->zoom_anim_t < 1.0
++			|| cin_mon == m || (canvas_panning && m == selmon));
++
++	ipc_camera_json(&b, m, 1, moving);
++	ipc_broadcast(b);
++	m->camera_dirty = 0;
++	if (moving) {
++		wl_event_source_timer_update(m->camera_timer, 33);
++	} else {
++		wl_event_source_remove(m->camera_timer);
++		m->camera_timer = NULL;
++	}
++	return 0;
++}
++
++static void
++ipc_camera_changed(Monitor *m)
++{
++	Camera cam = camera_get(m);
++	IpcClient *cl;
++
++	if (cam.x == m->last_camera.x && cam.y == m->last_camera.y
++			&& cam.zoom == m->last_camera.zoom)
++		return;
++	m->last_camera = cam;
++	if (!ipc_ready)
++		return;
++	m->camera_dirty = 1;
++	if (m->camera_timer)
++		return;
++	wl_list_for_each(cl, &ipc_clients, link) {
++		if (!cl->subscribed)
++			continue;
++		m->camera_timer = wl_event_loop_add_timer(event_loop, ipc_camera_tick, m);
++		if (m->camera_timer)
++			wl_event_source_timer_update(m->camera_timer, 33);
++		break;
++	}
++}
++
+ /* Called from printstatus(): many changes in one dispatch become one event. */
+ static void
+ ipc_notify(void)
+@@ -366,6 +438,49 @@ ipc_debug(IpcBuf *b)
+ 	ipc_buf_add(b, "end\n", 4);
+ }
+ 
++static int
++ipc_camera(IpcClient *cl, char *arg, int go)
++{
++	Monitor *m = selmon, *iter;
++	Camera cam = {0};
++	double *values[] = { &cam.x, &cam.y, &cam.zoom };
++	char *end;
++	IpcBuf b = {0};
++	int i, r;
++
++	if (go) {
++		for (i = 0; i < 3; i++) {
++			*values[i] = strtod(arg, &end);
++			if (end == arg || !isfinite(*values[i]) || (*end && *end != ' ' && *end != '\t'))
++				return ipc_write(cl, "err bad camera\n", 15);
++			arg = end;
++		}
++		/* Scene positions and canvas shifts are signed integers. */
++		if (fabs(cam.x) > INT32_MAX / 2 || fabs(cam.y) > INT32_MAX / 2)
++			return ipc_write(cl, "err bad camera\n", 15);
++	}
++	arg += strspn(arg, " \t");
++	if (*arg) {
++		m = NULL;
++		wl_list_for_each(iter, &mons, link) {
++			if (!strcmp(iter->wlr_output->name, arg)) {
++				m = iter;
++				break;
++			}
++		}
++	}
++	if (!m)
++		return ipc_write(cl, "err no output\n", 14);
++	if (go) {
++		camera_goto(m, cam);
++		return ipc_write(cl, "ok\n", 3);
++	}
++	ipc_camera_json(&b, m, 0, 0);
++	r = b.s ? ipc_write(cl, b.s, b.len) : -1;
++	free(b.s);
++	return r;
++}
++
+ /* Runs one request and writes its reply. Returns -1 when the client must go. */
+ static int
+ ipc_handle(IpcClient *cl, char *line)
+@@ -385,6 +500,8 @@ ipc_handle(IpcClient *cl, char *line)
+ 		cl->subscribed = 1;
+ 		ipc_notify();
+ 		return 0;
++	} else if (!strcmp(line, "camera") || !strcmp(line, "camera-goto")) {
++		return ipc_camera(cl, arg, !strcmp(line, "camera-goto"));
+ 	} else if (!strcmp(line, "state") || !strcmp(line, "activewindow")) {
+ 		IpcBuf b = {0};
+ 		int r;
+@@ -468,7 +585,7 @@ ipc_handle(IpcClient *cl, char *line)
+ 		zoomreset(&a);
+ 	} else if (!strcmp(line, "zoom")) {
+ 		a.f = strtof(arg, NULL);
+-		if (a.f == 0.0f)
++		if (!isfinite(a.f) || a.f == 0.0f)
+ 			reply = "err bad delta\n";
+ 		else
+ 			zoom(&a);
+diff --git a/src/lilith.c b/src/lilith.c
+index 016281b..abf1a2a 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -163,6 +163,8 @@ typedef struct {
+ 
+ typedef struct {
+ 	int cx, cy;
++	/* Geometry is integral. The pan transform retains the subpixel part. */
++	double frac_x, frac_y;
+ 	int saved_cx, saved_cy;
+ } CanvasOffset;
+ 
+@@ -215,6 +217,10 @@ typedef struct {
+ 	double zoom_pan_y;
+ } MonitorState;
+ 
++typedef struct {
++	double x, y, zoom;
++} Camera;
++
+ struct Monitor {
+ 	struct wl_list link;
+ 	struct wlr_output *wlr_output;
+@@ -236,8 +242,10 @@ struct Monitor {
+ 	double zoom_scale;
+ 	double zoom_target;
+ 	double zoom_pan_x, zoom_pan_y;
+-	double zoom_anchor_fx, zoom_anchor_fy;
+-	double zoom_anchor_lx, zoom_anchor_ly;
++	double zoom_end_pan_x, zoom_end_pan_y;
++	Camera last_camera;
++	struct wl_event_source *camera_timer;
++	int camera_dirty;
+ 	double zoom_anim_t;
+ 	double zoom_start_scale;
+ 	double zoom_start_pan_x, zoom_start_pan_y;
+@@ -460,6 +468,9 @@ static void centerwindow(const Arg *arg);
+ static void bringintoview(Client *c);
+ static void save_canvas_positions(Monitor *m);
+ static void restore_canvas_positions(Monitor *m);
++static void camera_layout(Monitor *m, struct wlr_box box);
++static void camera_stop(Monitor *m);
++static void camera_goto(Monitor *m, Camera cam);
+ static void zoom(const Arg *arg);
+ static void zoomreset(const Arg *arg);
+ static void zoomfit(const Arg *arg);
+@@ -468,6 +479,7 @@ static void zoom_update_scene_client(Client *c);
+ static void zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data);
+ static void zoom_frame(Monitor *m);
+ static double bezier_ease(const char *spec, double t);
++static void canvas_translate(Monitor *m, int dx, int dy);
+ static void canvas_shift(Monitor *m, int dx, int dy, int animate);
+ static void pan_anim_cancel(Monitor *m);
+ static void pan_anim_step(Monitor *m);
+@@ -585,6 +597,7 @@ typedef struct {
+ } PopupZoomData;
+ static struct wl_list popup_zoom_list;
+ 
++static Monitor *cin_mon;
+ static int canvas_panning = 0;
+ static double canvas_pan_last_x = 0, canvas_pan_last_y = 0;
+ static float canvas_pan_multiplier = 1.0f;
+@@ -669,6 +682,23 @@ static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, N
+ #include "client.h"
+ #include "wallpaper.h"
+ #include "bar.h"
++
++/* Scene = (world + canvas + transient pan) * zoom + zoom_pan.
++ * Invert at the full output centre, relative to that same point at home. */
++static Camera
++camera_get(Monitor *m)
++{
++	CanvasOffset *c = &m->canvas[getcurrenttag(m)];
++	double s = m->zoom_scale;
++	double fx = m->m.x + m->m.width / 2.0;
++	double fy = m->m.y + m->m.height / 2.0;
++
++	return (Camera){
++		(fx * (1.0 - s) - m->zoom_pan_x) / s - (c->cx + m->pan_off_x),
++		(fy * (1.0 - s) - m->zoom_pan_y) / s - (c->cy + m->pan_off_y), s
++	};
++}
++
+ #include "ipc.h"
+ 
+ void
+@@ -1069,6 +1099,10 @@ cleanupmon(struct wl_listener *listener, void *data)
+ 
+ 	closemon(m);
+ 	wlr_scene_node_destroy(&m->fullscreen_bg->node);
++	if (m->camera_timer)
++		wl_event_source_remove(m->camera_timer);
++	camera_stop(m);
++	camera_layout(m, (struct wlr_box){0});
+ 	bar_mon_destroy(m);
+ 	wallpaper_mon_destroy(m);
+ 	{
+@@ -1251,8 +1285,8 @@ commitpopup(struct wl_listener *listener, void *data)
+ 	if (type != LayerShell && c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
+ 		Monitor *_m = c->mon;
+ 		double inv_s = 1.0 / _m->zoom_scale;
+-		box.x      = (int)llround(-_m->zoom_pan_x * inv_s) - c->geom.x;
+-		box.y      = (int)llround(-_m->zoom_pan_y * inv_s) - c->geom.y;
++		box.x      = (int)llround((_m->m.x - _m->zoom_pan_x) * inv_s) - c->geom.x;
++		box.y      = (int)llround((_m->m.y - _m->zoom_pan_y) * inv_s) - c->geom.y;
+ 		box.width  = MAX(1, (int)llround((double)_m->m.width  * inv_s));
+ 		box.height = MAX(1, (int)llround((double)_m->m.height * inv_s));
+ 	}
+@@ -1457,6 +1491,8 @@ createmon(struct wl_listener *listener, void *data)
+ 			m->tagset[1] = ms->tagset[1];
+ 			m->canvas = ms->canvas;
+ 			ms->canvas = NULL;
++			m->pan_off_x = m->canvas[getcurrenttag(m)].frac_x;
++			m->pan_off_y = m->canvas[getcurrenttag(m)].frac_y;
+ 			m->zoom_scale = ms->zoom_scale;
+ 			m->zoom_target = ms->zoom_target;
+ 			m->zoom_pan_x = ms->zoom_pan_x;
+@@ -2862,10 +2898,8 @@ spawncentred(Client *c)
+ 	h = MIN(h, m->w.height / s);
+ 	cx = m->w.x + m->w.width / 2.0;
+ 	cy = m->w.y + m->w.height / 2.0;
+-	if (fabs(s - 1.0) >= 1e-9) {
+-		cx = (cx - m->zoom_pan_x) / s;
+-		cy = (cy - m->zoom_pan_y) / s;
+-	}
++	cx = (cx - m->zoom_pan_x) / s;
++	cy = (cy - m->zoom_pan_y) / s;
+ 	c->isfloating = 1;
+ 	c->geom.x = (int)(cx - w / 2.0);
+ 	c->geom.y = (int)(cy - h / 2.0);
+@@ -3013,10 +3047,11 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 		if (l) {
+ 			sx = cursor->x - l->scene->node.x;
+ 			sy = cursor->y - l->scene->node.y;
+-		} else if (w && w->mon && fabs(w->mon->zoom_scale - 1.0) >= 1e-9) {
++		} else if (w && w->mon && !w->isfullscreen && (fabs(w->mon->zoom_scale - 1.0) >= 1e-9
++				|| w->mon->pan_anim)) {
+ 			double s = w->mon->zoom_scale;
+-			int scene_x = (int)llround((double)w->geom.x * s + w->mon->zoom_pan_x);
+-			int scene_y = (int)llround((double)w->geom.y * s + w->mon->zoom_pan_y);
++			int scene_x = w->scene->node.x;
++			int scene_y = w->scene->node.y;
+ 			int bw_s    = MAX(1, (int)llround((double)w->bw * s));
+ 			int gw_s    = (int)llround((double)w->geom.width  * s);
+ 			int gh_s    = (int)llround((double)w->geom.height * s);
+@@ -3077,7 +3112,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 			double raw_dx, raw_dy;
+ 			double pdx_f, pdy_f;
+ 			int pdx, pdy;
+-			Client *pc;
+ 			if (!selmon) {
+ 				canvas_panning = 0;
+ 				cursor_mode = CurNormal;
+@@ -3087,6 +3121,8 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 			tagidx = getcurrenttag(selmon);
+ 			raw_dx = cursor->x - canvas_pan_last_x;
+ 			raw_dy = cursor->y - canvas_pan_last_y;
++			if ((raw_dx || raw_dy) && (selmon->zoom_anim_t < 1.0 || selmon->pan_anim))
++				camera_stop(selmon);
+ 			canvas_pan_last_x = cursor->x;
+ 			canvas_pan_last_y = cursor->y;
+ 			if (movecanvasmouse_multiplier_is_affected_by_zoom) {
+@@ -3104,15 +3140,8 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 			pdy = (int)canvas_pan_accum_y;
+ 			canvas_pan_accum_x -= pdx;
+ 			canvas_pan_accum_y -= pdy;
+-			selmon->canvas[tagidx].cx += pdx;
+-			selmon->canvas[tagidx].cy += pdy;
++			canvas_translate(selmon, pdx, pdy);
+ 			inertia_sample(selmon->canvas[tagidx].cx, selmon->canvas[tagidx].cy);
+-			wl_list_for_each(pc, &clients, link) {
+-				if (!VISIBLEON(pc, selmon))
+-					continue;
+-				pc->geom.x += pdx;
+-				pc->geom.y += pdy;
+-			}
+ 			zoom_apply(selmon);
+ 		} else if (grabc) {
+ 			{
+@@ -3179,6 +3208,8 @@ moveresize(const Arg *arg)
+ 	if (!grabc || client_is_unmanaged(grabc) || grabc->isfullscreen)
+ 		return;
+ 
++	if (grabc->mon)
++		camera_stop(grabc->mon);
+ 	setfloating(grabc, 1);
+ 	resize_snap_x_target = 0;
+ 	resize_snap_y_target = 0;
+@@ -4376,6 +4407,22 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+ }
+ 
++/* Keep the camera fixed when the layout origin or logical size changes. */
++static void
++camera_layout(Monitor *m, struct wlr_box box)
++{
++	double dx = box.x + box.width / 2.0 - (m->m.width ? m->m.x + m->m.width / 2.0 : 0);
++	double dy = box.y + box.height / 2.0 - (m->m.height ? m->m.y + m->m.height / 2.0 : 0);
++
++	m->zoom_pan_x += dx * (1.0 - m->zoom_scale);
++	m->zoom_pan_y += dy * (1.0 - m->zoom_scale);
++	m->zoom_start_pan_x += dx * (1.0 - m->zoom_start_scale);
++	m->zoom_start_pan_y += dy * (1.0 - m->zoom_start_scale);
++	m->zoom_end_pan_x += dx * (1.0 - m->zoom_target);
++	m->zoom_end_pan_y += dy * (1.0 - m->zoom_target);
++	m->m = m->w = box;
++}
++
+ void
+ updatemons(struct wl_listener *listener, void *data)
+ {
+@@ -4392,7 +4439,7 @@ updatemons(struct wl_listener *listener, void *data)
+ 		config_head->state.enabled = 0;
+ 		wlr_output_layout_remove(output_layout, m->wlr_output);
+ 		closemon(m);
+-		m->m = m->w = (struct wlr_box){0};
++		camera_layout(m, (struct wlr_box){0});
+ 		bar_mon_layout(m);
+ 	}
+ 	wl_list_for_each(m, &mons, link) {
+@@ -4414,8 +4461,8 @@ updatemons(struct wl_listener *listener, void *data)
+ 			continue;
+ 		config_head = wlr_output_configuration_head_v1_create(config, m->wlr_output);
+ 
+-		wlr_output_layout_get_box(output_layout, m->wlr_output, &m->m);
+-		m->w = m->m;
++		wlr_output_layout_get_box(output_layout, m->wlr_output, &m->w);
++		camera_layout(m, m->w);
+ 		wlr_scene_output_set_position(m->scene_output, m->m.x, m->m.y);
+ 		bar_mon_layout(m);
+ 
+@@ -4498,7 +4545,7 @@ view(const Arg *arg)
+ 		uint32_t ns = (arg->ui & TAGMASK) ? (arg->ui & TAGMASK)
+ 			: selmon->tagset[selmon->seltags ^ 1];
+ 		int oi = getcurrenttag(selmon), ni = 0;
+-		while (ni < TAGCOUNT - 1 && !(ns & (1u << ni)))
++		while (ni + 1 < TAGCOUNT && !(ns & (1u << ni)))
+ 			ni++;
+ 		tag_dir = ni < oi ? -1 : 1;
+ 		tagslide_capture(selmon, tag_dir, ns);
+@@ -4614,8 +4661,8 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 		Monitor *m = c->mon;
+ 		double s = m->zoom_scale;
+ 		if (surface == client_surface(c)) {
+-			int scene_x = (int)llround((double)c->geom.x * s + m->zoom_pan_x);
+-			int scene_y = (int)llround((double)c->geom.y * s + m->zoom_pan_y);
++			int scene_x = c->scene->node.x;
++			int scene_y = c->scene->node.y;
+ 			int bw_s    = MAX(1, (int)llround((double)c->bw * s));
+ 			int gw_s    = (int)llround((double)c->geom.width  * s);
+ 			int gh_s    = (int)llround((double)c->geom.height * s);
+@@ -4770,24 +4817,17 @@ canvas_move_window(Client *c, int x, int y)
+ void
+ homecanvas(const Arg *arg)
+ {
+-	Client *c;
+-	int tagidx, cx, cy;
++	CanvasOffset *c;
+ 	if (!selmon)
+ 		return;
+ 
+-	tagidx = getcurrenttag(selmon);
+-	cx = selmon->canvas[tagidx].cx;
+-	cy = selmon->canvas[tagidx].cy;
+-
+-	wl_list_for_each(c, &clients, link) {
+-		if (!(c->tags & (1u << tagidx)) || c->mon != selmon)
+-			continue;
+-		c->geom.x -= cx;
+-		c->geom.y -= cy;
+-	}
+-
+-	selmon->canvas[tagidx].cx = 0;
+-	selmon->canvas[tagidx].cy = 0;
++	camera_stop(selmon);
++	c = &selmon->canvas[getcurrenttag(selmon)];
++	canvas_translate(selmon, -c->cx, -c->cy);
++	selmon->pan_off_x = c->frac_x = 0.0;
++	selmon->pan_off_y = c->frac_y = 0.0;
++	selmon->zoom_pan_x = (selmon->m.x + selmon->m.width / 2.0) * (1.0 - selmon->zoom_scale);
++	selmon->zoom_pan_y = (selmon->m.y + selmon->m.height / 2.0) * (1.0 - selmon->zoom_scale);
+ 
+ 	zoom_apply(selmon);
+ }
+@@ -4799,12 +4839,11 @@ homecanvas(const Arg *arg)
+ void
+ movecanvas(const Arg *arg)
+ {
+-	Client *c;
+-	int tagidx, dx, dy;
++	int dx, dy;
+ 	if (!selmon)
+ 		return;
+ 
+-	tagidx = getcurrenttag(selmon);
++	camera_stop(selmon);
+ 	dx = 0;
+ 	dy = 0;
+ 
+@@ -4815,15 +4854,7 @@ movecanvas(const Arg *arg)
+ 	case 3: dy =  MOVE_CANVAS_STEP; break;
+ 	}
+ 
+-	selmon->canvas[tagidx].cx -= dx;
+-	selmon->canvas[tagidx].cy -= dy;
+-
+-	wl_list_for_each(c, &clients, link) {
+-		if (!VISIBLEON(c, selmon))
+-			continue;
+-		c->geom.x -= dx;
+-		c->geom.y -= dy;
+-	}
++	canvas_translate(selmon, -dx, -dy);
+ 	zoom_apply(selmon);
+ }
+ 
+@@ -4889,6 +4920,7 @@ movecanvasmouse(const Arg *arg)
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+ 
++	camera_stop(selmon);
+ 	canvas_pan_multiplier = arg ? arg->f : 1.0f;
+ 	canvas_pan_accum_x = 0.0f;
+ 	canvas_pan_accum_y = 0.0f;
+@@ -4959,18 +4991,16 @@ void
+ centerwindow(const Arg *arg)
+ {
+ 	Monitor *m;
+-	Client *tmp;
+-	int tagidx, screen_cx, screen_cy, win_cx, win_cy, dx, dy;
++	int screen_cx, screen_cy, win_cx, win_cy, dx, dy;
+ 	Client *c = (arg && arg->v) ? (Client *)arg->v : focustop(selmon);
+ 
+ 	if (!c || !c->mon)
+ 		return;
+ 
+ 	m = c->mon;
+-	tagidx = getcurrenttag(m);
+-
+-	screen_cx = m->w.x + m->w.width  / 2;
+-	screen_cy = m->w.y + m->w.height / 2;
++	camera_stop(m);
++	screen_cx = (int)llround((m->w.x + m->w.width / 2.0 - m->zoom_pan_x) / m->zoom_scale);
++	screen_cy = (int)llround((m->w.y + m->w.height / 2.0 - m->zoom_pan_y) / m->zoom_scale);
+ 	win_cx    = c->geom.x + c->geom.width  / 2;
+ 	win_cy    = c->geom.y + c->geom.height / 2;
+ 
+@@ -4979,16 +5009,7 @@ centerwindow(const Arg *arg)
+ 
+ 	if (dx == 0 && dy == 0)
+ 		return;
+-	wl_list_for_each(tmp, &clients, link) {
+-		if (!VISIBLEON(tmp, m))
+-			continue;
+-		tmp->geom.x += dx;
+-		tmp->geom.y += dy;
+-	}
+-
+-	m->canvas[tagidx].cx += dx;
+-	m->canvas[tagidx].cy += dy;
+-
++	canvas_translate(m, dx, dy);
+ 	zoom_apply(m);
+ }
+ 
+@@ -5029,29 +5050,50 @@ pan_anim_cancel(Monitor *m)
+ 	zoom_apply(m);
+ }
+ 
+-void
+-canvas_shift(Monitor *m, int dx, int dy, int animate)
++/* Move the coordinate origin and all geometry together, keeping each
++ * window at its canvas position. Fullscreen displays the output box. */
++static void
++canvas_translate(Monitor *m, int dx, int dy)
+ {
+-	Client *tmp;
+-	int tagidx = getcurrenttag(m);
++	CanvasOffset *offset = &m->canvas[getcurrenttag(m)];
++	Client *c;
+ 
+-	wl_list_for_each(tmp, &clients, link) {
+-		if (!VISIBLEON(tmp, m))
++	if (!dx && !dy)
++		return;
++	wl_list_for_each(c, &clients, link) {
++		struct wlr_box *box = c->isfullscreen ? &c->prev : &c->geom;
++		if (!VISIBLEON(c, m))
+ 			continue;
+-		tmp->geom.x += dx;
+-		tmp->geom.y += dy;
++		box->x += dx;
++		box->y += dy;
+ 	}
+-	m->canvas[tagidx].cx += dx;
+-	m->canvas[tagidx].cy += dy;
++	offset->cx += dx;
++	offset->cy += dy;
++}
+ 
+-	if (animate && canvasduration > 0.0) {
+-		m->pan_from_x = m->pan_off_x - dx;
+-		m->pan_from_y = m->pan_off_y - dy;
+-		m->pan_off_x  = m->pan_from_x;
+-		m->pan_off_y  = m->pan_from_y;
++void
++canvas_shift(Monitor *m, int dx, int dy, int animate)
++{
++	CanvasOffset *c = &m->canvas[getcurrenttag(m)];
++
++	if (cin_mon == m)
++		cin_mon = NULL;
++	m->zoom_anim_t = 1.0;
++	m->zoom_target = m->zoom_scale;
++	canvas_translate(m, dx, dy);
++	m->pan_from_x = m->pan_off_x - dx;
++	m->pan_from_y = m->pan_off_y - dy;
++	if (animate && canvasduration > 0.0
++			&& (m->pan_from_x != c->frac_x || m->pan_from_y != c->frac_y)) {
++		m->pan_off_x = m->pan_from_x;
++		m->pan_off_y = m->pan_from_y;
+ 		m->pan_start_ms = lilith_monotonic_ms();
+ 		m->pan_anim = 1;
+ 		wlr_output_schedule_frame(m->wlr_output);
++	} else {
++		m->pan_anim = 0;
++		m->pan_off_x = c->frac_x;
++		m->pan_off_y = c->frac_y;
+ 	}
+ 
+ 	zoom_apply(m);
+@@ -5060,19 +5102,22 @@ canvas_shift(Monitor *m, int dx, int dy, int animate)
+ void
+ pan_anim_step(Monitor *m)
+ {
++	CanvasOffset *c;
+ 	double t, e;
+ 
+ 	if (!m->pan_anim)
+ 		return;
++	c = &m->canvas[getcurrenttag(m)];
+ 
+ 	t = (double)(lilith_monotonic_ms() - m->pan_start_ms) / (canvasduration * 1000.0);
+-	if (t >= 1.0) {
++	if (!animatecanvas || t >= 1.0) {
+ 		m->pan_anim = 0;
+-		m->pan_off_x = m->pan_off_y = 0.0;
++		m->pan_off_x = c->frac_x;
++		m->pan_off_y = c->frac_y;
+ 	} else {
+ 		e = bezier_ease(canvasbezier, t);
+-		m->pan_off_x = m->pan_from_x * (1.0 - e);
+-		m->pan_off_y = m->pan_from_y * (1.0 - e);
++		m->pan_off_x = c->frac_x + (m->pan_from_x - c->frac_x) * (1.0 - e);
++		m->pan_off_y = c->frac_y + (m->pan_from_y - c->frac_y) * (1.0 - e);
+ 	}
+ 	zoom_apply(m);
+ 	if (m->pan_anim)
+@@ -5212,11 +5257,33 @@ inertia_step(Monitor *m)
+ 		wlr_output_schedule_frame(m->wlr_output);
+ }
+ 
+-static Monitor *cin_mon = NULL;
+ static int cin_tag, cin_cx, cin_cy;
+ static double cin_vx, cin_vy, cin_rx, cin_ry;
+ static uint64_t cin_ms;
+ 
++/* Commit just the displayed portion of an interrupted pan. Keep zoom
++ * centred even if a drag starts halfway through a camera jump. */
++static void
++camera_stop(Monitor *m)
++{
++	if (cin_mon == m)
++		cin_mon = NULL;
++	if (canvas_panning && m == selmon)
++		inertia_ns = 0;
++	if (m->pan_anim) {
++		CanvasOffset *c = &m->canvas[getcurrenttag(m)];
++		int dx = (int)llround(m->pan_off_x);
++		int dy = (int)llround(m->pan_off_y);
++
++		canvas_translate(m, dx, dy);
++		m->pan_off_x = c->frac_x = m->pan_off_x - dx;
++		m->pan_off_y = c->frac_y = m->pan_off_y - dy;
++		m->pan_anim = 0;
++	}
++	m->zoom_anim_t = 1.0;
++	m->zoom_target = m->zoom_scale;
++}
++
+ void
+ canvas_inertia_grab_begin(void)
+ {
+@@ -5250,7 +5317,6 @@ canvas_inertia_release(Monitor *m)
+ void
+ canvas_inertia_step(Monitor *m)
+ {
+-	Client *c;
+ 	double dt, decay, dx, dy;
+ 	int mx, my, tagidx;
+ 
+@@ -5283,14 +5349,7 @@ canvas_inertia_step(Monitor *m)
+ 	cin_ry = dy - my;
+ 
+ 	if (mx || my) {
+-		wl_list_for_each(c, &clients, link) {
+-			if (!VISIBLEON(c, m))
+-				continue;
+-			c->geom.x += mx;
+-			c->geom.y += my;
+-		}
+-		m->canvas[tagidx].cx += mx;
+-		m->canvas[tagidx].cy += my;
++		canvas_translate(m, mx, my);
+ 		cin_cx = m->canvas[tagidx].cx;
+ 		cin_cy = m->canvas[tagidx].cy;
+ 		zoom_apply(m);
+@@ -5307,13 +5366,16 @@ bringintoview(Client *c)
+ {
+ 	Monitor *m;
+ 	int tagidx, dx, dy;
+-	struct wlr_box *w, *g;
++	struct wlr_box visible, *w = &visible, *g;
+ 
+ 	if (!c || !c->mon)
+ 		return;
+ 
+ 	m = c->mon;
+-	w = &m->w;
++	visible.x = (int)llround((m->w.x - m->zoom_pan_x) / m->zoom_scale);
++	visible.y = (int)llround((m->w.y - m->zoom_pan_y) / m->zoom_scale);
++	visible.width = (int)llround(m->w.width / m->zoom_scale);
++	visible.height = (int)llround(m->w.height / m->zoom_scale);
+ 	g = &c->geom;
+ 
+ 	if (g->x >= w->x && g->y >= w->y &&
+@@ -5541,7 +5603,8 @@ zoom_update_scene_client(Client *c)
+ 	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(1, gh - 2*ob_s));
+ 	wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, gw - ob_s), ob_s);
+ 
+-	if (fabs(s - 1.0) >= 1e-9)
++	/* Returning to 100% must also clear the previous buffer scaling. */
++	if (fabs(s - 1.0) >= 1e-9 || m->zoom_popups_dirty)
+ 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+ }
+ 
+@@ -5551,6 +5614,7 @@ zoom_apply(Monitor *m)
+ 	Client *c;
+ 	PopupZoomData *pzd;
+ 
++	ipc_camera_changed(m);
+ 	wallpaper_update(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+@@ -5565,8 +5629,8 @@ zoom_apply(Monitor *m)
+ 
+ 	if (m->zoom_popups_dirty && m->zoom_anim_t >= 1.0) {
+ 		double inv_s = 1.0 / m->zoom_scale;
+-		double vis_x = -m->zoom_pan_x * inv_s;
+-		double vis_y = -m->zoom_pan_y * inv_s;
++		double vis_x = (m->m.x - m->zoom_pan_x) * inv_s;
++		double vis_y = (m->m.y - m->zoom_pan_y) * inv_s;
+ 		double vis_w = (double)m->m.width  * inv_s;
+ 		double vis_h = (double)m->m.height * inv_s;
+ 		wl_list_for_each(pzd, &popup_zoom_list, link) {
+@@ -5594,14 +5658,14 @@ zoom_frame(Monitor *m)
+ 		return;
+ 
+ 	target_s  = m->zoom_target;
+-	end_pan_x = m->zoom_anchor_fx - m->zoom_anchor_lx * target_s;
+-	end_pan_y = m->zoom_anchor_fy - m->zoom_anchor_ly * target_s;
++	end_pan_x = m->zoom_end_pan_x;
++	end_pan_y = m->zoom_end_pan_y;
+ 
+ 	/* current_mode is NULL on an output running a custom mode (the headless backend always
+ 	 * does); wlr_output->refresh is set for both kinds, and 0 when unknown. */
+ 	hz = m->wlr_output->refresh > 0 ? m->wlr_output->refresh / 1000.0 : 60.0;
+ 	m->zoom_anim_t += 1.0 / (zoomduration * hz);
+-	if (m->zoom_anim_t > 1.0)
++	if (!animatezoom || m->zoom_anim_t > 1.0)
+ 		m->zoom_anim_t = 1.0;
+ 
+ 	t = m->zoom_anim_t;
+@@ -5624,44 +5688,62 @@ zoom_frame(Monitor *m)
+ 		wlr_output_schedule_frame(m->wlr_output);
+ }
+ 
+-void
+-zoom(const Arg *arg)
++static void
++zoom_to(Monitor *m, double s, double px, double py)
+ {
+-	double old_s, delta, new_s, fx, fy;
+-	if (!selmon)
++	if (m->zoom_scale == s && m->zoom_pan_x == px && m->zoom_pan_y == py)
+ 		return;
++	m->zoom_target = s;
++	m->zoom_end_pan_x = px;
++	m->zoom_end_pan_y = py;
++	m->zoom_popups_dirty = 1;
++	if (!animatezoom || m->asleep || !m->wlr_output->enabled) {
++		m->zoom_scale = s;
++		m->zoom_pan_x = px;
++		m->zoom_pan_y = py;
++		m->zoom_anim_t = 1.0;
++		zoom_apply(m);
++	} else {
++		m->zoom_start_scale = m->zoom_scale;
++		m->zoom_start_pan_x = m->zoom_pan_x;
++		m->zoom_start_pan_y = m->zoom_pan_y;
++		m->zoom_anim_t = 0.0;
++		wlr_output_schedule_frame(m->wlr_output);
++	}
++}
+ 
+-	old_s = selmon->zoom_scale;
+-	delta = arg ? arg->f : 0.0;
+-	new_s = old_s + delta;
+-
+-	if (new_s < ZOOMMIN) new_s = ZOOMMIN;
+-	if (new_s > ZOOMMAX) new_s = ZOOMMAX;
++static void
++camera_goto(Monitor *m, Camera cam)
++{
++	CanvasOffset *c = &m->canvas[getcurrenttag(m)];
++	double s = MAX(ZOOMMIN, MIN(ZOOMMAX, cam.zoom));
++	double fx = m->m.x + m->m.width / 2.0;
++	double fy = m->m.y + m->m.height / 2.0;
++	int cx = (int)llround(-cam.x), cy = (int)llround(-cam.y);
+ 
+-	fx = selmon->w.x + selmon->w.width  / 2.0;
+-	fy = selmon->w.y + selmon->w.height / 2.0;
++	camera_stop(m);
++	c->frac_x = -cam.x - cx;
++	c->frac_y = -cam.y - cy;
++	canvas_shift(m, cx - c->cx, cy - c->cy,
++			animatecanvas && !m->asleep && m->wlr_output->enabled);
++	zoom_to(m, s, fx * (1.0 - s), fy * (1.0 - s));
++}
+ 
+-	selmon->zoom_anchor_fx = fx;
+-	selmon->zoom_anchor_fy = fy;
+-	selmon->zoom_anchor_lx = (fx - selmon->zoom_pan_x) / old_s;
+-	selmon->zoom_anchor_ly = (fy - selmon->zoom_pan_y) / old_s;
+-	selmon->zoom_target    = new_s;
++void
++zoom(const Arg *arg)
++{
++	double s, fx, fy;
++	Monitor *m = selmon;
+ 
+-	if (!animatezoom) {
+-		selmon->zoom_scale = new_s;
+-		selmon->zoom_pan_x = fx - selmon->zoom_anchor_lx * new_s;
+-		selmon->zoom_pan_y = fy - selmon->zoom_anchor_ly * new_s;
+-		selmon->zoom_anim_t = 1.0;
+-		selmon->zoom_popups_dirty = 1;
+-		zoom_apply(selmon);
+-	} else {
+-		selmon->zoom_start_scale = old_s;
+-		selmon->zoom_start_pan_x = selmon->zoom_pan_x;
+-		selmon->zoom_start_pan_y = selmon->zoom_pan_y;
+-		selmon->zoom_anim_t = 0.0;
+-		selmon->zoom_popups_dirty = 1;
+-		wlr_output_schedule_frame(selmon->wlr_output);
+-	}
++	if (!m)
++		return;
++	camera_stop(m);
++	s = m->zoom_scale + (arg ? arg->f : 0.0);
++	s = MAX(ZOOMMIN, MIN(ZOOMMAX, s));
++	fx = m->w.x + m->w.width / 2.0;
++	fy = m->w.y + m->w.height / 2.0;
++	zoom_to(m, s, fx - (fx - m->zoom_pan_x) / m->zoom_scale * s,
++			fy - (fy - m->zoom_pan_y) / m->zoom_scale * s);
+ }
+ 
+ #ifndef ZOOMFIT_MARGIN
+@@ -5679,6 +5761,7 @@ zoomfit(const Arg *arg)
+ 	if (!m)
+ 		return;
+ 
++	camera_stop(m);
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (!VISIBLEON(c, m) || c->isfullscreen)
+ 			continue;
+@@ -5724,62 +5807,18 @@ zoomfit(const Arg *arg)
+ 	if (dx != 0 || dy != 0)
+ 		canvas_shift(m, dx, dy, animatecanvas);
+ 
+-	m->zoom_anchor_fx = fx;
+-	m->zoom_anchor_fy = fy;
+-	m->zoom_anchor_lx = lx;
+-	m->zoom_anchor_ly = ly;
+-	m->zoom_target    = new_s;
+-
+-	if (!animatezoom) {
+-		m->zoom_scale = new_s;
+-		m->zoom_pan_x = fx - lx * new_s;
+-		m->zoom_pan_y = fy - ly * new_s;
+-		m->zoom_anim_t = 1.0;
+-		m->zoom_popups_dirty = 1;
+-		zoom_apply(m);
+-	} else {
+-		m->zoom_start_scale = old_s;
+-		m->zoom_start_pan_x = m->zoom_pan_x;
+-		m->zoom_start_pan_y = m->zoom_pan_y;
+-		m->zoom_anim_t = 0.0;
+-		m->zoom_popups_dirty = 1;
+-		wlr_output_schedule_frame(m->wlr_output);
+-	}
++	zoom_to(m, new_s, fx - lx * new_s, fy - ly * new_s);
+ }
+ 
+ void
+ zoomreset(const Arg *arg)
+ {
+-	double old_s, fx, fy;
+-
++	Camera cam;
+ 	if (!selmon)
+ 		return;
+-
+-	old_s = selmon->zoom_scale;
+-	fx = selmon->w.x + selmon->w.width  / 2.0;
+-	fy = selmon->w.y + selmon->w.height / 2.0;
+-
+-	selmon->zoom_anchor_fx = fx;
+-	selmon->zoom_anchor_fy = fy;
+-	selmon->zoom_anchor_lx = fx;
+-	selmon->zoom_anchor_ly = fy;
+-	selmon->zoom_target    = 1.0;
+-
+-	if (!animatezoom) {
+-		selmon->zoom_scale = 1.0;
+-		selmon->zoom_pan_x = fx - selmon->zoom_anchor_lx * 1.0;
+-		selmon->zoom_pan_y = fy - selmon->zoom_anchor_ly * 1.0;
+-		selmon->zoom_anim_t = 1.0;
+-		selmon->zoom_popups_dirty = 1;
+-		zoom_apply(selmon);
+-	} else {
+-		selmon->zoom_start_scale = old_s;
+-		selmon->zoom_start_pan_x = selmon->zoom_pan_x;
+-		selmon->zoom_start_pan_y = selmon->zoom_pan_y;
+-		selmon->zoom_anim_t = 0.0;
+-		selmon->zoom_popups_dirty = 1;
+-		wlr_output_schedule_frame(selmon->wlr_output);
+-	}
++	cam = camera_get(selmon);
++	cam.zoom = 1.0;
++	camera_goto(selmon, cam);
+ }
+ 
+ void
+@@ -5848,7 +5887,7 @@ spawnregion_finish(void)
+ 
+ 	if (selmon) {
+ 		double s = selmon->zoom_scale;
+-		if (fabs(s) >= 1e-9 && fabs(s - 1.0) >= 1e-9) {
++		if (fabs(s) >= 1e-9) {
+ 			double lx1 = (spawnregion_x1 - selmon->zoom_pan_x) / s;
+ 			double ly1 = (spawnregion_y1 - selmon->zoom_pan_y) / s;
+ 			double lx2 = (spawnregion_x2 - selmon->zoom_pan_x) / s;
+-- 
+2.56.1
+

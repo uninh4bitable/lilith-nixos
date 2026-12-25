@@ -1,0 +1,12 @@
+[SddmGreeterTheme]
+Name=Birthday
+Description=Rofacale's login: the rice's raster language over its live ASCII wallpaper, in the shell's active theme
+Author=Rofacale dotfiles
+License=MIT
+Type=sddm-theme
+Version=1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=birthday
+Theme-API=2.0
+QtVersion=6

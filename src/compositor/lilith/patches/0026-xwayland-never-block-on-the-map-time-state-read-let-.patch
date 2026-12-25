@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 20:50:58 -0400
+Subject: [PATCH] xwayland: never block on the map-time state read; let lazy
+ Xwayland exit
+
+Open the auxiliary connection on a thread (the X server may never answer a connection the
+compositor itself must service) and wait at most 50 ms for the _NET_WM_STATE reply. Mark the
+connection like wlroots' own (XFixes disconnect mode TERMINATE) so it does not keep an idle
+Xwayland running.
+---
+ config.mk    |   2 +-
+ src/lilith.c | 159 +++++++++++++++++++++++++++++++++++++++++++--------
+ 2 files changed, 135 insertions(+), 26 deletions(-)
+
+diff --git a/config.mk b/config.mk
+index a76e009..e197413 100644
+--- a/config.mk
++++ b/config.mk
+@@ -10,6 +10,6 @@ WLR_INCS = `$(PKG_CONFIG) --cflags wlroots-0.19`
+ WLR_LIBS = `$(PKG_CONFIG) --libs wlroots-0.19`
+ 
+ XWAYLAND = -DXWAYLAND
+-XLIBS = xcb xcb-icccm
++XLIBS = xcb xcb-icccm xcb-xfixes
+ 
+ CC = cc
+diff --git a/src/lilith.c b/src/lilith.c
+index 5dd0c2b..b42b9b8 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -66,8 +66,13 @@
+ #include <xkbcommon/xkbcommon.h>
+ #ifdef XWAYLAND
+ #include <wlr/xwayland.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
+ #include <xcb/xcb.h>
+ #include <xcb/xcb_icccm.h>
++#include <xcb/xcbext.h>
++#include <xcb/xfixes.h>
+ #endif
+ #include <wlr/types/wlr_tablet_pad.h>
+ #include <wlr/types/wlr_tablet_tool.h>
+@@ -677,8 +682,18 @@ static void xwaylandready(struct wl_listener *listener, void *data);
+ static struct wl_listener new_xwayland_surface = {.notify = createnotifyx11};
+ static struct wl_listener xwayland_ready = {.notify = xwaylandready};
+ static struct wlr_xwayland *xwayland;
+-static xcb_connection_t *xc; /* our own connection, only to read window state at map */
++/* Our own connection, only to read a window's state at map. It is opened off the event loop,
++ * since the X server may never answer a connection the compositor itself must service. */
++struct XConnect {
++	unsigned int gen;
++	char *display;
++	xcb_connection_t *c;
++	xcb_atom_t state, fullscreen;
++};
++static xcb_connection_t *xc;
+ static xcb_atom_t net_wm_state, net_wm_state_fullscreen;
++static unsigned int xc_gen;
++static int xc_pipe[2] = {-1, -1};
+ #endif
+ 
+ #define SCROLL_UP 0x14b
+@@ -5149,15 +5164,28 @@ maprequestx11(struct wl_listener *listener, void *data)
+ {
+ 	Client *c = wl_container_of(listener, c, map_request);
+ 	struct wlr_xwayland_surface *xs = c->surface.xwayland;
+-	xcb_get_property_reply_t *reply;
++	xcb_get_property_cookie_t cookie;
++	xcb_get_property_reply_t *reply = NULL;
++	xcb_generic_error_t *err = NULL;
++	struct pollfd pfd;
+ 	xcb_atom_t *atoms;
+-	int i, n;
++	int i, n, done = 0;
+ 
+ 	if (!xc || xcb_connection_has_error(xc) || !net_wm_state_fullscreen
+ 			|| xs->override_redirect || xs->fullscreen)
+ 		return;
+-	if (!(reply = xcb_get_property_reply(xc, xcb_get_property(xc, 0, xs->window_id,
+-			net_wm_state, XCB_ATOM_ATOM, 0, 32), NULL)))
++	cookie = xcb_get_property(xc, 0, xs->window_id, net_wm_state, XCB_ATOM_ATOM, 0, 32);
++	xcb_flush(xc);
++	/* Never wait on Xwayland unbounded: a server grab, or Xwayland waiting on us, would
++	 * freeze the desktop. Normally the reply takes well under a millisecond. */
++	pfd = (struct pollfd){.fd = xcb_get_file_descriptor(xc), .events = POLLIN};
++	for (i = 0; i < 10 && !(done = xcb_poll_for_reply(xc, cookie.sequence,
++			(void **)&reply, &err)); i++)
++		poll(&pfd, 1, 5);
++	if (!done)
++		xcb_discard_reply(xc, cookie.sequence);
++	free(err);
++	if (!reply)
+ 		return;
+ 	if (reply->type == XCB_ATOM_ATOM && reply->format == 32) {
+ 		atoms = xcb_get_property_value(reply);
+@@ -5172,6 +5200,106 @@ maprequestx11(struct wl_listener *listener, void *data)
+ 	free(reply);
+ }
+ 
++static xcb_atom_t
++xconnect_atom(xcb_connection_t *c, const char *name)
++{
++	xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c,
++			xcb_intern_atom(c, 0, (uint16_t)strlen(name), name), NULL);
++	xcb_atom_t atom = r ? r->atom : XCB_ATOM_NONE;
++
++	free(r);
++	return atom;
++}
++
++static void *
++xconnect_thread(void *data)
++{
++	struct XConnect *x = data;
++	xcb_xfixes_query_version_reply_t *v;
++
++	x->c = xcb_connect(x->display, NULL);
++	if (xcb_connection_has_error(x->c)) {
++		xcb_disconnect(x->c);
++		x->c = NULL;
++	} else {
++		x->state = xconnect_atom(x->c, "_NET_WM_STATE");
++		x->fullscreen = xconnect_atom(x->c, "_NET_WM_STATE_FULLSCREEN");
++		/* Like wlroots' own connection: do not keep a lazy Xwayland running. */
++		v = xcb_xfixes_query_version_reply(x->c, xcb_xfixes_query_version(x->c,
++				XCB_XFIXES_MAJOR_VERSION, XCB_XFIXES_MINOR_VERSION), NULL);
++		if (v && v->major_version >= 6)
++			xcb_xfixes_set_client_disconnect_mode(x->c,
++					XCB_XFIXES_CLIENT_DISCONNECT_FLAGS_TERMINATE);
++		free(v);
++		xcb_flush(x->c);
++	}
++	if (write(xc_pipe[1], &x, sizeof(x)) != sizeof(x)) {
++		if (x->c)
++			xcb_disconnect(x->c);
++		free(x->display);
++		free(x);
++	}
++	return NULL;
++}
++
++/* Adopt the connection of the current Xwayland; drop one that outlived its server. */
++static int
++xconnect_done(int fd, uint32_t mask, void *data)
++{
++	struct XConnect *x;
++
++	if (read(fd, &x, sizeof(x)) != sizeof(x))
++		return 0;
++	if (x->gen == xc_gen && x->c && x->state && x->fullscreen) {
++		xc = x->c;
++		net_wm_state = x->state;
++		net_wm_state_fullscreen = x->fullscreen;
++	} else if (x->c) {
++		xcb_disconnect(x->c);
++	}
++	free(x->display);
++	free(x);
++	return 0;
++}
++
++static void
++xconnect_start(void)
++{
++	struct XConnect *x;
++	pthread_t thread;
++	pthread_attr_t attr;
++	sigset_t all, old;
++
++	if (xc)
++		xcb_disconnect(xc);
++	xc = NULL;
++	net_wm_state = net_wm_state_fullscreen = XCB_ATOM_NONE;
++	xc_gen++;
++	if (xc_pipe[0] < 0) {
++		if (pipe(xc_pipe) < 0)
++			return;
++		fcntl(xc_pipe[0], F_SETFD, FD_CLOEXEC);
++		fcntl(xc_pipe[1], F_SETFD, FD_CLOEXEC);
++		wl_event_loop_add_fd(event_loop, xc_pipe[0], WL_EVENT_READABLE, xconnect_done, NULL);
++	}
++	if (!(x = calloc(1, sizeof(*x))) || !(x->display = strdup(xwayland->display_name))) {
++		free(x);
++		return;
++	}
++	x->gen = xc_gen;
++	/* Signals stay with the event loop thread. */
++	sigfillset(&all);
++	pthread_sigmask(SIG_BLOCK, &all, &old);
++	pthread_attr_init(&attr);
++	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++	if (pthread_create(&thread, &attr, xconnect_thread, x) != 0) {
++		free(x->display);
++		free(x);
++	}
++	pthread_attr_destroy(&attr);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++}
++
+ void
+ dissociatex11(struct wl_listener *listener, void *data)
+ {
+@@ -5203,26 +5331,7 @@ xwaylandready(struct wl_listener *listener, void *data)
+ 	wlr_xwayland_set_seat(xwayland, seat);
+ 
+ 	/* Xwayland may have restarted (lazy mode): reconnect for maprequestx11. */
+-	if (xc)
+-		xcb_disconnect(xc);
+-	net_wm_state = net_wm_state_fullscreen = XCB_ATOM_NONE;
+-	xc = xcb_connect(xwayland->display_name, NULL);
+-	if (xcb_connection_has_error(xc)) {
+-		xcb_disconnect(xc);
+-		xc = NULL;
+-	} else {
+-		xcb_intern_atom_reply_t *r1 = xcb_intern_atom_reply(xc,
+-				xcb_intern_atom(xc, 0, 13, "_NET_WM_STATE"), NULL);
+-		xcb_intern_atom_reply_t *r2 = xcb_intern_atom_reply(xc,
+-				xcb_intern_atom(xc, 0, 24, "_NET_WM_STATE_FULLSCREEN"), NULL);
+-
+-		if (r1 && r2) {
+-			net_wm_state = r1->atom;
+-			net_wm_state_fullscreen = r2->atom;
+-		}
+-		free(r1);
+-		free(r2);
+-	}
++	xconnect_start();
+ 
+ 	if ((xcursor = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", 1)))
+ 		wlr_xwayland_set_cursor(xwayland,
+-- 
+2.56.1
+

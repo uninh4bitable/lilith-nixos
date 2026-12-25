@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 20:06:19 -0400
+Subject: [PATCH 21/21] xwayland: fullscreen requested at map; grabs on
+ override-redirect and idle windows
+
+An X11 window that sets _NET_WM_STATE_FULLSCREEN before mapping (SDL, Wine,
+Proton) stayed a bordered tile: setmon() calls setfullscreen(c, 0) while the
+client is not yet fullscreen, which clears the xwayland surface's request
+before mapnotify could read it. The request is now read first and applied.
+
+Xwayland confines a grab with a constraint that has no region. wlroots fills
+the effective region on the surface's next commit, so a window that is not
+redrawing (a paused game, a menu) confined the cursor to nothing and it left
+the window. Such a constraint now uses the surface's input region, which is
+what that commit would produce.
+
+Override-redirect windows (some Wine/Proton fullscreen games) never hold
+keyboard focus as our client, so their constraint is honoured while an X11
+window or nothing has focus; Alt+Tab to a Wayland window, a shell layer or
+the lock screen still releases the pointer.
+---
+ src/lilith.c | 29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index c32cb20..60a7896 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -1792,11 +1792,15 @@ constraintrefresh(struct wl_listener *listener, void *data)
+ 	struct wlr_pointer_constraint_v1 *constraint = NULL;
+ 	Client *pc = NULL, *kc = NULL;
+ 
+-	if (ps && ks && (constraint = wlr_pointer_constraints_v1_constraint_for_surface(
++	if (ps && (constraint = wlr_pointer_constraints_v1_constraint_for_surface(
+ 			pointer_constraints, ps, seat))) {
+ 		toplevel_from_wlr_surface(ps, &pc, NULL);
+ 		toplevel_from_wlr_surface(ks, &kc, NULL);
+-		if (!pc || pc != kc)
++		/* An override-redirect X11 window (some Wine/Proton fullscreen games) never holds
++		 * keyboard focus as a client of ours: Xwayland keeps it on a managed X11 window, or
++		 * nothing has it. Any other focus (a Wayland window after Alt+Tab, a shell layer,
++		 * the lock screen) releases the pointer. */
++		if (!pc || (pc != kc && !(client_is_unmanaged(pc) && (!ks || (kc && client_is_x11(kc))))))
+ 			constraint = NULL;
+ 	}
+ 	cursorconstrain(constraint);
+@@ -3054,7 +3058,7 @@ mapnotify(struct wl_listener *listener, void *data)
+ 	Client *p = NULL;
+ 	Client *w, *c = wl_container_of(listener, c, map);
+ 	Monitor *m;
+-	int i;
++	int i, wantfs;
+ 
+ 	c->scene = client_surface(c)->data = wlr_scene_tree_create(layers[LyrTile]);
+ 	wlr_scene_node_set_enabled(&c->scene->node, client_is_unmanaged(c));
+@@ -3088,6 +3092,9 @@ mapnotify(struct wl_listener *listener, void *data)
+ 		c->outer_border[i]->node.data = c;
+ 	}
+ 
++	/* Read before setmon(): its setfullscreen(c, c->isfullscreen) tells an X11 surface it is
++	 * not fullscreen, which clears what the window asked for before mapping. */
++	wantfs = client_wants_fullscreen(c);
+ 	client_set_tiled(c, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
+ 
+ 	c->geom.width += 2 * c->bw;
+@@ -3104,6 +3111,12 @@ mapnotify(struct wl_listener *listener, void *data)
+ 	}
+ 	printstatus();
+ 
++	/* An X11 window (SDL, Wine/Proton games) may set _NET_WM_STATE_FULLSCREEN before mapping:
++	 * the xwm records it without a request event, so it is honoured here. xdg toplevels ask
++	 * with request_fullscreen instead. */
++	if (client_is_x11(c) && wantfs)
++		setfullscreen(c, 1);
++
+ 	if (!client_is_unmanaged(c)) {
+ 		if (c->isfullscreen || waiting_geo_client) {
+ 			wlr_scene_node_set_enabled(&c->scene->node, 1);
+@@ -3220,10 +3233,18 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 				/* The region is in surface units; the cursor moves in layout pixels. */
+ 				double ox, oy, kx, ky;
+ 
++				/* wlroots fills the region on the surface's next commit; a constraint made
++				 * without a region (Xwayland's grabs) on a window that is not redrawing,
++				 * such as a paused game, would otherwise confine to nothing. */
++				pixman_region32_t *region = &active_constraint->region;
++
++				if (pixman_region32_empty(region)
++						&& pixman_region32_empty(&active_constraint->current.region))
++					region = &active_constraint->surface->input_region;
+ 				client_surface_map(c, &ox, &oy, &kx, &ky);
+ 				sx = (cursor->x - ox) * kx;
+ 				sy = (cursor->y - oy) * ky;
+-				if (wlr_region_confine(&active_constraint->region, sx, sy,
++				if (wlr_region_confine(region, sx, sy,
+ 						sx + dx * kx, sy + dy * ky, &sx_confined, &sy_confined)) {
+ 					dx = (sx_confined - sx) / kx;
+ 					dy = (sy_confined - sy) / ky;
+-- 
+2.56.1
+

@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 15:21:08 -0400
+Subject: [PATCH 15/15] layers: refresh pointer focus after geometry changes
+
+A stationary pointer can change surface-local position when a layer
+grows upward. Hit-test once after scene commit listeners have run and
+finish the pointer frame even when there is no physical input.
+
+Limit refreshes to mapped geometry changes under the cursor. Wait for
+a pending larger buffer to avoid a transient leave on a split commit.
+Leave pointer grabs, drags and compositor interactions alone.
+---
+ src/lilith.c | 46 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index b6386c8..0d0c785 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -197,6 +197,7 @@ typedef struct {
+ 	struct wlr_scene_tree *popups;
+ 	struct wlr_scene_layer_surface_v1 *scene_layer;
+ 	struct wl_list link;
++	struct wlr_box geom;
+ 	int mapped;
+ 	struct wlr_layer_surface_v1 *layer_surface;
+ 
+@@ -524,6 +525,7 @@ static int locked;
+ static void *exclusive_focus;
+ static struct wl_display *dpy;
+ static struct wl_event_loop *event_loop;
++static struct wl_event_source *layer_pointer_idle;
+ static struct wlr_backend *backend;
+ static struct wlr_scene *scene;
+ static struct wlr_scene_tree *layers[NUM_LAYERS];
+@@ -777,6 +779,42 @@ arrange(Monitor *m)
+ 	checkidleinhibitor(NULL);
+ }
+ 
++/* The scene's commit listener runs after ours. Hit-test the final scene,
++ * once for both arrange passes, without waiting for physical pointer input. */
++static void
++layer_pointer_refresh(void *data)
++{
++	layer_pointer_idle = NULL;
++	if (locked || cursor_mode != CurNormal || seat->drag || active_constraint
++			|| seat->pointer_state.button_count || wlr_seat_pointer_has_grab(seat))
++		return;
++	motionnotify(0, NULL, 0, 0, 0, 0);
++	wlr_seat_pointer_notify_frame(seat);
++}
++
++static void
++layer_geometry(LayerSurface *l)
++{
++	struct wlr_surface *surface = l->layer_surface->surface;
++	struct wlr_layer_surface_v1_state *state = &l->layer_surface->current;
++	struct wlr_box box = { l->scene->node.x, l->scene->node.y,
++			surface->current.width, surface->current.height };
++
++	if (!l->mapped || wlr_box_equal(&box, &l->geom))
++		return;
++	/* A growing bottom/right layer can move before its larger buffer
++	 * arrives. Don't send a spurious leave against the old buffer. */
++	if (surface == seat->pointer_state.focused_surface
++			&& (state->committed & WLR_LAYER_SURFACE_V1_STATE_DESIRED_SIZE)
++			&& (state->desired_width > (uint32_t)box.width
++				|| state->desired_height > (uint32_t)box.height))
++		return;
++	if (!layer_pointer_idle && (wlr_box_contains_point(&box, cursor->x, cursor->y)
++			|| wlr_box_contains_point(&l->geom, cursor->x, cursor->y)))
++		layer_pointer_idle = wl_event_loop_add_idle(event_loop, layer_pointer_refresh, NULL);
++	l->geom = box;
++}
++
+ void
+ arrangelayer(Monitor *m, struct wl_list *list, struct wlr_box *usable_area, int exclusive)
+ {
+@@ -794,6 +832,7 @@ arrangelayer(Monitor *m, struct wl_list *list, struct wlr_box *usable_area, int
+ 
+ 		wlr_scene_layer_surface_v1_configure(l->scene_layer, &full_area, usable_area);
+ 		wlr_scene_node_set_position(&l->popups->node, l->scene->node.x, l->scene->node.y);
++		layer_geometry(l);
+ 	}
+ }
+ 
+@@ -1213,8 +1252,13 @@ commitlayersurfacenotify(struct wl_listener *listener, void *data)
+ 		return;
+ 	}
+ 
+-	if (layer_surface->current.committed == 0 && l->mapped == layer_surface->surface->mapped)
++	if (layer_surface->current.committed == 0 && l->mapped == layer_surface->surface->mapped) {
++		/* A resized buffer can arrive separately from the layer request. */
++		if (l->geom.width != layer_surface->surface->current.width
++				|| l->geom.height != layer_surface->surface->current.height)
++			layer_geometry(l);
+ 		return;
++	}
+ 	l->mapped = layer_surface->surface->mapped;
+ 
+ 	if (scene_layer != l->scene->node.parent) {
+-- 
+2.56.1
+

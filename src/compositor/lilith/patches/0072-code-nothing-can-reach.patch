@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 04:45:00 -0400
+Subject: [PATCH] core: code nothing can reach
+
+Functions without a caller, a key, an IPC command or a script: fake fullscreen, snapping to an edge, moving and
+resizing by keys, the bar's position, floating, layer and spawn. With them the field and the steps only they
+used, a hint that was always zero, and the exception for a key that never repeats.
+
+The status text of dwl went to a pipe that is read into /dev/null, and woke its reader at every title. The
+pipe stays: its end is the end of the session.
+
+keypress, setmon and spawnregion: indentation only.
+---
+diff -ruN a/src/bar.h b/src/bar.h
+--- a/src/bar.h
++++ b/src/bar.h
+@@ -1313,56 +1313,6 @@
+ 	bar_relayout(selmon);
+ }
+ 
+-void
+-barsetpos(const Arg *arg)
+-{
+-	if (!selmon || arg->ui > BarRight)
+-		return;
+-	selmon->bar_pos = (int)arg->ui;
+-	bar_relayout(selmon);
+-}
+-
+-void
+-barcyclepos(const Arg *arg)
+-{
+-	static const int order[] = { BarTop, BarRight, BarBottom, BarLeft };
+-	int i;
+-
+-	if (!selmon)
+-		return;
+-	for (i = 0; i < 4 && order[i] != selmon->bar_pos; i++)
+-		;
+-	selmon->bar_pos = order[(i + (arg->i < 0 ? 3 : 1)) % 4];
+-	bar_relayout(selmon);
+-}
+-
+-void
+-togglebarfloat(const Arg *arg)
+-{
+-	if (!selmon)
+-		return;
+-	selmon->bar_float = !selmon->bar_float;
+-	bar_relayout(selmon);
+-}
+-
+-void
+-togglebarlayer(const Arg *arg)
+-{
+-	if (!selmon || !selmon->bar_scene)
+-		return;
+-	selmon->bar_above = !selmon->bar_above;
+-	wlr_scene_node_reparent(&selmon->bar_scene->node,
+-			layers[selmon->bar_above ? LyrTop : LyrBottom]);
+-}
+-
+-void
+-barspawn(const Arg *arg)
+-{
+-	spawn(arg);
+-	if (bar_kick_src)
+-		wl_event_source_timer_update(bar_kick_src, barkickms);
+-}
+-
+ static ssize_t
+ bar_slurp(const char *path, char *buf, size_t n)
+ {
+diff -ruN a/src/chronos.h b/src/chronos.h
+--- a/src/chronos.h
++++ b/src/chronos.h
+@@ -59,7 +59,7 @@
+ static bool
+ chronos_member(Client *c)
+ {
+-	return c->id && c->mon && c != waiting_geo_client && !c->special && !c->isfakefullscreen
++	return c->id && c->mon && c != waiting_geo_client && !c->special
+ 			&& client_surface(c)->mapped;
+ }
+ 
+diff -ruN a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -107,8 +107,6 @@
+ #define LISTEN_STATIC(E, H)     do { struct wl_listener *_l = ecalloc(1, sizeof(*_l)); _l->notify = (H); wl_signal_add((E), _l); } while (0)
+ 
+ enum { CurNormal, CurPressed, CurMove, CurResize, CurSpawnRegion };
+-enum { SnapLeft, SnapRight, SnapTop, SnapBottom,
+-	SnapTopLeft, SnapTopRight, SnapBottomLeft, SnapBottomRight };
+ enum { XDGShell, LayerShell, X11 };
+ enum { LyrBg, LyrBottom, LyrTile, LyrFloat, LyrTop, LyrFS, LyrSpecial, LyrOverlay, LyrBlock, NUM_LAYERS };
+ enum { ClkClient, ClkLayerShell, ClkRoot, ClkTagBar, ClkTitle, ClkStatus };
+@@ -183,7 +181,7 @@
+ 	unsigned int obw;
+ 	uint32_t tags;
+ 	bool special;
+-	int isfloating, isurgent, isfullscreen, isfakefullscreen;
++	int isfloating, isurgent, isfullscreen;
+ 	uint32_t resize;
+ 	int saved_cx, saved_cy;
+ 	int saved_cw, saved_ch;
+@@ -513,15 +511,8 @@
+ static void tag(const Arg *arg);
+ static void tagmon(const Arg *arg);
+ static void togglefullscreen(const Arg *arg);
+-static void togglefakefullscreen(const Arg *arg);
+-static void snaptoposition(const Arg *arg);
+ static void toggletag(const Arg *arg);
+ static void togglebar(const Arg *arg);
+-static void barsetpos(const Arg *arg);
+-static void barcyclepos(const Arg *arg);
+-static void togglebarfloat(const Arg *arg);
+-static void togglebarlayer(const Arg *arg);
+-static void barspawn(const Arg *arg);
+ static void toggleview(const Arg *arg);
+ static void unlocksession(struct wl_listener *listener, void *data);
+ static void unmaplayersurfacenotify(struct wl_listener *listener, void *data);
+@@ -545,8 +536,6 @@
+ static void resize_magnetically(Client *c, Monitor *m, struct wlr_box *geo);
+ static void homecanvas(const Arg *arg);
+ static void movecanvas(const Arg *arg);
+-static void movewinbykeys(const Arg *arg);
+-static void resizewinbykeys(const Arg *arg);
+ static void movecanvasmouse(const Arg *arg);
+ static void centerwindow(const Arg *arg);
+ static void bringintoview(Client *c);
+@@ -3032,45 +3021,44 @@
+ 	const xkb_keysym_t *syms;
+ 	int nsyms = xkb_state_key_get_syms(
+ 			group->wlr_group->keyboard.xkb_state, keycode, &syms);
+-
+-			{
+-				struct xkb_keymap *km = group->wlr_group->keyboard.keymap;
+-				struct xkb_state *st = group->wlr_group->keyboard.xkb_state;
+-				xkb_layout_index_t nl = xkb_keymap_num_layouts_for_key(km, keycode), l;
+-				int n = 0, j, k;
+-
+-				for (j = 0; j < nsyms && n < (int)LENGTH(group->symbuf); j++)
+-					group->symbuf[n++] = syms[j];
+-				for (l = 0; l < nl; l++) {
+-					const xkb_keysym_t *ls;
+-					xkb_level_index_t lvl = xkb_state_key_get_level(st, keycode, l);
+-					int nls = xkb_keymap_key_get_syms_by_level(km, keycode, l, lvl, &ls);
+-					for (j = 0; j < nls; j++) {
+-						for (k = 0; k < n; k++)
+-							if (group->symbuf[k] == ls[j])
+-								break;
+-						if (k == n && n < (int)LENGTH(group->symbuf))
+-							group->symbuf[n++] = ls[j];
+-					}
+-				}
+-				/* Super+Shift+2 is meant for the 2, whatever a layout has above it. */
+-				for (l = 0; l < nl && n < (int)LENGTH(group->symbuf); l++) {
+-					const xkb_keysym_t *ls;
+-					if (xkb_keymap_key_get_syms_by_level(km, keycode, l, 0, &ls) != 1
+-							|| ls[0] < XKB_KEY_0 || ls[0] > XKB_KEY_9)
+-						continue;
+-					for (k = 0; k < n && group->symbuf[k] != ls[0]; k++)
+-						;
+-					if (k == n)
+-						group->symbuf[n++] = ls[0];
+-				}
+-				syms = group->symbuf;
+-				nsyms = n;
+-			}
+-
+ 	int handled = 0;
+ 	uint32_t mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
+ 
++	{
++		struct xkb_keymap *km = group->wlr_group->keyboard.keymap;
++		struct xkb_state *st = group->wlr_group->keyboard.xkb_state;
++		xkb_layout_index_t nl = xkb_keymap_num_layouts_for_key(km, keycode), l;
++		int n = 0, j, k;
++
++		for (j = 0; j < nsyms && n < (int)LENGTH(group->symbuf); j++)
++			group->symbuf[n++] = syms[j];
++		for (l = 0; l < nl; l++) {
++			const xkb_keysym_t *ls;
++			xkb_level_index_t lvl = xkb_state_key_get_level(st, keycode, l);
++			int nls = xkb_keymap_key_get_syms_by_level(km, keycode, l, lvl, &ls);
++			for (j = 0; j < nls; j++) {
++				for (k = 0; k < n; k++)
++					if (group->symbuf[k] == ls[j])
++						break;
++				if (k == n && n < (int)LENGTH(group->symbuf))
++					group->symbuf[n++] = ls[j];
++			}
++		}
++		/* Super+Shift+2 is meant for the 2, whatever a layout has above it. */
++		for (l = 0; l < nl && n < (int)LENGTH(group->symbuf); l++) {
++			const xkb_keysym_t *ls;
++			if (xkb_keymap_key_get_syms_by_level(km, keycode, l, 0, &ls) != 1
++					|| ls[0] < XKB_KEY_0 || ls[0] > XKB_KEY_9)
++				continue;
++			for (k = 0; k < n && group->symbuf[k] != ls[0]; k++)
++				;
++			if (k == n)
++				group->symbuf[n++] = ls[0];
++		}
++		syms = group->symbuf;
++		nsyms = n;
++	}
++
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+ 	cursor_awake();
+ 
+@@ -3131,9 +3119,7 @@
+ 			1000 / group->wlr_group->keyboard.repeat_info.rate);
+ 
+ 	for (i = 0; i < group->nsyms; i++)
+-		if (!(CLEANMASK(group->mods) == MODKEY && xkb_keysym_to_lower(group->keysyms[i]) == XKB_KEY_d)
+-				&& !(CLEANMASK(group->mods) == (MODKEY|WLR_MODIFIER_SHIFT)
+-					&& group->keysyms[i] == XKB_KEY_exclam))
++		if (!(CLEANMASK(group->mods) == MODKEY && xkb_keysym_to_lower(group->keysyms[i]) == XKB_KEY_d))
+ 			keybinding(group->mods, group->keysyms[i]);
+ 
+ 	return 0;
+@@ -3476,7 +3462,7 @@
+ static bool
+ windowfx_main(Client *c)
+ {
+-	if (c->special || c->isfullscreen || c->isfakefullscreen || client_is_unmanaged(c)
++	if (c->special || c->isfullscreen || client_is_unmanaged(c)
+ 			|| client_get_parent(c) || !c->mon || !c->mon->wlr_output->enabled)
+ 		return false;
+ #ifdef XWAYLAND
+@@ -4108,15 +4094,8 @@
+ 			c->isfloating = 1;
+ 			if (!c->mon)
+ 				c->mon = selmon;
+-			if (c->mon) {
+-				struct wlr_box min_hint = {0};
+-				int bw2 = 2 * (int)c->bw;
+-				if (pending_spawn_geo.width  < min_hint.width  + bw2 && min_hint.width  > 0)
+-					pending_spawn_geo.width  = min_hint.width  + bw2;
+-				if (pending_spawn_geo.height < min_hint.height + bw2 && min_hint.height > 0)
+-					pending_spawn_geo.height = min_hint.height + bw2;
++			if (c->mon)
+ 				c->geom = pending_spawn_geo;
+-			}
+ 		} else if (!spawninteractive) {
+ 			spawncentred(c);
+ 		} else {
+@@ -4700,42 +4679,10 @@
+ 	wlr_seat_pointer_notify_motion(seat, time, sx, sy);
+ }
+ 
++/* The state changed: tell the bar and the subscribers. */
+ void
+ printstatus(void)
+ {
+-	Monitor *m = NULL;
+-	Client *c;
+-	uint32_t occ, urg, sel;
+-
+-	wl_list_for_each(m, &mons, link) {
+-		occ = urg = 0;
+-		wl_list_for_each(c, &clients, link) {
+-			if (c->mon != m)
+-				continue;
+-			occ |= c->tags;
+-			if (c->isurgent)
+-				urg |= c->tags;
+-		}
+-		if ((c = focustop(m))) {
+-			printf("%s title %s\n", m->wlr_output->name, client_get_title(c));
+-			printf("%s appid %s\n", m->wlr_output->name, client_get_appid(c));
+-			printf("%s fullscreen %d\n", m->wlr_output->name, c->isfullscreen);
+-			printf("%s floating %d\n", m->wlr_output->name, c->isfloating);
+-			sel = c->tags;
+-		} else {
+-			printf("%s title \n", m->wlr_output->name);
+-			printf("%s appid \n", m->wlr_output->name);
+-			printf("%s fullscreen \n", m->wlr_output->name);
+-			printf("%s floating \n", m->wlr_output->name);
+-			sel = 0;
+-		}
+-
+-		printf("%s selmon %u\n", m->wlr_output->name, m == selmon);
+-		printf("%s tags %"PRIu32" %"PRIu32" %"PRIu32" %"PRIu32"\n",
+-			m->wlr_output->name, occ, m->tagset[m->seltags], sel, urg);
+-		printf("%s layout ><>\n", m->wlr_output->name);
+-	}
+-	fflush(stdout);
+ 	bar_draw_all();
+ 	ipc_notify();
+ }
+@@ -5070,7 +5017,7 @@
+ 		return;
+ 
+ 	/* A linked resize also takes control of the adjacent window. */
+-	if (c->isfullscreen || c->isfakefullscreen || (interact && cursor_mode == CurResize))
++	if (c->isfullscreen || (interact && cursor_mode == CurResize))
+ 		c->inertia = 0;
+ 	bbox = interact ? &sgeom : &c->mon->w;
+ 
+@@ -5192,7 +5139,7 @@
+ void
+ setfullscreen(Client *c, int fullscreen)
+ {
+-	if (c->special || c->isfakefullscreen)
++	if (c->special)
+ 		return;
+ 	/* On initial fullscreen map setmon already prepared the centred prev.
+ 	 * Repeated client requests must not replace it with the output box. */
+@@ -5240,7 +5187,7 @@
+ 			m->canvas_focused = false;
+ 
+ #if CENTER_NEW_WINDOWS
+-c->prev.x = (m->w.width - c->prev.width) / 2 + m->w.x;
++		c->prev.x = (m->w.width - c->prev.width) / 2 + m->w.x;
+ 		c->prev.y = (m->w.height - c->prev.height) / 2 + m->w.y;
+ #endif
+ 		setfullscreen(c, c->isfullscreen);
+@@ -5655,7 +5602,6 @@
+ 	Client *o, *right = NULL, *below = NULL;
+ 	int minw, minh, thresh, release;
+ 	int right_edge, bottom_edge;
+-	int x_best = 0, y_best = 0;
+ 	int xdist = 0x3fffffff, ydist = 0x3fffffff;
+ 	int cluster_left, cluster_right, cluster_top, cluster_bottom;
+ 	int balance_x, balance_y;
+@@ -5808,183 +5754,6 @@
+ }
+ 
+ void
+-togglefakefullscreen(const Arg *arg)
+-{
+-	Client *c = focustop(selmon);
+-
+-	if (!c || !c->mon || c->isfullscreen)
+-		return;
+-
+-	if (!c->isfakefullscreen) {
+-		c->prev = c->geom;
+-		c->isfakefullscreen = 1;
+-		if (!c->isfloating)
+-			setfloating(c, 1);
+-
+-		client_border(c, true);
+-		resize(c, c->mon->m, 0);
+-	} else {
+-		c->isfakefullscreen = 0;
+-		client_border(c, true);
+-		resize(c, c->prev, 0);
+-	}
+-	arrange(c->mon);
+-	printstatus();
+-}
+-
+-void
+-snaptoposition(const Arg *arg)
+-{
+-	Client *c = focustop(selmon);
+-	struct wlr_box *w;
+-	struct wlr_box left, right, top, bottom;
+-	struct wlr_box tl, tr, bl, br;
+-	struct wlr_box box, cur;
+-	int state = -1;
+-	int halfw, halfh, rightw, bottomh;
+-
+-	if (!c || !c->mon || c->isfullscreen || c->isfakefullscreen)
+-		return;
+-	if (!c->isfloating)
+-		setfloating(c, 1);
+-
+-	w = &c->mon->w;
+-
+-	halfw = w->width / 2;
+-	halfh = w->height / 2;
+-	rightw = w->width - halfw;
+-	bottomh = w->height - halfh;
+-
+-	left   = (struct wlr_box){w->x, w->y, halfw, w->height};
+-	right  = (struct wlr_box){w->x + halfw, w->y, rightw, w->height};
+-	top    = (struct wlr_box){w->x, w->y, w->width, halfh};
+-	bottom = (struct wlr_box){w->x, w->y + halfh, w->width, bottomh};
+-	tl     = (struct wlr_box){w->x, w->y, halfw, halfh};
+-	tr     = (struct wlr_box){w->x + halfw, w->y, rightw, halfh};
+-	bl     = (struct wlr_box){w->x, w->y + halfh, halfw, bottomh};
+-	br     = (struct wlr_box){w->x + halfw, w->y + halfh, rightw, bottomh};
+-
+-	cur = c->geom;
+-
+-	if (cur.x == tl.x && cur.y == tl.y &&
+-			cur.width == tl.width &&
+-			cur.height == tl.height)
+-		state = 1;
+-	else if (cur.x == top.x && cur.y == top.y &&
+-			cur.width == top.width &&
+-			cur.height == top.height)
+-		state = 2;
+-	else if (cur.x == tr.x && cur.y == tr.y &&
+-			cur.width == tr.width &&
+-			cur.height == tr.height)
+-		state = 3;
+-	else if (cur.x == right.x && cur.y == right.y &&
+-			cur.width == right.width &&
+-			cur.height == right.height)
+-		state = 4;
+-	else if (cur.x == br.x && cur.y == br.y &&
+-			cur.width == br.width &&
+-			cur.height == br.height)
+-		state = 5;
+-	else if (cur.x == bottom.x && cur.y == bottom.y &&
+-			cur.width == bottom.width &&
+-			cur.height == bottom.height)
+-		state = 6;
+-	else if (cur.x == bl.x && cur.y == bl.y &&
+-			cur.width == bl.width &&
+-			cur.height == bl.height)
+-		state = 7;
+-	else if (cur.x == left.x && cur.y == left.y &&
+-			cur.width == left.width &&
+-			cur.height == left.height)
+-		state = 0;
+-	else if (cur.x == w->x && cur.y == w->y &&
+-			cur.width == w->width &&
+-			cur.height == w->height)
+-		state = 8;
+-
+-	if (state < 0) {
+-		switch (arg->i) {
+-		case SnapLeft:        box = left; break;
+-		case SnapRight:       box = right; break;
+-		case SnapTop:         box = top; break;
+-		case SnapBottom:      box = bottom; break;
+-		case SnapTopLeft:     box = tl; break;
+-		case SnapTopRight:    box = tr; break;
+-		case SnapBottomLeft:  box = bl; break;
+-		case SnapBottomRight: box = br; break;
+-		default: return;
+-		}
+-		resize(c, box, 0);
+-		return;
+-	}
+-
+-	switch (arg->i) {
+-	case SnapLeft:
+-		switch (state) {
+-		case 2: box = tl; break;
+-		case 3: box = top; break;
+-		case 4: box = *w; break;
+-		case 5: box = bottom; break;
+-		case 6: box = bl; break;
+-		case 7: box = br; break;
+-		case 8: box = left; break;
+-		default: return;
+-		}
+-		break;
+-
+-	case SnapRight:
+-		switch (state) {
+-		case 0: box = *w; break;
+-		case 1: box = top; break;
+-		case 2: box = tr; break;
+-		case 5: box = bl; break;
+-		case 6: box = br; break;
+-		case 7: box = bottom; break;
+-		case 8: box = right; break;
+-		default: return;
+-		}
+-		break;
+-
+-	case SnapTop:
+-		switch (state) {
+-		case 0: box = tl; break;
+-		case 1: box = top; break;
+-		case 3: box = top; break;
+-		case 4: box = tr; break;
+-		case 5: box = right; break;
+-		case 6: box = *w; break;
+-		case 7: box = left; break;
+-		case 8: box = top; break;
+-		default: return;
+-		}
+-		break;
+-
+-	case SnapBottom:
+-		switch (state) {
+-		case 0: box = bl; break;
+-		case 1: box = left; break;
+-		case 2: box = *w; break;
+-		case 3: box = right; break;
+-		case 4: box = br; break;
+-		case 5: box = right; break;
+-		case 7: box = bottom; break;
+-		case 8: box = bottom; break;
+-		default: return;
+-		}
+-		break;
+-
+-	case SnapTopLeft:     box = tl; break;
+-	case SnapTopRight:    box = tr; break;
+-	case SnapBottomLeft:  box = bl; break;
+-	case SnapBottomRight: box = br; break;
+-	default: return;
+-	}
+-
+-	resize(c, box, 0);
+-}
+-
+-void
+ toggletag(const Arg *arg)
+ {
+ 	uint32_t newtags;
+@@ -6877,60 +6646,6 @@
+ 	zoom_apply(selmon);
+ }
+ 
+-#ifndef WINMOVE_STEP_PX
+-#define WINMOVE_STEP_PX 5
+-#endif
+-#ifndef WINRESIZE_STEP_PX
+-#define WINRESIZE_STEP_PX 5
+-#endif
+-
+-void
+-movewinbykeys(const Arg *arg)
+-{
+-	Client *c = focustop(selmon);
+-	struct wlr_box geo;
+-
+-	if (!c || !c->mon || c->isfullscreen || c->isfakefullscreen)
+-		return;
+-	if (!c->isfloating)
+-		setfloating(c, 1);
+-
+-	geo = c->geom;
+-	switch (arg->i) {
+-	case 0: geo.x -= WINMOVE_STEP_PX; break;
+-	case 1: geo.x += WINMOVE_STEP_PX; break;
+-	case 2: geo.y -= WINMOVE_STEP_PX; break;
+-	case 3: geo.y += WINMOVE_STEP_PX; break;
+-	default: return;
+-	}
+-	resize(c, geo, 1);
+-}
+-
+-void
+-resizewinbykeys(const Arg *arg)
+-{
+-	Client *c = focustop(selmon);
+-	struct wlr_box geo;
+-	int minw, minh;
+-
+-	if (!c || !c->mon || c->isfullscreen || c->isfakefullscreen)
+-		return;
+-	if (!c->isfloating)
+-		setfloating(c, 1);
+-
+-	minw = 1 + 2 * (int)c->bw;
+-	minh = 1 + 2 * (int)c->bw;
+-	geo = c->geom;
+-	switch (arg->i) {
+-	case 0: geo.width = MAX(minw, geo.width - WINRESIZE_STEP_PX); break;
+-	case 1: geo.width += WINRESIZE_STEP_PX; break;
+-	case 2: geo.height = MAX(minh, geo.height - WINRESIZE_STEP_PX); break;
+-	case 3: geo.height += WINRESIZE_STEP_PX; break;
+-	default: return;
+-	}
+-	resize(c, geo, 1);
+-}
+-
+ void
+ movecanvasmouse(const Arg *arg)
+ {
+@@ -7215,7 +6930,7 @@
+ inertia_candidate(Client *c, Monitor *m)
+ {
+ 	/* An opening window already occupies its final box; its animated copy follows it. */
+-	if (!VISIBLEON(c, m) || c->isfullscreen || c->isfakefullscreen
++	if (!VISIBLEON(c, m) || c->isfullscreen
+ 			|| c == waiting_geo_client || !client_surface(c)->mapped
+ 			|| (!c->scene->node.enabled && !c->opening))
+ 		return false;
+@@ -8097,8 +7812,8 @@
+ 		return;
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+-		if (!waiting_geo_client)
+-			return;
++	if (!waiting_geo_client)
++		return;
+ 
+ 	spawnregion_active = 1;
+ 	has_pending_spawn_geo = 0;
+diff -ruN a/src/region.h b/src/region.h
+--- a/src/region.h
++++ b/src/region.h
+@@ -110,7 +110,7 @@
+ 		return false;
+ 	region_drop_outline();
+ 	/* Keep the ordinary focus path for a window we must not move. */
+-	if (!c->mon || c->isfullscreen || c->isfakefullscreen || c->special
++	if (!c->mon || c->isfullscreen || c->special
+ 			|| client_is_unmanaged(c) || client_get_parent(c))
+ 		return false;
+ 	openanim_abort(c);

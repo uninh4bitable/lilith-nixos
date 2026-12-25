@@ -1,0 +1,56 @@
+# The system under the desktop. Nothing here that the desktop does not need.
+{ lib, pkgs, user, ... }:
+{
+  nix = {
+    settings = {
+      experimental-features = [ "nix-command" "flakes" ];
+      auto-optimise-store = true;
+      trusted-users = [ "@wheel" ];
+    };
+    gc = { automatic = true; dates = "weekly"; options = "--delete-older-than 14d"; };
+    channel.enable = false;
+  };
+
+  # What NixOS adds by itself and nobody here uses.
+  environment.defaultPackages = [ ];
+  documentation = { nixos.enable = false; doc.enable = false; info.enable = false; };
+  programs.command-not-found.enable = false;
+  services.speechd.enable = false;
+  boot.enableContainers = false;
+  xdg.sounds.enable = false;
+
+  boot.kernelPackages = pkgs.linuxPackages_zen;
+  boot.kernelParams = [ "quiet" "loglevel=3" "zswap.enabled=0" ];
+  zramSwap = { enable = true; algorithm = "zstd"; memoryMax = 4 * 1024 * 1024 * 1024; priority = 100; };
+
+  networking.networkmanager.enable = true;
+  # Nothing waits for the network at boot.
+  systemd.services.NetworkManager-wait-online.enable = false;
+  hardware.bluetooth.enable = true;
+  hardware.enableRedistributableFirmware = true;
+
+  services.dbus.implementation = "broker";
+  services.upower.enable = true;
+  services.power-profiles-daemon.enable = true;
+  security.polkit.enable = true;
+
+  services.pipewire = {
+    enable = true;
+    alsa.enable = true;
+    pulse.enable = true;
+    wireplumber.enable = true;
+  };
+  services.pulseaudio.enable = false;
+
+  i18n.defaultLocale = "en_US.UTF-8";
+  console.keyMap = "us";
+
+  users.users.${user} = {
+    isNormalUser = true;
+    uid = 1000;
+    extraGroups = [ "wheel" "networkmanager" "gamemode" ];
+    shell = pkgs.zsh;
+  };
+
+  system.stateVersion = "27.05";
+}

@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Wed, 23 Dec 2026 15:30:00 -0400
+Subject: [PATCH] realwall: a slow step goes along with a frame that is drawn anyway
+
+A frame costs the compositor nearly the same however little changes in it. The eye takes
+15 steps a second at rest and the bar of the shell as many, each at its own time, so the
+output was composed 30 times. They fall into step now: `shared` in `lilithctl debug` counts
+the steps that had no frame of their own.
+
+---
+diff --git a/src/ipc.h b/src/ipc.h
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -473,11 +473,11 @@
+ 	wl_list_for_each(m, &mons, link)
+ 		if (m->rw)
+ 			ipc_buf_printf(b, "realwall %s object=%s spin=%d inverted=%d paused=%d moving=%d due=%d timer=%d "
+-					"steps=%lu paints=%lu frames=%lu ticks=%lu\n",
++					"steps=%lu paints=%lu frames=%lu ticks=%lu shared=%lu\n",
+ 					m->wlr_output->name, realwall_objects[realwall.object], realwall.spin, realwall.inverted,
+ 					realwall_paused(m->rw), rw_moving(m->rw->wall), m->rw->due, m->rw->armed,
+ 					m->rw->steps, m->rw->paints, m->rw->frames,
+-					m->rw->ticks);
++					m->rw->ticks, m->rw->shared);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+diff --git a/src/realwall.h b/src/realwall.h
+--- a/src/realwall.h
++++ b/src/realwall.h
+@@ -21,11 +21,14 @@
+ 	double scale;
+ 	Camera cam;
+ 	bool due, armed;
++	/* When it took its last step, and whether the next one waits for somebody else's frame. */
++	uint64_t last;
++	bool waits;
+ 	/* The frame being rendered, from realwall_prepare to realwall_paint. */
+ 	struct wlr_buffer *target;
+ 	RwPlace place;
+ 	pixman_region32_t visible;
+-	unsigned long steps, paints, frames, ticks;
++	unsigned long steps, paints, frames, ticks, shared;
+ };
+ 
+ static const char *const realwall_objects[] = {[RW_RING] = "ring", [RW_PLANET] = "planet", [RW_EYE] = "eye"};
+@@ -138,24 +141,50 @@
+ 	pixman_region32_union_rect(damage, damage, box.x, box.y, (unsigned)box.width, (unsigned)box.height);
+ }
+ 
++/* This frame is drawn for something else. A step that is nearly due goes along with it; one that is
++ * not waits a little longer than its pace for the next such frame. That way two slow things fall
++ * into step, and the output is composed once for both instead of once for each. */
++static bool
++realwall_share(struct RwView *v, uint64_t now)
++{
++	uint64_t ms = rw_pace(v->wall), gone = (now - v->last) / 1000000;
++
++	if (!v->armed || !ms
++			|| !pixman_region32_not_empty(&v->m->scene_output->WLR_PRIVATE.pending_commit_damage))
++		return false;
++	if (gone * 4 >= ms * 3) {
++		realwall_disarm(v);
++		v->shared++;
++		return true;
++	}
++	if (!v->waits)
++		v->waits = wl_event_source_timer_update(v->timer, (int)(ms + ms / 4)) == 0;
++	return false;
++}
++
+ static void
+ realwall_frame(Monitor *m)
+ {
+ 	struct RwView *v = m->rw;
+-	uint64_t period;
++	uint64_t period, ns;
+ 	uint32_t did;
+ 	struct timespec now;
+ 
+-	if (!v || !v->due)
++	if (!v)
++		return;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	ns = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
++	if (!v->due && !realwall_share(v, ns))
+ 		return;
+ 	v->due = false;
+ 	if (realwall_paused(v)) {
+ 		rw_halt(v->wall);
+ 		return;
+ 	}
+-	clock_gettime(CLOCK_MONOTONIC, &now);
+ 	period = m->wlr_output->refresh > 0 ? 1000000000000ull / (uint64_t)m->wlr_output->refresh : 16666667;
+-	did = rw_step(v->wall, (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec, period);
++	did = rw_step(v->wall, ns, period);
++	v->last = ns;
++	v->waits = false;
+ 	v->steps++;
+ 	if (did & (RW_OBJECT | RW_SKY))
+ 		realwall_show(v, did & RW_SKY);

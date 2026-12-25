@@ -1,0 +1,13 @@
+[package]
+name = "real-wall"
+version = "0.1.0"
+description = "Reactive ASCII ring and ringed planet, linked into Lilith"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Linked into the compositor by scripts/lilith/build.sh; the rlib is for the tests.
+[lib]
+name = "real_wall"
+crate-type = ["staticlib", "rlib"]

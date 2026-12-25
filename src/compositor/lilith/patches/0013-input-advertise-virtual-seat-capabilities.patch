@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 15:13:48 -0400
+Subject: [PATCH 13/13] input: advertise virtual seat capabilities
+
+The virtual handlers do not pass through inputdevice. Advertise each
+new capability even when the seat started without physical devices,
+preserving the capabilities of devices already present.
+---
+ src/lilith.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 584a05c..b6386c8 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -4595,6 +4595,7 @@ virtualkeyboard(struct wl_listener *listener, void *data)
+ 	LISTEN(&kb->keyboard.base.events.destroy, &group->destroy, destroykeyboardgroup);
+ 
+ 	wlr_keyboard_group_add_keyboard(group->wlr_group, &kb->keyboard);
++	wlr_seat_set_capabilities(seat, seat->capabilities | WL_SEAT_CAPABILITY_KEYBOARD);
+ }
+ 
+ void
+@@ -4606,6 +4607,7 @@ virtualpointer(struct wl_listener *listener, void *data)
+ 	wlr_cursor_attach_input_device(cursor, device);
+ 	if (event->suggested_output)
+ 		wlr_cursor_map_input_to_output(cursor, device, event->suggested_output);
++	wlr_seat_set_capabilities(seat, seat->capabilities | WL_SEAT_CAPABILITY_POINTER);
+ }
+ 
+ Monitor *
+-- 
+2.56.1
+

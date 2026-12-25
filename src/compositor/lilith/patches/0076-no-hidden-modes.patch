@@ -1,0 +1,1044 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 12:20:00 -0400
+Subject: [PATCH] no modes that nothing chooses
+
+Interactive spawn, the other styles of the region, rules by app id, the second table of tablet buttons, the ways to
+fit a wallpaper, and settings that had one value from the start. The requests focus-title, center, scanout, bar and
+quit had no caller. The keys that centre a window and end the session stay.
+---
+diff --git a/src/abyss.h b/src/abyss.h
+index 8da8fb7..41f0d6c 100644
+--- a/src/abyss.h
++++ b/src/abyss.h
+@@ -133,7 +133,7 @@ abyss_kin(Client *a, Client *b)
+ static bool
+ abyss_may(Client *c)
+ {
+-	return c->id && c->mon && !c->special && !client_is_unmanaged(c) && c != waiting_geo_client
++	return c->id && c->mon && !c->special && !client_is_unmanaged(c)
+ 			&& client_surface(c)->mapped;
+ }
+ 
+diff --git a/src/chronos.h b/src/chronos.h
+index 14be33d..3b857e6 100644
+--- a/src/chronos.h
++++ b/src/chronos.h
+@@ -51,7 +51,7 @@ chronos_client(uint64_t id)
+ static bool
+ chronos_member(Client *c)
+ {
+-	return c->id && c->mon && c != waiting_geo_client && !c->special
++	return c->id && c->mon && !c->special
+ 			&& client_surface(c)->mapped;
+ }
+ 
+diff --git a/src/ipc.h b/src/ipc.h
+index 5538791..4445262 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -8,16 +8,13 @@
+  *   subscribe | state             state stream / one state object
+  *   focus APP_ID                  focus the first window with that app id and pan it
+  *                                 into view; "err none" if absent
+- *   focus-title TITLE             the same, matching the exact window title
+  *   activewindow                  focused window: app id, title, on-screen box
+- *   place X Y W H                 geometry (layout coordinates) for the window waiting for
+- *                                 its spawn region, or else for the next window to map
+- *   close | fullscreen | center | home | zoomfit | zoomreset | zoom DELTA
++ *   place X Y W H                 geometry (layout coordinates) of the next window to map
++ *   close | fullscreen | home | zoomfit | zoomreset | zoom DELTA
+  *   camera [OUTPUT]               centre relative to home (+right, +down), zoom, size
+  *   camera-goto X Y ZOOM [OUTPUT] move the view, defaulting to the focused output
+  *   dpms on|off|toggle            all outputs
+- *   animations on|off|toggle      open/close, canvas and zoom animations (Game Mode);
+- *                                 needs a config that maps animate* to `animations`
++ *   animations on|off|toggle      open/close, canvas and zoom animations (Game Mode)
+  *   animations SCALE              how long they take, 0.01..10 times what the config says
+  *   abyss                         the stored windows (JSON): place 1..9, id, app id, title
+  *   abyss send N [ID]             the black hole takes the focused window, or this one, to place N
+@@ -36,7 +33,6 @@
+  *   realwall WORD...              on, off, ring, planet, eye, reactive, spin, normal, inverted: the
+  *                                 ASCII object in place of the image; a wallpaper set meanwhile
+  *                                 shows on "off"
+- *   quit                          end the session
+  *
+  * A client that cannot keep up (full socket buffer) is dropped; shells reconnect. */
+ 
+@@ -370,15 +366,13 @@ ipc_notify(void)
+ 
+ /* First mapped window whose app id (exact, then case-insensitive) or title matches. */
+ static Client *
+-ipc_find(const char *key, int by_title)
++ipc_find(const char *key)
+ {
+ 	Client *c;
+ 
+ 	wl_list_for_each(c, &clients, link)
+-		if (client_surface(c)->mapped && !strcmp(by_title ? client_get_title(c) : client_get_appid(c), key))
++		if (client_surface(c)->mapped && !strcmp(client_get_appid(c), key))
+ 			return c;
+-	if (by_title)
+-		return NULL;
+ 	wl_list_for_each(c, &clients, link)
+ 		if (client_surface(c)->mapped && !strcasecmp(client_get_appid(c), key))
+ 			return c;
+@@ -443,10 +437,8 @@ ipc_debug(IpcBuf *b)
+ 	ipc_buf_printf(b, "cursor_shape=%s cycle=%d melting=%d born=%lu drawn=%lu late=%lu\n",
+ 			parasite.shape ? parasite.shape->name : cursor_want.name ? cursor_want.name : "client",
+ 			parasite.ticking, parasite.melting, parasite.born, parasite.drawn, parasite.late);
+-	ipc_buf_printf(b, "cursor_mode=%u locked=%d waiting_geo=%s pending_geo=%d spawnregion=%d "
+-			"resize_skips=%lu\n", cursor_mode, locked,
+-			waiting_geo_client ? client_get_appid(waiting_geo_client) : "-",
+-			has_pending_spawn_geo, spawnregion_active, ipc_dbg_resize_skips);
++	ipc_buf_printf(b, "cursor_mode=%u locked=%d pending_geo=%d resize_skips=%lu\n",
++			cursor_mode, locked, has_pending_spawn_geo, ipc_dbg_resize_skips);
+ 	{
+ 		struct wlr_surface *ks = seat->keyboard_state.focused_surface;
+ 		Client *kc = NULL;
+@@ -462,12 +454,11 @@ ipc_debug(IpcBuf *b)
+ 	wl_list_for_each(m, &mons, link)
+ 		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f "
+ 				"commit_seq=%" PRIu32 " cursor_commits=%lu commit_failures=%lu direct_scanout=%d tearing=%d "
+-				"foreign=%d exporter=%s scanout=%s inertia=%d\n",
++				"foreign=%d exporter=%s inertia=%d\n",
+ 				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
+ 				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y,
+ 				m->wlr_output->commit_seq, m->cursor_commits, m->commit_failures, m->direct_scanout, m->tearing,
+ 				m->foreign, m->exporter[0] ? m->exporter : "-",
+-				scanout_policy == ScanoutAll ? "on" : scanout_policy == ScanoutOff ? "off" : "native",
+ 				m->inertia_ms != 0);
+ 	wl_list_for_each(m, &mons, link)
+ 		if (m->rw)
+@@ -638,8 +629,8 @@ ipc_handle(IpcClient *cl, char *line)
+ 		r = b.s ? ipc_write(cl, b.s, b.len) : -1;
+ 		free(b.s);
+ 		return r;
+-	} else if (!strcmp(line, "focus") || !strcmp(line, "focus-title")) {
+-		Client *c = *arg ? ipc_find(arg, line[5] == '-') : NULL;
++	} else if (!strcmp(line, "focus")) {
++		Client *c = *arg ? ipc_find(arg) : NULL;
+ 		if (!c) {
+ 			reply = "err none\n";
+ 		} else {
+@@ -655,25 +646,11 @@ ipc_handle(IpcClient *cl, char *line)
+ 		} else {
+ 			pending_spawn_geo = (struct wlr_box){ x, y, w, h };
+ 			has_pending_spawn_geo = 1;
+-			if (waiting_geo_client) {
+-				Client *c = waiting_geo_client;
+-				c->isfloating = 1;
+-				resize(c, pending_spawn_geo, 0);
+-				wlr_scene_node_set_enabled(&c->scene->node, 1);
+-				waiting_geo_client = NULL;
+-				has_pending_spawn_geo = 0;
+-				spawnregion_active = 0;
+-				cursor_grip(NULL);
+-				focusclient(c, 1);
+-				inertia_spawn(c);
+-			}
+ 		}
+ 	} else if (!strcmp(line, "close")) {
+ 		killclient(&a);
+ 	} else if (!strcmp(line, "fullscreen")) {
+ 		togglefullscreen(&a);
+-	} else if (!strcmp(line, "center")) {
+-		centerwindow(&a);
+ 	} else if (!strcmp(line, "home")) {
+ 		homecanvas(&a);
+ 	} else if (!strcmp(line, "zoomfit")) {
+@@ -695,34 +672,15 @@ ipc_handle(IpcClient *cl, char *line)
+ 			ipc_dpms(-1);
+ 		else
+ 			reply = "err on|off|toggle\n";
+-	} else if (!strcmp(line, "scanout")) {
+-		/* native: own-GPU buffers only (default); on: any buffer; off: always composite. */
+-		if (!strcmp(arg, "native"))
+-			scanout_policy = ScanoutNative;
+-		else if (!strcmp(arg, "on"))
+-			scanout_policy = ScanoutAll;
+-		else if (!strcmp(arg, "off"))
+-			scanout_policy = ScanoutOff;
+-		else
+-			reply = "err native|on|off\n";
+-		if (strncmp(reply, "err", 3)) {
+-			Monitor *m;
+-
+-			wl_list_for_each(m, &mons, link)
+-				wlr_output_schedule_frame(m->wlr_output);
+-		}
+ 	} else if (!strcmp(line, "animations")) {
+-#ifdef LILITH_RUNTIME_ANIMATIONS
+ 		if (!strcmp(arg, "on"))
+ 			animations = 1;
+ 		else if (!strcmp(arg, "off"))
+ 			animations = 0;
+ 		else if (!strcmp(arg, "toggle"))
+ 			animations = !animations;
+-#ifdef LILITH_ANIMATION_SCALE
+ 		else if (atof(arg) >= 0.01 && atof(arg) <= 10.0)
+ 			animationscale = atof(arg);
+-#endif
+ 		else
+ 			reply = "err on|off|toggle|SCALE\n";
+ 		if (!animations)
+@@ -732,9 +690,6 @@ ipc_handle(IpcClient *cl, char *line)
+ 		else
+ 			cursor_freeze();
+ 		realwall_wake_all();
+-#else
+-		reply = "err unsupported\n";
+-#endif
+ 	} else if (!strcmp(line, "spawn")) {
+ 		const char *argv[] = { "/bin/sh", "-c", arg, NULL };
+ 		if (!*arg) {
+@@ -754,10 +709,6 @@ ipc_handle(IpcClient *cl, char *line)
+ 	} else if (!strcmp(line, "realwall")) {
+ 		if (!realwall_command(arg))
+ 			reply = "err on|off|ring|planet|reactive|spin\n";
+-	} else if (!strcmp(line, "quit")) {
+-		ipc_write(cl, reply, strlen(reply));
+-		quit(&a);
+-		return 0;
+ 	} else {
+ 		snprintf(err, sizeof(err), "err unknown request '%.100s'\n", line);
+ 		reply = err;
+@@ -953,15 +904,10 @@ palette_reload(void)
+ 		else
+ 			client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
+ 	}
+-#if SPAWNREGION_STYLE == 2
+-	{
+-		int i;
+-		for (i = 0; i < 8; i++)
+-			if (spawnregion_border[i])
+-				wlr_scene_rect_set_color(spawnregion_border[i], i < 4
+-						? spawnregion_outer_border_color : spawnregion_inner_border_color);
+-	}
+-#endif
++	for (int i = 0; i < 8; i++)
++		if (spawnregion_border[i])
++			wlr_scene_rect_set_color(spawnregion_border[i], i < 4
++					? spawnregion_outer_border_color : spawnregion_inner_border_color);
+ 	chronos_outline();
+ 	nexus_symbols();
+ }
+diff --git a/src/lilith.c b/src/lilith.c
+index 75d3f77..9b9aae9 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -276,7 +276,6 @@ struct Monitor {
+ 	int tear_backoff; /* frames to wait before probing async flips again */
+ 	char exporter[32]; /* dmabuf exporter of our own buffers on this output, e.g. "i915" */
+ 	bool foreign; /* last frame had a full-output buffer from another GPU */
+-	bool scanout_locked; /* we hold a wlr_output_lock_attach_render on it */
+ 	bool async_hint, tearing;
+ 	struct wlr_buffer *shown; /* our last composed frame, while it is on screen */
+ 	uint32_t shown_seq;
+@@ -333,13 +332,6 @@ typedef struct {
+ 	struct wl_listener destroy;
+ } PointerConstraint;
+ 
+-typedef struct {
+-	const char *id;
+-	const char *title;
+-	int isfloating;
+-	int monitor;
+-} Rule;
+-
+ typedef struct {
+ 	struct wlr_scene_tree *scene;
+ 
+@@ -349,22 +341,8 @@ typedef struct {
+ 	struct wl_listener destroy;
+ } SessionLock;
+ 
+-typedef struct {
+-	uint32_t button;
+-	uint32_t state;
+-	void (*func)(const Arg *);
+-	const Arg arg;
+-} TabletPadButton;
+-
+-typedef struct {
+-	uint32_t button;
+-	uint32_t state;
+-	void (*func)(const Arg *);
+-	const Arg arg;
+-} TabletButton;
+-
+ static void applybounds(Client *c, struct wlr_box *bbox);
+-static void applyrules(Client *c);
++static void assignmon(Client *c);
+ static void client_border(Client *c, bool on);
+ static void arrange(Monitor *m);
+ static void arrangelayer(Monitor *m, struct wl_list *list,
+@@ -589,10 +567,9 @@ static InertiaView inertia_view(Monitor *m);
+ static void canvas_inertia_grab_begin(void);
+ static void canvas_inertia_release(Monitor *m);
+ static void canvas_inertia_step(Monitor *m);
+-static void spawnregion(const Arg *arg);
+ static void spawnapp(const Arg *arg);
+ static void raiseapp(const Arg *arg);
+-static Client *ipc_find(const char *key, int by_title);
++static Client *ipc_find(const char *key);
+ static void region_start(const Arg *arg);
+ static void spawnregion_update_rect(void);
+ static void spawnregion_finish(void);
+@@ -692,13 +669,10 @@ static int canvas_panning = 0;
+ static double canvas_pan_last_x = 0, canvas_pan_last_y = 0;
+ static float canvas_pan_multiplier = 1.0f;
+ static float canvas_pan_accum_x = 0.0f, canvas_pan_accum_y = 0.0f;
+-static int spawnregion_active = 0;
+ static double spawnregion_x1 = 0, spawnregion_y1 = 0;
+ static double spawnregion_x2 = 0, spawnregion_y2 = 0;
+-static struct wlr_scene_rect *spawnregion_rect = NULL;
+ static struct wlr_box pending_spawn_geo = {0};
+ static int has_pending_spawn_geo = 0;
+-Client *waiting_geo_client = NULL;
+ 
+ static struct wlr_output_layout *output_layout;
+ static struct wlr_box sgeom;
+@@ -772,14 +746,7 @@ static int xc_pipe[2] = {-1, -1};
+ #include "palette.h"
+ #include "config.h"
+ 
+-#if SPAWNREGION_STYLE == 2
+-static struct wlr_scene_rect *spawnregion_border[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+-#endif
+-
+-
+-#ifndef zoomnearest
+-#define zoomnearest 1
+-#endif
++static struct wlr_scene_rect *spawnregion_border[8];
+ 
+ #include "client.h"
+ #include "wallpaper.h"
+@@ -816,10 +783,6 @@ camera_get(Monitor *m)
+ 
+ #include "realwall.h"
+ 
+-/* Direct scan-out policy (rendermon), also set over IPC. */
+-enum { ScanoutNative, ScanoutAll, ScanoutOff };
+-static int scanout_policy = ScanoutNative;
+-
+ #include "special.h"
+ #include "cursor_theme.h"
+ #include "region.h"
+@@ -855,31 +818,12 @@ client_border(Client *c, bool on)
+ 	c->bw = c->ibw + c->obw;
+ }
+ 
++/* A new window goes to the focused output. */
+ void
+-applyrules(Client *c)
++assignmon(Client *c)
+ {
+-	const char *appid, *title;
+-	int i;
+-	const Rule *r;
+-	Monitor *mon = selmon, *m;
+-
+-	appid = client_get_appid(c);
+-	title = client_get_title(c);
+-
+-	for (r = rules; r < END(rules); r++) {
+-		if ((!r->title || strstr(title, r->title))
+-				&& (!r->id || strstr(appid, r->id))) {
+-			c->isfloating = r->isfloating;
+-			i = 0;
+-			wl_list_for_each(m, &mons, link) {
+-				if (r->monitor == i++)
+-					mon = m;
+-			}
+-		}
+-	}
+-
+-	c->isfloating |= client_is_float_type(c);
+-	setmon(c, mon);
++	c->isfloating = client_is_float_type(c);
++	setmon(c, selmon);
+ }
+ 
+ void
+@@ -893,7 +837,7 @@ arrange(Monitor *m)
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->mon == m) {
+ 			if (!c->isfullscreen)
+-				wlr_scene_node_set_enabled(&c->scene->node, VISIBLEON(c, m) && c != waiting_geo_client && !c->opening && !c->arriving);
++				wlr_scene_node_set_enabled(&c->scene->node, VISIBLEON(c, m) && !c->opening && !c->arriving);
+ 			client_set_suspended(c, !VISIBLEON(c, m));
+ 		}
+ 	}
+@@ -1204,15 +1148,6 @@ buttonpress(struct wl_listener *listener, void *data)
+ 				&& !seat->pointer_state.focused_surface))
+ 			break;
+ 
+-		if (spawnregion_active && event->button == BTN_LEFT) {
+-			spawnregion_x1 = cursor->x;
+-			spawnregion_y1 = cursor->y;
+-			spawnregion_x2 = cursor->x;
+-			spawnregion_y2 = cursor->y;
+-			cursor_mode = CurSpawnRegion;
+-			return;
+-		}
+-
+ 		if (special.shown && click == ClkRoot)
+ 			break;
+ 		/* A second button of a drag goes to the window dragged from, not to the one below. */
+@@ -1228,7 +1163,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ 				if (b->func == region_start && (!selmon || surface || active_constraint
+ 						|| seat->drag || wlr_seat_pointer_has_grab(seat)
+ 						|| seat->pointer_state.button_count || exclusive_focus
+-						|| waiting_geo_client || grabc || canvas_panning))
++						|| grabc || canvas_panning))
+ 					break;
+ 				b->func(&b->arg);
+ 				return;
+@@ -1245,10 +1180,6 @@ buttonpress(struct wl_listener *listener, void *data)
+ 				queue_pointer_refresh();
+ 				return;
+ 			}
+-			if (cursor_mode == CurSpawnRegion) {
+-				spawnregion_finish();
+-				return;
+-			}
+ 			inertia_go = (cursor_mode == CurMove);
+ 			cursor_grip(NULL);
+ 			cursor_mode = CurNormal;
+@@ -1310,8 +1241,8 @@ checkidleinhibitor(struct wlr_surface *exclude)
+ 		struct wlr_surface *surface = wlr_surface_get_root_surface(inhibitor->surface);
+ 		struct wlr_scene_tree *tree = surface->data;
+ 		/* No tree: one without a role counts, one that is not mapped (any more) does not. */
+-		if (exclude != surface && (bypass_surface_visibility || (!tree ? !surface->role
+-				: wlr_scene_node_coords(&tree->node, &unused_lx, &unused_ly)))) {
++		if (exclude != surface && (!tree ? !surface->role
++				: wlr_scene_node_coords(&tree->node, &unused_lx, &unused_ly))) {
+ 			inhibited = 1;
+ 			break;
+ 		}
+@@ -1571,7 +1502,7 @@ commitnotify(struct wl_listener *listener, void *data)
+ 		client_border(c, true);
+ 		windowfx_warm();
+ 		if (!special_program(c) && !special_member(client_get_parent(c)))
+-			applyrules(c);
++			assignmon(c);
+ 		else if (selmon)
+ 			client_set_scale(client_surface(c), selmon->wlr_output->scale);
+ 		if (c->mon) {
+@@ -2289,8 +2220,7 @@ project_tree(Client *c, struct wlr_scene_tree *tree, int x, int y,
+ 		wlr_scene_buffer_set_dest_size(buf, dst.width, dst.height);
+ 		if (moved)
+ 			wlr_scene_surface_update_opaque_region(ss);
+-		wlr_scene_buffer_set_filter_mode(buf, zoomnearest && !c->isfullscreen
+-				? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
++		wlr_scene_buffer_set_filter_mode(buf, WLR_SCALE_FILTER_BILINEAR);
+ 	}
+ }
+ 
+@@ -3285,7 +3215,7 @@ openanim_reveal(Client *c)
+ {
+ 	if (c->scene && c->mon) {
+ 		wlr_scene_node_set_enabled(&c->scene->node,
+-				(c->special || VISIBLEON(c, c->mon)) && c != waiting_geo_client);
++				c->special || VISIBLEON(c, c->mon));
+ 		queue_pointer_refresh();
+ 	}
+ }
+@@ -3385,8 +3315,7 @@ pointer_points(Monitor *m)
+ }
+ 
+ /* Open a new window where the pointer is (spawnatcursor), or else in the middle of the visible
+- * canvas, instead of waiting for a region to be drawn (spawninteractive = 0). It keeps the size it
+- * asked for; one that asked for none gets 60 % of the monitor. Coordinates follow the spawn region's:
++ * canvas. It keeps the size it asked for; one that asked for none gets 60 % of the monitor. Coordinates follow the spawn region's:
+  * screen space converted through the monitor's zoom, so the window lands where the user is looking at
+  * any zoom level. All of it is in view, and the pointer is always in it: that is where the focus
+  * follows it to. A dialog belongs to its window and not to the pointer. */
+@@ -3534,7 +3463,7 @@ mapnotify(struct wl_listener *listener, void *data)
+ 		c->isfloating = 1;
+ 		setmon(c, p->mon);
+ 	} else {
+-		applyrules(c);
++		assignmon(c);
+ 	}
+ 	if (launch && launch->mon != c->mon)
+ 		setmon(c, launch->mon);
+@@ -3547,7 +3476,7 @@ mapnotify(struct wl_listener *listener, void *data)
+ 		setfullscreen(c, 1);
+ 
+ 	if (!client_is_unmanaged(c)) {
+-		if (c->isfullscreen || waiting_geo_client) {
++		if (c->isfullscreen) {
+ 			wlr_scene_node_set_enabled(&c->scene->node, 1);
+ 		} else if (launch || c->early_region.width > 0) {
+ 			c->isfloating = 1;
+@@ -3561,12 +3490,8 @@ mapnotify(struct wl_listener *listener, void *data)
+ 				c->mon = selmon;
+ 			if (c->mon)
+ 				c->geom = pending_spawn_geo;
+-		} else if (!spawninteractive) {
+-			spawncentred(c);
+ 		} else {
+-			wlr_scene_node_set_enabled(&c->scene->node, 0);
+-			waiting_geo_client = c;
+-			spawnregion(NULL);
++			spawncentred(c);
+ 		}
+ 	}
+ mapped:
+@@ -3729,7 +3654,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 	if (cursor_mode == CurMove) {
+ 		if (canvas_panning) {
+ 			double raw_dx, raw_dy;
+-			double pdx_f, pdy_f;
+ 			int pdx, pdy;
+ 			if (!selmon) {
+ 				canvas_panning = 0;
+@@ -3743,17 +3667,8 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 				camera_stop(selmon);
+ 			canvas_pan_last_x = cursor->x;
+ 			canvas_pan_last_y = cursor->y;
+-			if (movecanvasmouse_multiplier_is_affected_by_zoom) {
+-				double s = selmon->zoom_scale;
+-				if (fabs(s) < 1e-9) s = 1.0;
+-				pdx_f = raw_dx * canvas_pan_multiplier / s;
+-				pdy_f = raw_dy * canvas_pan_multiplier / s;
+-			} else {
+-				pdx_f = raw_dx * canvas_pan_multiplier;
+-				pdy_f = raw_dy * canvas_pan_multiplier;
+-			}
+-			canvas_pan_accum_x += (float)pdx_f;
+-			canvas_pan_accum_y += (float)pdy_f;
++			canvas_pan_accum_x += (float)(raw_dx * canvas_pan_multiplier);
++			canvas_pan_accum_y += (float)(raw_dy * canvas_pan_multiplier);
+ 			pdx = (int)canvas_pan_accum_x;
+ 			pdy = (int)canvas_pan_accum_y;
+ 			canvas_pan_accum_x -= pdx;
+@@ -3831,7 +3746,7 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
+ 		wlr_relative_pointer_manager_v1_send_relative_motion(
+ 				relative_pointer_mgr, seat, (uint64_t)time * 1000,
+ 				input_dx, input_dy, dx_unaccel, dy_unaccel);
+-	if (!surface && !seat->drag && !spawnregion_active)
++	if (!surface && !seat->drag)
+ 		cursor_named("default");
+ 
+ 	tether_point(c);
+@@ -4192,7 +4107,7 @@ retryframe(void *data)
+ /* Direct scan-out of a buffer that another GPU exported (PRIME: an NVIDIA game on an Intel
+  * display) showed stale frames: the camera shook whenever the mouse moved it. Such buffers are
+  * composited by the display GPU, as Hyprland and Plasma do; its own buffers still go straight
+- * to the plane. `lilithctl scanout on|off|native` overrides this, for comparisons. */
++ * to the plane. */
+ /* The driver that exported a dmabuf, from the kernel's fdinfo ("i915"; "drm" for nvidia-drm). */
+ static int
+ dmabuf_exporter(int fd, char *name, size_t len)
+@@ -4358,15 +4273,11 @@ rendermon(struct wl_listener *listener, void *data)
+ 	m->async_hint = false;
+ 	{
+ 		struct ForeignScan fs = {.m = m, .foreign = false};
+-		bool lock;
+-
+-		if (scanout_policy == ScanoutNative)
+-			wlr_scene_node_for_each_buffer(&scene->tree.node, foreign_buffer_iter, &fs);
+-		m->foreign = fs.foreign;
+-		lock = scanout_policy == ScanoutOff || fs.foreign;
+-		if (lock != m->scanout_locked) {
+-			wlr_output_lock_attach_render(m->wlr_output, lock);
+-			m->scanout_locked = lock;
++
++		wlr_scene_node_for_each_buffer(&scene->tree.node, foreign_buffer_iter, &fs);
++		if (fs.foreign != m->foreign) {
++			wlr_output_lock_attach_render(m->wlr_output, fs.foreign);
++			m->foreign = fs.foreign;
+ 		}
+ 	}
+ 	if (!wlr_scene_output_build_state(m->scene_output, &pending, NULL))
+@@ -4639,10 +4550,8 @@ setmon(Client *c, Monitor *m)
+ 		if (VISIBLEON(c, m) && client_surface(c)->mapped)
+ 			m->canvas_focused = false;
+ 
+-#if CENTER_NEW_WINDOWS
+ 		c->prev.x = (m->w.width - c->prev.width) / 2 + m->w.x;
+ 		c->prev.y = (m->w.height - c->prev.height) / 2 + m->w.y;
+-#endif
+ 		setfullscreen(c, c->isfullscreen);
+ 		setfloating(c, c->isfloating);
+ 		c->home_cx = m->canvas.cx;
+@@ -4884,13 +4793,8 @@ tagmon(const Arg *arg)
+ 	}
+ }
+ 
+-#ifndef MAGNET_SNAP_DIST
+ #define MAGNET_SNAP_DIST 12
+-#endif
+-
+-#ifndef ALIGN_SNAP_DIST
+ #define ALIGN_SNAP_DIST 60
+-#endif
+ 
+ /* While the held window shoves, the magnet neither holds it off a window it
+  * touches or reaches into, which is about to be pushed, nor pulls it toward one
+@@ -5004,12 +4908,8 @@ snap_edges(Client *c, Monitor *m, int *nx, int *ny)
+ 	*ny += best_dy;
+ }
+ 
+-#ifndef RESIZE_MAGNET_SNAP_DIST
+ #define RESIZE_MAGNET_SNAP_DIST 48
+-#endif
+-#ifndef RESIZE_MAGNET_RELEASE_DIST
+ #define RESIZE_MAGNET_RELEASE_DIST 80
+-#endif
+ 
+ static void
+ resize_magnetically(Client *c, Monitor *m, struct wlr_box *geo)
+@@ -5238,8 +5138,6 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	detached:
+-	if (c == waiting_geo_client)
+-		waiting_geo_client = NULL;
+ 
+ 	wl_list_remove(&c->output_sample.link);
+ 	wl_list_remove(&c->output_sample_destroy.link);
+@@ -5930,9 +5828,7 @@ homecanvas(const Arg *arg)
+ 	zoom_apply(selmon);
+ }
+ 
+-#ifndef MOVE_CANVAS_STEP
+ #define MOVE_CANVAS_STEP 120
+-#endif
+ 
+ void
+ movecanvas(const Arg *arg)
+@@ -6178,7 +6074,7 @@ inertia_candidate(Client *c, Monitor *m)
+ {
+ 	/* An opening window already occupies its final box; its animated copy follows it. */
+ 	if (!VISIBLEON(c, m) || c->isfullscreen
+-			|| c == waiting_geo_client || !client_surface(c)->mapped
++			|| !client_surface(c)->mapped
+ 			|| (!c->scene->node.enabled && !c->opening))
+ 		return false;
+ #ifdef XWAYLAND
+@@ -6214,16 +6110,6 @@ inertia_movable(Client *c)
+ 	return c->isfloating && !c->group;
+ }
+ 
+-#ifndef inertiashove
+-#define inertiashove 1
+-#endif
+-#ifndef inertiaevict
+-#define inertiaevict 1
+-#endif
+-#ifndef inertiaghostappid
+-#define inertiaghostappid "birthday"
+-#endif
+-
+ /* Dialogs belong to their parent and shell windows to the shell. Like popups they
+  * are not obstacles: they still glide when thrown, but pass through everything. */
+ static bool
+@@ -6457,7 +6343,7 @@ inertia_spawn(Client *c)
+ 
+ 	bool hauled = c->spawn == 3; /* tether.h: it did not come by itself, and is a gesture already */
+ 
+-	if ((c->spawn != 1 && !hauled) || c == waiting_geo_client)
++	if (c->spawn != 1 && !hauled)
+ 		return;
+ 	c->spawn = 2;
+ 	if (!animateinertia || !inertiaevict || !m || !inertia_candidate(c, m) || inertia_ghost(c))
+@@ -6851,10 +6737,6 @@ zoom(const Arg *arg)
+ 			fy - (fy - m->zoom_pan_y) / m->zoom_scale * s);
+ }
+ 
+-#ifndef ZOOMFIT_MARGIN
+-#define ZOOMFIT_MARGIN 0.92
+-#endif
+-
+ void
+ zoomfit(const Arg *arg)
+ {
+@@ -6938,7 +6820,6 @@ spawnregion_update_rect(void)
+ 	h = (int)fabs(spawnregion_y2 - spawnregion_y1);
+ 	if (w < 1) w = 1;
+ 	if (h < 1) h = 1;
+-#if SPAWNREGION_STYLE == 2
+ 	{
+ 		int ob = (int)spawnregion_outerborderpx;
+ 		int ib = (int)spawnregion_innerborderpx;
+@@ -6960,99 +6841,39 @@ spawnregion_update_rect(void)
+ 		wlr_scene_node_set_position(&spawnregion_border[7]->node, x + w - ib, y + ib);
+ 		wlr_scene_rect_set_size(spawnregion_border[7], ib, side_h);
+ 	}
+-#else
+-	if (!spawnregion_rect)
+-		return;
+-	wlr_scene_node_set_position(&spawnregion_rect->node, x, y);
+-	wlr_scene_rect_set_size(spawnregion_rect, w, h);
+-#endif
+ }
+ 
+ void
+ spawnregion_finish(void)
+ {
+-	Monitor *m = selection.right ? selection.mon : selmon;
++	Monitor *m = selection.mon;
+ 	int x = (int)MIN(spawnregion_x1, spawnregion_x2);
+ 	int y = (int)MIN(spawnregion_y1, spawnregion_y2);
+ 	int w = (int)fabs(spawnregion_x2 - spawnregion_x1);
+ 	int h = (int)fabs(spawnregion_y2 - spawnregion_y1);
++	int bw = 2 * (int)(innerborderpx + outerborderpx);
+ 	bool tiny = w < 10 || h < 10;
+ 
+-	spawnregion_active = 0;
+ 	cursor_mode = CurNormal;
+ 	cursor_grip(NULL);
+ 	queue_pointer_refresh();
+-	if (m && m->zoom_scale > 0) {
++	selection.right = false;
++	if (m) {
+ 		x = lround(canvas_x(m, x));
+ 		y = lround(canvas_y(m, y));
+ 		w = lround(w / m->zoom_scale);
+ 		h = lround(h / m->zoom_scale);
+ 	}
+-	if (selection.right) {
+-		int bw = 2 * (int)(innerborderpx + outerborderpx);
+-		CanvasOffset *o;
+-		selection.right = false;
+-		if (!m || tiny || w <= bw || h <= bw) {
+-			selection.command = NULL;
+-			selection.keyboard = NULL;
+-			region_drop_outline();
+-			return;
+-		}
+-		o = &m->canvas;
+-		selection.world = (struct wlr_box){x - o->cx, y - o->cy, w, h};
+-		selection.ready = true;
+-		region_project(m);
+-		region_dispatch();
+-		return;
+-	}
+-	region_drop_outline();
+-	if (w < 10 || h < 10) {
+-		if (waiting_geo_client) {
+-			Client *c = waiting_geo_client;
+-
+-			wlr_scene_node_set_enabled(&c->scene->node, 1);
+-			focusclient(c, 1);
+-			waiting_geo_client = NULL;
+-			inertia_spawn(c);
+-		}
++	if (!m || tiny || w <= bw || h <= bw) {
++		selection.command = NULL;
++		selection.keyboard = NULL;
++		region_drop_outline();
+ 		return;
+ 	}
+-
+-	pending_spawn_geo.x      = x;
+-	pending_spawn_geo.y      = y;
+-	pending_spawn_geo.width  = w;
+-	pending_spawn_geo.height = h;
+-	has_pending_spawn_geo    = 1;
+-
+-	if (waiting_geo_client) {
+-		waiting_geo_client->isfloating = 1;
+-		resize(waiting_geo_client, pending_spawn_geo, 0);
+-		wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
+-		focusclient(waiting_geo_client, 1);
+-
+-		{
+-			Client *c = waiting_geo_client;
+-
+-			waiting_geo_client = NULL;
+-			has_pending_spawn_geo = 0;
+-			inertia_spawn(c);
+-		}
+-	}
+-}
+-
+-void
+-spawnregion(const Arg *arg)
+-{
+-	if (!selmon)
+-		return;
+-	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+-		return;
+-	if (!waiting_geo_client)
+-		return;
+-
+-	spawnregion_active = 1;
+-	has_pending_spawn_geo = 0;
+-	cursor_grip("crosshair");
++	selection.world = (struct wlr_box){x - m->canvas.cx, y - m->canvas.cy, w, h};
++	selection.ready = true;
++	region_project(m);
++	region_dispatch();
+ }
+ 
+ void
+@@ -7112,7 +6933,7 @@ tabletapplymap(double x, double y, struct wlr_input_device *dev)
+ {
+ 	Client *p;
+ 	struct wlr_box geom = {0};
+-	if (tabletmaptosurface && tablet_curr_surface) {
++	if (tablet_curr_surface) {
+ 		toplevel_from_wlr_surface(tablet_curr_surface, &p, NULL);
+ 		if (p) {
+ 			for (; client_get_parent(p); p = client_get_parent(p));
+@@ -7130,15 +6951,6 @@ void
+ tabletpadbutton(struct wl_listener *listener, void *data)
+ {
+ 	struct wlr_tablet_pad_button_event *event = data;
+-	const TabletPadButton *pb;
+-
+-	for (pb = tabletpadbuttons; pb < END(tabletpadbuttons); pb++) {
+-		if (event->button == pb->button
+-				&& event->state == pb->state
+-				&& pb->func) {
+-			pb->func(&pb->arg);
+-		}
+-	}
+ 
+ 	if (tablet_pad)
+ 		wlr_tablet_v2_tablet_pad_notify_button(tablet_pad,
+@@ -7257,15 +7069,6 @@ void
+ tablettoolbutton(struct wl_listener *listener, void *data)
+ {
+ 	struct wlr_tablet_tool_button_event *event = data;
+-	const TabletButton *tb;
+-
+-	for (tb = tabletbuttons; tb < END(tabletbuttons); tb++) {
+-		if (event->button == tb->button
+-				&& event->state == tb->state
+-				&& tb->func) {
+-			tb->func(&tb->arg);
+-		}
+-	}
+ 
+ 	wlr_tablet_v2_tablet_tool_notify_button(tablet_tool, event->button,
+ 		(enum zwp_tablet_pad_v2_button_state)event->state);
+diff --git a/src/nexus.h b/src/nexus.h
+index 196467a..56097c8 100644
+--- a/src/nexus.h
++++ b/src/nexus.h
+@@ -25,9 +25,7 @@ static struct {
+ 	} visit;
+ } nexus = { .symbols = {&nexus.symbols, &nexus.symbols} };
+ 
+-#ifndef ZOOMFIT_MARGIN
+ #define ZOOMFIT_MARGIN 0.92
+-#endif
+ #define SYMBOL_PAD 14
+ #define SYMBOL_BORDER 2
+ /* A symbol stays readable where its windows no longer would be. */
+diff --git a/src/region.h b/src/region.h
+index 4ea762d..704b75a 100644
+--- a/src/region.h
++++ b/src/region.h
+@@ -29,10 +29,7 @@ region_drop_outline(void)
+ 	if (selection.outline) {
+ 		wlr_scene_node_destroy(&selection.outline->node);
+ 		selection.outline = NULL;
+-		spawnregion_rect = NULL;
+-#if SPAWNREGION_STYLE == 2
+ 		memset(spawnregion_border, 0, sizeof(spawnregion_border));
+-#endif
+ 	}
+ 	selection.ready = false;
+ 	selection.mon = NULL;
+@@ -48,7 +45,6 @@ region_cancel(void)
+ 	if (selection.right) {
+ 		selection.discard_release = true;
+ 		selection.right = false;
+-		spawnregion_active = 0;
+ 		cursor_mode = CurNormal;
+ 		cursor_grip(NULL);
+ 		queue_pointer_refresh();
+@@ -103,7 +99,7 @@ static struct wlr_box region_box(Client *c, RegionLaunch *l);
+ static bool
+ region_raise(const char *id)
+ {
+-	Client *c = ipc_find(id, 0);
++	Client *c = ipc_find(id);
+ 	RegionLaunch place = { .mon = selection.mon, .world = selection.world };
+ 	CanvasOffset *o;
+ 	if (!c)
+@@ -133,7 +129,7 @@ static void ipc_launch(Monitor *m);
+ static void
+ region_announce(void)
+ {
+-	Client *c = selection.raise_id ? ipc_find(selection.raise_id, 0) : NULL;
++	Client *c = selection.raise_id ? ipc_find(selection.raise_id) : NULL;
+ 	if (c || !selmon)
+ 		return;
+ 	windowfx_warm();
+@@ -321,7 +317,6 @@ region_start(const Arg *arg)
+ 	region_drop_outline();
+ 	selection.mon = selmon;
+ 	selection.right = true;
+-	spawnregion_active = 1;
+ 	spawnregion_x1 = spawnregion_x2 = round(cursor->x);
+ 	spawnregion_y1 = spawnregion_y2 = round(cursor->y);
+ 	cursor_mode = CurSpawnRegion;
+@@ -337,7 +332,6 @@ region_outline(void)
+ 	if (!(selection.outline = wlr_scene_tree_create(&scene->tree)))
+ 		return false;
+ 	wlr_scene_node_place_below(&selection.outline->node, &layers[LyrFS]->node);
+-#if SPAWNREGION_STYLE == 2
+ 	for (int i = 0; i < 8; ++i) {
+ 		spawnregion_border[i] = wlr_scene_rect_create(selection.outline, 1, 1,
+ 				i < 4 ? spawnregion_outer_border_color : spawnregion_inner_border_color);
+@@ -346,16 +340,5 @@ region_outline(void)
+ 			return false;
+ 		}
+ 	}
+-#else
+-# if SPAWNREGION_STYLE == 1
+-	spawnregion_rect = wlr_scene_rect_create(selection.outline, 1, 1, (float[4])SPAWNREGION_COLOR);
+-# else
+-	spawnregion_rect = wlr_scene_rect_create(selection.outline, 1, 1, (float[4]){0});
+-# endif
+-	if (!spawnregion_rect) {
+-		region_drop_outline();
+-		return false;
+-	}
+-#endif
+ 	return true;
+ }
+diff --git a/src/tether.h b/src/tether.h
+index e0afb1f..862955c 100644
+--- a/src/tether.h
++++ b/src/tether.h
+@@ -501,7 +501,7 @@ static bool
+ tether_shows(Client *c)
+ {
+ 	return c && c->mon && VISIBLEON(c, c->mon) && !c->isfullscreen && !c->arriving && !c->special
+-			&& c != waiting_geo_client && client_surface(c)->mapped;
++			&& client_surface(c)->mapped;
+ }
+ 
+ /* What lets it reach farther than when it was bound: whoever puts windows somewhere else wants them
+@@ -1373,7 +1373,7 @@ static bool
+ tether_may(Client *c)
+ {
+ 	return c && c->id && c->mon && !c->special && !c->abyss && !c->folded && !c->isfullscreen
+-			&& !client_is_unmanaged(c) && c != waiting_geo_client && client_surface(c)->mapped;
++			&& !client_is_unmanaged(c) && client_surface(c)->mapped;
+ }
+ 
+ static const char *
+diff --git a/src/wallpaper.h b/src/wallpaper.h
+index 2bf1a13..4544365 100644
+--- a/src/wallpaper.h
++++ b/src/wallpaper.h
+@@ -183,8 +183,8 @@ wallpaper_cleanup(void)
+ }
+ 
+ /* The image is drawn at pow(zoom, wallpaper_zoom_strength), not at the zoom itself, so that is
+- * the scale it must still cover the output at the smallest zoom. Below it, wallpaper_edge holds
+- * the image at cover size: nothing shows through, only the zoom-out effect stops. */
++ * the scale it must still cover the output at the smallest zoom. Below it, the image is held
++ * at cover size: nothing shows through, only the zoom-out effect stops. */
+ static void
+ wp_warn_small(Monitor *m, double pw, double ph)
+ {
+@@ -194,10 +194,9 @@ wp_warn_small(Monitor *m, double pw, double ph)
+ 			&& (double)wp_image->height * smin >= ph))
+ 		return;
+ 	m->wp_warned = 1;
+-	fprintf(stderr, "lilith: wallpaper %dx%d on %s stops zooming out before zoom %.2f%s; "
++	fprintf(stderr, "lilith: wallpaper %dx%d on %s stops zooming out before zoom %.2f (it keeps covering the output); "
+ 			"%dx%d would follow it all the way\n", wp_image->width, wp_image->height,
+ 			m->wlr_output->name, (double)ZOOMMIN,
+-			wallpaper_edge ? " (it keeps covering the output)" : "",
+ 			(int)ceil(pw / smin), (int)ceil(ph / smin));
+ }
+ 
+@@ -206,26 +205,20 @@ wallpaper_update(Monitor *m)
+ {
+ 	struct wlr_box *mb = &m->m;
+ 	struct wlr_fbox src;
+-	double sc, zoom, s, pw, ph, iw, ih, kx, ky, wd, hd, x0, y0, tx, ty;
++	double sc, zoom, s, pw, ph, iw, ih, wd, hd, x0, y0, tx, ty, fx, fy;
+ 	int dx0, dy0, dx1, dy1;
+ 
+ 	if (!m->wp_bg || mb->width <= 0 || mb->height <= 0)
+ 		return;
+ 
+ 	sc = (double)m->wlr_output->scale;
+-	zoom = 1.0;
+-	tx = ty = 0.0;
+-	if (wallpaper_mode == 1) {
+-		zoom = m->zoom_scale;
+-		if (wallpaper_pan_factor > 0.0) {
+-			double fx = m->w.x + m->w.width / 2.0;
+-			double fy = m->w.y + m->w.height / 2.0;
+-			tx = wallpaper_pan_factor * ((m->canvas.cx + m->pan_off_x) * zoom
+-					+ (m->zoom_pan_x - fx * (1.0 - zoom)));
+-			ty = wallpaper_pan_factor * ((m->canvas.cy + m->pan_off_y) * zoom
+-					+ (m->zoom_pan_y - fy * (1.0 - zoom)));
+-		}
+-	}
++	fx = m->w.x + m->w.width / 2.0;
++	fy = m->w.y + m->w.height / 2.0;
++	zoom = m->zoom_scale;
++	tx = wallpaper_pan_factor * ((m->canvas.cx + m->pan_off_x) * zoom
++			+ (m->zoom_pan_x - fx * (1.0 - zoom)));
++	ty = wallpaper_pan_factor * ((m->canvas.cy + m->pan_off_y) * zoom
++			+ (m->zoom_pan_y - fy * (1.0 - zoom)));
+ 	if (m->wp_valid && fabs(zoom - m->wp_zoom) < 1e-9
+ 			&& fabs(sc - m->wp_scale) < 1e-9
+ 			&& fabs(tx - m->wp_tx) < 1e-3 && fabs(ty - m->wp_ty) < 1e-3
+@@ -248,29 +241,13 @@ wallpaper_update(Monitor *m)
+ 	pw = (double)mb->width * sc;
+ 	ph = (double)mb->height * sc;
+ 
+-	if (wallpaper_mode == 1) {
+-		s = pow(zoom, wallpaper_zoom_strength);
+-		if (wallpaper_edge)
+-			s = MAX(s, MAX(pw / iw, ph / ih));
+-		kx = ky = s;
+-		wp_warn_small(m, pw, ph);
+-	} else {
+-		kx = pw / iw;
+-		ky = ph / ih;
+-		if (wallpaper_fit == 0)
+-			kx = ky = MAX(kx, ky);
+-		else if (wallpaper_fit == 1)
+-			kx = ky = MIN(kx, ky);
+-	}
++	s = MAX(pow(zoom, wallpaper_zoom_strength), MAX(pw / iw, ph / ih));
++	wp_warn_small(m, pw, ph);
+ 
+-	wd = iw * kx;
+-	hd = ih * ky;
+-	x0 = (pw - wd) / 2.0 + tx * sc;
+-	y0 = (ph - hd) / 2.0 + ty * sc;
+-	if (wallpaper_mode == 1 && wallpaper_edge) {
+-		x0 = MIN(0.0, MAX(pw - wd, x0));
+-		y0 = MIN(0.0, MAX(ph - hd, y0));
+-	}
++	wd = iw * s;
++	hd = ih * s;
++	x0 = MIN(0.0, MAX(pw - wd, (pw - wd) / 2.0 + tx * sc));
++	y0 = MIN(0.0, MAX(ph - hd, (ph - hd) / 2.0 + ty * sc));
+ 
+ 	dx0 = (int)lround(MAX(0.0, x0) / sc);
+ 	dy0 = (int)lround(MAX(0.0, y0) / sc);
+@@ -280,10 +257,10 @@ wallpaper_update(Monitor *m)
+ 		wlr_scene_node_set_enabled(&m->wp_img->node, 0);
+ 		return;
+ 	}
+-	src.x = MAX(0.0, ((double)dx0 * sc - x0) / kx);
+-	src.y = MAX(0.0, ((double)dy0 * sc - y0) / ky);
+-	src.width  = MIN(iw, ((double)dx1 * sc - x0) / kx) - src.x;
+-	src.height = MIN(ih, ((double)dy1 * sc - y0) / ky) - src.y;
++	src.x = MAX(0.0, ((double)dx0 * sc - x0) / s);
++	src.y = MAX(0.0, ((double)dy0 * sc - y0) / s);
++	src.width  = MIN(iw, ((double)dx1 * sc - x0) / s) - src.x;
++	src.height = MIN(ih, ((double)dy1 * sc - y0) / s) - src.y;
+ 
+ 	wlr_scene_node_set_enabled(&m->wp_img->node, 1);
+ 	wlr_scene_node_set_position(&m->wp_img->node, mb->x + dx0, mb->y + dy0);

@@ -1,0 +1,16 @@
+[package]
+name = "birthdayctl"
+version = "0.1.0"
+description = "What the shell asks of the disk: its calendar, the reminders and trimmed cover art"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+rusqlite = "0.37"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

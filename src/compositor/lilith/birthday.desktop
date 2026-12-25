@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Lilith (Birthday)
+Comment=Lilith infinite-canvas compositor with the Birthday shell (docs/LILITH.md)
+Exec=/usr/local/bin/birthday-session
+Type=Application
+DesktopNames=Lilith

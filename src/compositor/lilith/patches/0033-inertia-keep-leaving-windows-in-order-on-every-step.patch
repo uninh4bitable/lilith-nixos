@@ -1,0 +1,167 @@
+Subject: [PATCH] inertia: keep leaving windows in order on every step
+
+An independent review of 0031-0032 found two faults.
+
+0032 carried windows only when an eviction set a speed, and only those
+lying ahead of the window just sent. A pair could still pass through
+each other when the faster window was behind and its speed came from
+an impact, or when no eviction looked at that pair: in a model of the
+compositor, 46 of 3000 random bursts ended with two windows overlapping.
+Every step now puts each overlapping pair of driven windows moving the
+same way in order: the one ahead rests clear of where the other rests.
+The same model gives 3 of 3000 (a window that stopped while still
+overlapping its neighbour, then shoved into by a third).
+
+Super+click on a fullscreen window starts no grab, but left the window
+in grabc, so after a drag the physics took it for the held window: a
+fixed body nothing could move until the next drag. That return now
+clears grabc.
+
+diff --git a/src/inertia.h b/src/inertia.h
+index f9badd3..dd2c340 100644
+--- a/src/inertia.h
++++ b/src/inertia.h
+@@ -208,12 +208,16 @@ glide_run(Glide *b, size_t n, double remaining, double decay, double tau, double
+  * s = tau * (1 - exp(-t/tau)), each flight is linear and impulses scale
+  * identically. Solve first contact and the speed cutoff exactly, then
+  * decay once, regardless of the number of impacts in the frame. An
+- * infinite dt runs the scene to rest. */
++ * infinite dt runs the scene to rest. Windows leaving the same way are put
++ * in order first (glide_carry), on every step, as impacts change speeds. */
++static void glide_carry(Glide *b, size_t n, double tau, double cutoff);
++
+ static bool
+ glide_step(Glide *b, size_t n, double dt, double tau, double cutoff)
+ {
+ 	double decay = exp(-dt / tau);
+ 
++	glide_carry(b, n, tau, cutoff);
+ 	return glide_run(b, n, tau * (1 - decay), decay, tau, cutoff);
+ }
+ 
+@@ -319,33 +323,59 @@ glide_overlap_growth(const Glide *was, const Glide *now, size_t n, size_t s)
+ 	return grown;
+ }
+ 
+-/* A window still leaving may lie in the way of the next window to leave the
+- * same way, but the pair already overlaps, so no sweep makes them touch and
+- * both would come to rest in the same place. Every driven body that overlaps
+- * driven body k, moves the same way along k's axis and lies ahead of it gets
+- * at least the speed that brings it to rest clear of where k will rest, and
+- * carries what lies ahead of it in turn. */
++/* Where a moving body along one axis comes to rest: friction scales every
++ * velocity by exp(-t/tau) and stops it at the cutoff, so it still covers
++ * tau * (|v| - cutoff) and that rest place holds over a free flight. */
++static inline double
++glide_rest(const GlideAxis *a, double tau, double cutoff)
++{
++	return a->p + (a->v < 0 ? -1 : 1) * tau * fmax(fabs(a->v) - cutoff, 0);
++}
++
++/* Windows still leaving may overlap others leaving the same way: a quick run
++ * of spawns sends each out before the last has gone. An overlapping pair
++ * never touches in a sweep, so both could come to rest in the same place.
++ * For every such pair of driven bodies moving along the same axis, the one
++ * ahead gets at least the speed that brings it to rest clear of where the
++ * other rests, so the pair keeps its order and never passes through itself.
++ * Every pair is checked, whichever got its speed last and however (an
++ * eviction or an impact), and what lies ahead is carried in turn. Positions
++ * do not change here and speeds only grow, so it settles within n passes. */
+ static void
+-glide_carry(Glide *b, size_t n, size_t k, double tau, double cutoff)
++glide_carry(Glide *b, size_t n, double tau, double cutoff)
+ {
+-	int ax = b[k].axis[0].v ? 0 : 1;
+-	const GlideAxis *a = &b[k].axis[ax];
+-	double sign = a->v < 0 ? -1 : 1, reach = tau * fmax(fabs(a->v) - cutoff, 0);
+-	double edge = sign > 0 ? a->p + a->size + reach : a->p - reach;
+-	size_t j;
+-
+-	for (j = 0; j < n; j++) {
+-		GlideAxis *z = &b[j].axis[ax];
+-		double need;
+-
+-		if (j == k || !b[j].driven || b[j].ghost || !b[j].mass || sign * z->v <= 0
+-				|| sign * (2 * z->p + z->size - 2 * a->p - a->size) <= 0
+-				|| !glide_overlap(&b[j], &b[k]))
+-			continue;
+-		need = (sign > 0 ? edge - z->p : z->p + z->size - edge) / tau + cutoff;
+-		if (fabs(z->v) < need) {
+-			z->v = sign * need;
+-			glide_carry(b, n, j, tau, cutoff);
++	size_t i, j, pass;
++	bool changed = true;
++
++	for (pass = 0; changed && pass <= n; pass++) {
++		changed = false;
++		for (i = 0; i < n; i++) {
++			for (j = i + 1; j < n; j++) {
++				Glide *f = &b[i], *r = &b[j];
++				int ax = f->axis[0].v ? 0 : 1;
++				double sign = f->axis[ax].v < 0 ? -1 : 1, need;
++				GlideAxis *af, *ar;
++
++				if (!f->driven || !r->driven || f->ghost || r->ghost || !f->mass || !r->mass
++						|| !f->axis[ax].v || f->axis[1 - ax].v || r->axis[1 - ax].v
++						|| sign * r->axis[ax].v <= 0 || !glide_overlap(f, r))
++					continue;
++				/* r is the one ahead; exact ties: the later index. */
++				if (sign * (2 * f->axis[ax].p + f->axis[ax].size)
++						> sign * (2 * r->axis[ax].p + r->axis[ax].size)) {
++					Glide *t = f;
++					f = r;
++					r = t;
++				}
++				af = &f->axis[ax];
++				ar = &r->axis[ax];
++				need = (sign > 0 ? glide_rest(af, tau, cutoff) + af->size - ar->p
++					: ar->p + ar->size - glide_rest(af, tau, cutoff)) / tau + cutoff;
++				if (fabs(ar->v) < need * (1 - 1e-12)) {
++					ar->v = sign * need;
++					changed = true;
++				}
++			}
+ 		}
+ 	}
+ }
+@@ -377,7 +407,6 @@ glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, doub
+ 
+ 		if (fabs(v) < need)
+ 			b[k].axis[ax].v = v < 0 ? -need : need;
+-		glide_carry(b, n, k, tau, cutoff);
+ 		return true;
+ 	}
+ 	for (side = 0; side < 4; side++) {
+@@ -394,7 +423,6 @@ glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, doub
+ 		tmp[k].axis[ax].v = side & 1 ? -v : v;
+ 		tmp[k].axis[1 - ax].v = 0;
+ 		tmp[k].driven = true;
+-		glide_carry(tmp, n, k, tau, cutoff);
+ 		glide_step(tmp, n, INFINITY, tau, cutoff);
+ 		l = glide_overlap(&tmp[k], &tmp[s]);
+ 		for (i = 0; i < n; i++)
+@@ -416,7 +444,6 @@ glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, doub
+ 	b[k].axis[best >> 1].v = (best & 1 ? -1 : 1) * (glide_exit(b, k, s, best) / tau + cutoff);
+ 	b[k].axis[1 - (best >> 1)].v = 0;
+ 	b[k].driven = true;
+-	glide_carry(b, n, k, tau, cutoff);
+ 	return true;
+ }
+ 
+diff --git a/src/lilith.c b/src/lilith.c
+index abe64ef..6a9c156 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -3649,8 +3649,11 @@ moveresize(const Arg *arg)
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+ 	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL);
+-	if (!grabc || !grabc->mon || client_is_unmanaged(grabc) || grabc->isfullscreen)
++	/* No grab: a window left in grabc would count as held, a fixed body in the physics. */
++	if (!grabc || !grabc->mon || client_is_unmanaged(grabc) || grabc->isfullscreen) {
++		grabc = NULL;
+ 		return;
++	}
+ 
+ 	camera_stop(grabc->mon);
+ 	setfloating(grabc, 1);

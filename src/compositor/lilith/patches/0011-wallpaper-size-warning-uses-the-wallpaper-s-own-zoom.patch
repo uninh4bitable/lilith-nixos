@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 13:26:49 -0400
+Subject: [PATCH 11/11] wallpaper: size warning uses the wallpaper's own zoom
+ curve
+
+---
+ src/wallpaper.h | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/wallpaper.h b/src/wallpaper.h
+index 5be8b2b..20d5760 100644
+--- a/src/wallpaper.h
++++ b/src/wallpaper.h
+@@ -182,17 +182,23 @@ wallpaper_cleanup(void)
+ 	}
+ }
+ 
++/* The image is drawn at pow(zoom, wallpaper_zoom_strength), not at the zoom itself, so that is
++ * the scale it must still cover the output at the smallest zoom. Below it, wallpaper_edge holds
++ * the image at cover size: nothing shows through, only the zoom-out effect stops. */
+ static void
+ wp_warn_small(Monitor *m, double pw, double ph)
+ {
+-	if (m->wp_warned || ((double)wp_image->width * ZOOMMIN >= pw
+-			&& (double)wp_image->height * ZOOMMIN >= ph))
++	double smin = pow(ZOOMMIN, wallpaper_zoom_strength);
++
++	if (m->wp_warned || ((double)wp_image->width * smin >= pw
++			&& (double)wp_image->height * smin >= ph))
+ 		return;
+ 	m->wp_warned = 1;
+-	fprintf(stderr, "lilith: wallpaper %dx%d is too small for %s at zoom %.2f, "
+-			"use at least %dx%d\n", wp_image->width, wp_image->height,
++	fprintf(stderr, "lilith: wallpaper %dx%d on %s stops zooming out before zoom %.2f%s; "
++			"%dx%d would follow it all the way\n", wp_image->width, wp_image->height,
+ 			m->wlr_output->name, (double)ZOOMMIN,
+-			(int)ceil(pw / ZOOMMIN), (int)ceil(ph / ZOOMMIN));
++			wallpaper_edge ? " (it keeps covering the output)" : "",
++			(int)ceil(pw / smin), (int)ceil(ph / smin));
+ }
+ 
+ static void
+-- 
+2.56.1
+

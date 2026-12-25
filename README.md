@@ -1,0 +1,60 @@
+# lilith-nixos
+
+The Lilith compositor and the Birthday shell as a complete NixOS system, and nothing that they do not need.
+
+| | |
+|---|---|
+| `src/` | the source: Lilith's and wlroots' patches, the Rust programs, the config files, the login theme |
+| `pkgs/` | what nixpkgs does not have: Lilith, Birthday, Nuvio, Gallant, the cursor, the login theme |
+| `modules/` | the system: `base` · `desktop` · `dotfiles` · `login` · `apps` · `shell` · `input-method` · `printer` |
+| `hosts/victus/` | this laptop: GPUs, boot loader, disks |
+| `tests/` | virtual machines that boot the desktop and run the installer |
+
+## Install
+
+First a minimal NixOS from its ISO, through UEFI, with an EFI partition of 512 MB or more at `/boot`. In its
+`configuration.nix`, a user in the group `wheel`, and the Wi-Fi, which is off unless it is asked for:
+
+```nix
+networking.networkmanager.enable = true;
+users.users.tool = { isNormalUser = true; extraGroups = [ "wheel" "networkmanager" ]; };
+```
+
+Give that user a password before the restart: `nixos-enter --root /mnt -c 'passwd tool'`. Then, on the installed system,
+as that user (`nmtui` connects the Wi-Fi):
+
+```bash
+nix-shell -p git --run 'git clone --depth 1 https://github.com/uninh4bitable/lilith-nixos.git ~/Projects/lilith-nixos'
+cd ~/Projects/lilith-nixos
+./install.sh
+```
+
+It checks the machine, asks for its name and time zone, builds the whole system, makes it the default of the boot menu
+and tells you to restart. It formats nothing, and the minimal system stays in the menu. To see it first:
+`./install.sh --dry-run`.
+
+On NixOS a script installs no packages one by one: this repository says what the system is, and `nixos-rebuild` makes it so.
+
+## Every day
+
+| | |
+|---|---|
+| `rebuild` | apply this repository |
+| `upd` | newest packages, then apply |
+| `cleanup` | drop old generations |
+
+A generation that does not work: pick the one before it in the boot menu.
+
+A key: `src/compositor/lilith/config/config_keys.h`. A program: `modules/apps.nix`. Colours and settings are changed
+in the shell itself; those files are only seeded.
+
+## Check
+
+```bash
+nix build -L .#checks.x86_64-linux.desktop    # login, keys, panels, lock screen; pictures in result/
+nix build -L .#checks.x86_64-linux.apps       # Zen, Nuvio, SONE, Discord
+nix build -L .#checks.x86_64-linux.printer
+nix build -L .#checks.x86_64-linux.install    # install.sh on a minimal NixOS, up to the login screen
+```
+
+Sources and licences: `src/THIRD_PARTY_NOTICES.md`.

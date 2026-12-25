@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:00:00 -0400
+Subject: [PATCH] canvas: two markers that lead to each other
+
+A click on a marker goes to the other one, holding it looks there, a window dropped on it lands
+there as one step of Chronos. The logic is native/spatial; docs/WORMHOLES.md.
+---
+diff --git a/Makefile b/Makefile
+index 568285a..09b5c79 100644
+--- a/Makefile
++++ b/Makefile
+@@ -20,7 +20,7 @@ all: lilith
+ # native/lilith-parts, built and copied here with the headers of its parts by scripts/lilith/build.sh.
+ lilith: lilith.o util.o liblilith_parts.a
+ 	$(CC) lilith.o util.o liblilith_parts.a $(LILITHCFLAGS) -Wl,--gc-sections $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h nexus.h spatial.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++lilith.o: lilith.c window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h nexus.h wormhole.h spatial.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+diff --git a/src/chronos.h b/src/chronos.h
+index 0f67655..d60fe06 100644
+--- a/src/chronos.h
++++ b/src/chronos.h
+@@ -336,7 +336,7 @@ chronos_request(const char *line, const char **reply, size_t *len)
+ 		*reply = "err memory\n";
+ 		return;
+ 	}
+-	action = sp_command(chronos.spatial, false, line, &s, &plan, reply, len);
++	action = sp_command(chronos.spatial, SP_CHRONOS, line, &s, &plan, reply, len);
+ 	if (action == SP_GESTURE)
+ 		chronos_open();
+ 	if (action != SP_NOTHING) {
+diff --git a/src/ipc.h b/src/ipc.h
+index cb2ec96..681d0cb 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -583,6 +583,11 @@ ipc_handle(IpcClient *cl, char *line)
+ 
+ 		nexus_request(arg, &reply, &len);
+ 		return ipc_write(cl, reply, len);
++	} else if (!strcmp(line, "wormhole")) {
++		size_t len;
++
++		wormhole_request(arg, &reply, &len);
++		return ipc_write(cl, reply, len);
+ 	} else if (!strcmp(line, "visit")) {
+ 		if (strcmp(arg, "stay") && strcmp(arg, "back"))
+ 			return ipc_camera(cl, arg, CameraVisit);
+diff --git a/src/lilith.c b/src/lilith.c
+index ac341e3..5c85357 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -544,6 +544,11 @@ static void chronos_request(const char *line, const char **reply, size_t *len);
+ static void chronos_rest(void);
+ static void chronos_unmap(Client *c);
+ static bool nexus_held(Client *c);
++static bool wormhole_drop(Client *c);
++static void wormhole_key(const Arg *arg);
++static bool wormhole_press(struct wlr_scene_node *node);
++static bool wormhole_release(void);
++static uint32_t wormhole_request(const char *line, const char **reply, size_t *len);
+ static void nexus_output_gone(Monitor *m);
+ static void nexus_carry(int dx, int dy, bool show);
+ static void nexus_setmon(Client *c, Monitor *m, uint32_t tags);
+@@ -551,7 +556,7 @@ static void nexus_retag(Client *c);
+ static void nexus_key(const Arg *arg);
+ static void nexus_project(Monitor *m);
+ static void nexus_request(const char *line, const char **reply, size_t *len);
+-static Client *nexus_symbol_at(struct wlr_scene_node *node);
++static Client *nexus_symbol_at(struct wlr_scene_node *node, bool *hole);
+ static void nexus_symbols(void);
+ static void nexus_sync(void);
+ static void nexus_unfold(Client *c);
+@@ -684,6 +689,7 @@ static struct wlr_seat *seat;
+ static KeyboardGroup *kb_group;
+ static unsigned int cursor_mode;
+ /* The buttons a client holds down. They keep it the receiver until the last is up. */
++static struct wlr_scene_node *hole_hover; /* piece of the wormhole marker under the pointer */
+ static Client *symbol_hover; /* leader of the folded group whose symbol is under the pointer */
+ static struct {
+ 	struct wlr_pointer *pointer;
+@@ -1161,6 +1167,17 @@ buttonpress(struct wl_listener *listener, void *data)
+ 		wlr_seat_pointer_notify_clear_focus(seat);
+ 		return;
+ 	}
++	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED && event->button == BTN_LEFT && wormhole_release())
++		return;
++	if (hole_hover && event->state == WL_POINTER_BUTTON_STATE_PRESSED && cursor_mode == CurNormal
++			&& !seat->drag && !wlr_seat_pointer_has_grab(seat)) {
++		wlr_seat_pointer_notify_clear_focus(seat);
++		if (event->button == BTN_LEFT && wormhole_press(hole_hover))
++			return;
++		if (nshielded < LENGTH(shielded))
++			shielded[nshielded++] = event->button;
++		return;
++	}
+ 	/* A symbol: Super and left moves the group, left alone opens it. */
+ 	if (symbol_hover && event->state == WL_POINTER_BUTTON_STATE_PRESSED && cursor_mode == CurNormal
+ 			&& !seat->drag && !wlr_seat_pointer_has_grab(seat)) {
+@@ -1260,7 +1277,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ 				selmon = xytomon(cursor->x, cursor->y);
+ 				nexus_setmon(grabc, selmon, 0);
+ 			}
+-			if (inertia_go)
++			if (inertia_go && !(grabc && !grabc->special && wormhole_drop(grabc)))
+ 				inertia_release(grabc);
+ 			grabc = NULL;
+ 			queue_pointer_refresh();
+@@ -3103,6 +3120,7 @@ closeanim_push(CloseAnim *a)
+ #include "window_glitch.h"
+ #include "chronos.h"
+ #include "nexus.h"
++#include "wormhole.h"
+ 
+ static int
+ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
+@@ -6042,10 +6060,11 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 	Client *c = NULL;
+ 	LayerSurface *l = NULL;
+ 	int layer;
+-	bool blocked = false;
++	bool blocked = false, hole;
+ 
+ 	bar_hover = NULL;
+ 	symbol_hover = NULL;
++	hole_hover = NULL;
+ 	for (layer = NUM_LAYERS - 1; !surface && layer >= 0; layer--) {
+ 		/* While locked only the lock screen takes the pointer: its background is a rect,
+ 		 * which would let the search fall through to a game below it. */
+@@ -6058,7 +6077,8 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 		if (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, nx, ny)))
+ 			continue;
+ 
+-		if (layer == LyrFloat && (symbol_hover = nexus_symbol_at(node))) {
++		if (layer == LyrFloat && ((symbol_hover = nexus_symbol_at(node, &hole)) || hole)) {
++			hole_hover = hole ? node : NULL;
+ 			if (psurface) *psurface = NULL;
+ 			if (pc) *pc = NULL;
+ 			if (pl) *pl = NULL;
+diff --git a/src/nexus.h b/src/nexus.h
+index c593bd2..5fc1282 100644
+--- a/src/nexus.h
++++ b/src/nexus.h
+@@ -8,13 +8,17 @@ typedef struct {
+ 	struct wlr_scene_tree *tree;
+ 	struct wlr_scene_buffer *face;
+ 	struct wlr_scene_rect *edge[4];
+-	Client *leader;
++	Client *leader; /* of a folded group, or NULL for a wormhole.h marker: */
++	uint32_t hole; /* its ID */
++	int end;
++	SpEnd at, to;
+ 	int width, height; /* canvas units */
++	int shown_width, shown_height;
+ } Symbol;
+ 
+ static struct {
+ 	uint64_t revision;
+-	struct wl_list symbols; /* one per folded group */
++	struct wl_list symbols; /* one per folded group, two per wormhole */
+ 	struct {
+ 		Monitor *m; /* NULL unless visiting */
+ 		Camera from;
+@@ -115,13 +119,19 @@ symbol_drop(Symbol *s)
+ 	free(s);
+ }
+ 
++static Monitor *
++symbol_output(Symbol *s)
++{
++	return s->leader ? s->leader->mon : chronos_output(s->at.output);
++}
++
+ /* In the middle of where the leader is, over every window. */
+ static void
+ symbol_project(Symbol *s)
+ {
+ 	Client *c = s->leader;
+-	Monitor *m = c->mon;
+-	double z;
++	Monitor *m = symbol_output(s);
++	double z, x, y;
+ 	int b = SYMBOL_BORDER, w, h;
+ 
+ 	if (!m) {
+@@ -132,11 +142,20 @@ symbol_project(Symbol *s)
+ 	w = (int)llround(s->width * z);
+ 	h = (int)llround(s->height * z);
+ 
+-	wlr_scene_node_set_enabled(&s->tree->node, ONCANVAS(c, m));
++	if (c) {
++		x = c->geom.x + c->geom.width / 2.0;
++		y = c->geom.y + c->geom.height / 2.0;
++	} else {
++		x = s->at.x + m->canvas[s->at.tag].cx;
++		y = s->at.y + m->canvas[s->at.tag].cy;
++	}
++	s->shown_width = w;
++	s->shown_height = h;
++	wlr_scene_node_set_enabled(&s->tree->node, c ? ONCANVAS(c, m) : (int)s->at.tag == getcurrenttag(m));
+ 	wlr_scene_node_set_position(&s->tree->node,
+-			(int)llround((c->geom.x + c->geom.width / 2.0 + m->pan_off_x) * m->zoom_scale
++			(int)llround((x + m->pan_off_x) * m->zoom_scale
+ 				+ m->zoom_pan_x + m->tag_off_x - w / 2.0),
+-			(int)llround((c->geom.y + c->geom.height / 2.0 + m->pan_off_y) * m->zoom_scale
++			(int)llround((y + m->pan_off_y) * m->zoom_scale
+ 				+ m->zoom_pan_y - h / 2.0));
+ 	wlr_scene_buffer_set_dest_size(s->face, w, h);
+ 	wlr_scene_rect_set_size(s->edge[0], w, b);
+@@ -154,33 +173,26 @@ nexus_project(Monitor *m)
+ 	Symbol *s;
+ 
+ 	wl_list_for_each(s, &nexus.symbols, link)
+-		if (s->leader->mon == m)
++		if (symbol_output(s) == m)
+ 			symbol_project(s);
+ }
+ 
+-/* The name of the group, or its leader's program, and how many more there are. */
+-static void
+-symbol_add(const SpGroup *g, Client *leader)
++static Symbol *
++symbol_add(const char *text)
+ {
+-	char text[160];
+ 	Symbol *s;
+ 	BarBuffer *bb;
+ 	pixman_color_t ground = bar_pcolor(palette[PalSurface]);
+ 	int i;
+ 
+-	if (g->name[0])
+-		snprintf(text, sizeof(text), "%.100s (%u)", g->name, g->windows);
+-	else
+-		snprintf(text, sizeof(text), "%.100s +%u", client_get_appid(leader), g->windows - 1);
+ 	s = ecalloc(1, sizeof(*s));
+-	s->leader = leader;
+ 	s->width = (bar_font ? bar_textw(text, strlen(text)) : 80) + 2 * SYMBOL_PAD;
+ 	s->height = (bar_font ? bar_font->height : 16) + 2 * SYMBOL_PAD;
+ 	if (!(s->tree = wlr_scene_tree_create(layers[LyrFloat])) || !(bb = bar_newbuf(s->width, s->height, 0))) {
+ 		if (s->tree)
+ 			wlr_scene_node_destroy(&s->tree->node);
+ 		free(s);
+-		return;
++		return NULL;
+ 	}
+ 	pixman_image_fill_boxes(PIXMAN_OP_SRC, bb->image, &ground, 1,
+ 			&(pixman_box32_t){0, 0, s->width, s->height});
+@@ -192,15 +204,19 @@ symbol_add(const SpGroup *g, Client *leader)
+ 	for (i = 0; i < 4; i++)
+ 		s->edge[i] = wlr_scene_rect_create(s->tree, 0, 0, spawnregion_inner_border_color);
+ 	wl_list_insert(&nexus.symbols, &s->link);
+-	symbol_project(s);
++	return s;
+ }
+ 
+ static void
+ nexus_symbols(void)
+ {
+ 	Symbol *s, *tmp;
++	char text[160];
+ 	SpGroup g;
++	SpEnd ends[2];
++	uint32_t hole;
+ 	size_t i;
++	int k;
+ 
+ 	symbol_hover = NULL;
+ 	wl_list_for_each_safe(s, tmp, &nexus.symbols, link)
+@@ -208,8 +224,29 @@ nexus_symbols(void)
+ 	for (i = 0; chronos.spatial && sp_group(chronos.spatial, i, 0, &g); i++) {
+ 		Client *leader = g.folded ? chronos_client(g.leader) : NULL;
+ 
+-		if (leader && leader->mon)
+-			symbol_add(&g, leader);
++		if (!leader || !leader->mon)
++			continue;
++		/* Its name, or its leader's program, and how many more there are. */
++		if (g.name[0])
++			snprintf(text, sizeof(text), "%.100s (%u)", g.name, g.windows);
++		else
++			snprintf(text, sizeof(text), "%.100s +%u", client_get_appid(leader), g.windows - 1);
++		if ((s = symbol_add(text))) {
++			s->leader = leader;
++			symbol_project(s);
++		}
++	}
++	for (i = 0; chronos.spatial && (hole = sp_wormhole(chronos.spatial, i, ends)); i++) {
++		snprintf(text, sizeof(text), "( %u )", hole);
++		for (k = 0; k < 2; k++) {
++			if (!(s = symbol_add(text)))
++				continue;
++			s->hole = hole;
++			s->end = k;
++			s->at = ends[k];
++			s->to = ends[!k];
++			symbol_project(s);
++		}
+ 	}
+ }
+ 
+@@ -275,16 +312,26 @@ nexus_look(const SpPlan *plan)
+ 	focusclient(c, 1);
+ }
+ 
+-/* Fullscreen, special and unmanaged windows are not offered: they cannot join a group, and a
+- * group with one in fullscreen cannot be folded. */
++/* Leave out of the scene what cannot be grouped or sent: fullscreen windows and, unless it is
++ * the one to be sent, the held one. A group with such a member cannot be folded either. */
+ static void
+-nexus_request(const char *line, const char **reply, size_t *len)
++nexus_offer(SpScene *s, bool held)
+ {
++	SpPlace *p = chronos.places.data;
++	size_t i, n;
+ 	Client *c;
++
++	for (i = n = 0; i < s->places_len; i++)
++		if ((c = chronos_client(p[i].window)) && !c->isfullscreen && (held || c != grabc))
++			p[n++] = p[i];
++	s->places_len = n;
++}
++
++static void
++nexus_request(const char *line, const char **reply, size_t *len)
++{
+ 	SpScene s;
+ 	SpPlan plan;
+-	SpPlace *p;
+-	size_t i, n;
+ 	uint32_t action;
+ 
+ 	*reply = "err locked\n";
+@@ -297,12 +344,8 @@ nexus_request(const char *line, const char **reply, size_t *len)
+ 		*reply = "err memory\n";
+ 		return;
+ 	}
+-	p = chronos.places.data;
+-	for (i = n = 0; i < s.places_len; i++)
+-		if ((c = chronos_client(p[i].window)) && !c->isfullscreen && c != grabc)
+-			p[n++] = p[i];
+-	s.places_len = n;
+-	action = sp_command(chronos.spatial, true, line, &s, &plan, reply, len);
++	nexus_offer(&s, false);
++	action = sp_command(chronos.spatial, SP_NEXUS, line, &s, &plan, reply, len);
+ 	nexus_sync();
+ 	if (action == SP_LOOK)
+ 		nexus_look(&plan);
+@@ -339,7 +382,7 @@ nexus_key(const Arg *arg)
+ 		}
+ 		if (!symbol_hover) {
+ 			wl_list_for_each(s, &nexus.symbols, link)
+-				if (s->leader->mon == selmon && ONCANVAS(s->leader, selmon)) {
++				if (s->leader && s->leader->mon == selmon && ONCANVAS(s->leader, selmon)) {
+ 					nexus_unfold(s->leader);
+ 					return;
+ 				}
+@@ -367,13 +410,16 @@ nexus_key(const Arg *arg)
+ 
+ /* The leader of the folded group whose symbol holds this node. */
+ static Client *
+-nexus_symbol_at(struct wlr_scene_node *node)
++nexus_symbol_at(struct wlr_scene_node *node, bool *hole)
+ {
+ 	Symbol *s;
+ 
++	*hole = false;
+ 	wl_list_for_each(s, &nexus.symbols, link)
+-		if (node->parent == s->tree)
++		if (node->parent == s->tree) {
++			*hole = s->hole;
+ 			return s->leader;
++		}
+ 	return NULL;
+ }
+ 
+diff --git a/src/wormhole.h b/src/wormhole.h
+new file mode 100644
+index 0000000..b3abaf3
+--- /dev/null
++++ b/src/wormhole.h
+@@ -0,0 +1,144 @@
++/* Wormholes: two markers on the canvas that lead to each other (native/spatial,
++ * docs/WORMHOLES.md). There are none until the user makes one.
++ *
++ * Only the compositor acts on a marker. Holding it is a visit of nexus.h, so no window at the
++ * other end receives anything, and nothing of that end is drawn while nobody looks. */
++#define WORMHOLE_CLICK_MS 250
++
++static struct {
++	uint64_t pressed_ms; /* a marker is held down since; 0 for none */
++} wormhole;
++
++/* The marker under a point, whatever window covers it: a dragged one always does. */
++static Symbol *
++wormhole_at(double x, double y)
++{
++	Symbol *s;
++	int nx, ny;
++
++	wl_list_for_each(s, &nexus.symbols, link) {
++		struct wlr_box b;
++
++		if (!s->hole || !s->tree->node.enabled)
++			continue;
++		wlr_scene_node_coords(&s->tree->node, &nx, &ny);
++		b = (struct wlr_box){nx, ny, s->shown_width, s->shown_height};
++		if (wlr_box_contains_point(&b, x, y))
++			return s;
++	}
++	return NULL;
++}
++
++/* The camera that has the other end in the middle. */
++static Camera
++wormhole_camera(Symbol *s, Monitor *m)
++{
++	return (Camera){s->to.x - (m->m.x + m->m.width / 2.0), s->to.y - (m->m.y + m->m.height / 2.0),
++		chronos_camera(m).zoom};
++}
++
++/* A click on a marker goes there. Holding it looks there until it is let go. */
++static bool
++wormhole_press(struct wlr_scene_node *node)
++{
++	Symbol *s;
++	Monitor *m;
++
++	wl_list_for_each(s, &nexus.symbols, link) {
++		if (!s->hole || node->parent != s->tree || !(m = chronos_output(s->at.output)))
++			continue;
++		if (!strcmp(nexus_visit(m, wormhole_camera(s, m)), "ok\n"))
++			wormhole.pressed_ms = lilith_monotonic_ms();
++		return true;
++	}
++	return false;
++}
++
++static bool
++wormhole_release(void)
++{
++	bool click;
++
++	if (!wormhole.pressed_ms)
++		return false;
++	click = lilith_monotonic_ms() - wormhole.pressed_ms < WORMHOLE_CLICK_MS;
++	wormhole.pressed_ms = 0;
++	nexus_visit_end(click);
++	return true;
++}
++
++static uint32_t
++wormhole_request(const char *line, const char **reply, size_t *len)
++{
++	uint32_t action;
++	SpPlan plan;
++	SpScene s;
++
++	*reply = "err locked\n";
++	*len = 11;
++	if (locked && *line)
++		return SP_NOTHING;
++	if (!chronos.spatial)
++		chronos.spatial = sp_new();
++	if (!strcmp(line, "here")) {
++		Monitor *m = selmon;
++		CanvasOffset *o = m ? &m->canvas[getcurrenttag(m)] : NULL;
++
++		if (!m || !sp_wormhole_mark(chronos.spatial, (SpEnd){chronos_output_id(m),
++				(uint32_t)getcurrenttag(m), (int)llround(canvas_x(m, cursor->x)) - o->cx,
++				(int)llround(canvas_y(m, cursor->y)) - o->cy})) {
++			*reply = "err eight wormholes, or not the canvas of the first end\n";
++			*len = strlen(*reply);
++			return SP_NOTHING;
++		}
++		*reply = "ok\n";
++		*len = 3;
++		nexus_symbols();
++		return SP_NOTHING;
++	}
++	if (!chronos_scene(&s)) {
++		*reply = "err memory\n";
++		return SP_NOTHING;
++	}
++	nexus_offer(&s, true);
++	action = sp_command(chronos.spatial, SP_WORMHOLE, line, &s, &plan, reply, len);
++	if (action == SP_GESTURE) {
++		chronos_open();
++		chronos_apply(&plan);
++		chronos_rest();
++	} else if (*line) {
++		nexus_symbols();
++	}
++	return action;
++}
++
++/* A window dropped on a marker lands at the other end, and the view with it. */
++static bool
++wormhole_drop(Client *c)
++{
++	Symbol *s = wormhole_at(cursor->x, cursor->y);
++	Monitor *m = c->mon;
++	const char *reply;
++	char line[64];
++	size_t len;
++	Camera cam;
++
++	if (!s || !c->id)
++		return false;
++	cam = wormhole_camera(s, m);
++	snprintf(line, sizeof(line), "send %u %d %" PRIu64, s->hole, !s->end, c->id);
++	if (wormhole_request(line, &reply, &len) != SP_GESTURE)
++		return false;
++	camera_goto(m, cam);
++	return true;
++}
++
++/* Super+Alt+W: an end at the pointer. */
++static void
++wormhole_key(const Arg *arg)
++{
++	const char *reply;
++	size_t len;
++
++	wormhole_request("here", &reply, &len);
++}

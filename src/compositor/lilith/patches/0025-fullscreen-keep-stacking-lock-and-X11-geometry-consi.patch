@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 20:42:23 -0400
+Subject: [PATCH 25/25] fullscreen: keep stacking, lock and X11 geometry
+ consistent
+
+The fullscreen stacking follows focustop wherever it changes: focus (also when a layer keeps
+the keyboard) and every arrange (unmap, tags, fullscreen requests). While locked, only the
+lock layer takes the pointer; its background no longer lets hit-testing reach a game below.
+Override-redirect windows that move themselves update their geometry. A retry pending when
+the output went off is dropped, and Wayland-only builds compile again.
+---
+ src/lilith.c | 47 ++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index 0ad2457..5dd0c2b 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -146,6 +146,7 @@ typedef struct {
+ 	struct wl_listener configure;
+ 	struct wl_listener set_hints;
+ 	struct wl_listener map_request;
++	struct wl_listener set_geometry;
+ #endif
+ 	unsigned int bw;
+ 	unsigned int ibw;
+@@ -670,6 +671,7 @@ static void configurex11(struct wl_listener *listener, void *data);
+ static void createnotifyx11(struct wl_listener *listener, void *data);
+ static void dissociatex11(struct wl_listener *listener, void *data);
+ static void maprequestx11(struct wl_listener *listener, void *data);
++static void setgeometryx11(struct wl_listener *listener, void *data);
+ static void sethints(struct wl_listener *listener, void *data);
+ static void xwaylandready(struct wl_listener *listener, void *data);
+ static struct wl_listener new_xwayland_surface = {.notify = createnotifyx11};
+@@ -782,8 +784,7 @@ arrange(Monitor *m)
+ 		}
+ 	}
+ 
+-	wlr_scene_node_set_enabled(&m->fullscreen_bg->node,
+-			(c = focustop(m)) && c->isfullscreen);
++	fullscreen_restack(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->mon != m || c->scene->node.parent == layers[LyrFS])
+@@ -1790,6 +1791,17 @@ cursorconstrain(struct wlr_pointer_constraint_v1 *constraint)
+ 		wlr_pointer_constraint_v1_send_activated(constraint);
+ }
+ 
++static int
++same_x11_process(Client *a, Client *b)
++{
++#ifdef XWAYLAND
++	return a && b && client_is_x11(a) && client_is_x11(b) && a->surface.xwayland->pid
++			&& a->surface.xwayland->pid == b->surface.xwayland->pid;
++#else
++	return 0;
++#endif
++}
++
+ /* The only constraint that may be active: the one of the surface under the pointer, while its
+  * client also holds the keyboard. Cycling every constraint on each motion (as before) handed
+  * the cursor to whichever was created last, so a game lost its lock to a window behind it, and
+@@ -1811,9 +1823,7 @@ constraintrefresh(struct wl_listener *listener, void *data)
+ 		 * keyboard focus as a client of ours: Xwayland keeps it on a managed window of the
+ 		 * same process, or nothing has it. Any other focus (another app after Super+Tab, a
+ 		 * shell layer) releases the pointer, and nothing is constrained while locked. */
+-		if (!pc || (pc != kc && !(client_is_unmanaged(pc) && (!ks || (kc && client_is_x11(kc)
+-				&& pc->surface.xwayland->pid
+-				&& pc->surface.xwayland->pid == kc->surface.xwayland->pid)))))
++		if (!pc || (pc != kc && !(client_is_unmanaged(pc) && (!ks || same_x11_process(pc, kc)))))
+ 			constraint = NULL;
+ 	}
+ 	cursorconstrain(constraint);
+@@ -1968,6 +1978,7 @@ destroynotify(struct wl_listener *listener, void *data)
+ 		wl_list_remove(&c->dissociate.link);
+ 		wl_list_remove(&c->set_hints.link);
+ 		wl_list_remove(&c->map_request.link);
++		wl_list_remove(&c->set_geometry.link);
+ 	} else
+ #endif
+ 	{
+@@ -2057,6 +2068,8 @@ focusclient(Client *c, int lift)
+ 		wl_list_insert(&fstack, &c->flink);
+ 		selmon = c->mon;
+ 		c->isurgent = 0;
++		if (c->mon)
++			fullscreen_restack(c->mon);
+ 
+ 		if (!exclusive_focus && !seat->drag)
+ 			client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
+@@ -2075,8 +2088,6 @@ focusclient(Client *c, int lift)
+ 			client_activate_surface(old, 0);
+ 		}
+ 	}
+-	if (c && !client_is_unmanaged(c) && c->mon)
+-		fullscreen_restack(c->mon);
+ 	printstatus();
+ 
+ 	if (!c) {
+@@ -3641,6 +3652,9 @@ retryframe(void *data)
+ 	if (m->wlr_output->enabled) {
+ 		m->retrying = true;
+ 		wlr_output_schedule_frame(m->wlr_output);
++	} else {
++		m->retrying = false;
++		m->retries = 0;
+ 	}
+ 	return 0;
+ }
+@@ -4975,6 +4989,10 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 
+ 	bar_hover = NULL;
+ 	for (layer = NUM_LAYERS - 1; !surface && layer >= 0; layer--) {
++		/* While locked only the lock screen takes the pointer: its background is a rect,
++		 * which would let the search fall through to a game below it. */
++		if (locked && layer != LyrBlock)
++			continue;
+ 		if (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, nx, ny)))
+ 			continue;
+ 
+@@ -5105,6 +5123,21 @@ createnotifyx11(struct wl_listener *listener, void *data)
+ 	LISTEN(&xsurface->events.set_hints, &c->set_hints, sethints);
+ 	LISTEN(&xsurface->events.set_title, &c->set_title, updatetitle);
+ 	LISTEN(&xsurface->events.map_request, &c->map_request, maprequestx11);
++	LISTEN(&xsurface->events.set_geometry, &c->set_geometry, setgeometryx11);
++}
++
++/* An override-redirect window (menus, some fullscreen games) configures itself without asking;
++ * keep its scene node and the geometry used for pointer constraints where X11 has it. */
++void
++setgeometryx11(struct wl_listener *listener, void *data)
++{
++	Client *c = wl_container_of(listener, c, set_geometry);
++	struct wlr_xwayland_surface *xs = c->surface.xwayland;
++
++	if (!client_is_unmanaged(c) || !c->scene || !client_surface(c) || !client_surface(c)->mapped)
++		return;
++	c->geom = (struct wlr_box){xs->x, xs->y, xs->width, xs->height};
++	wlr_scene_node_set_position(&c->scene->node, xs->x, xs->y);
+ }
+ 
+ /* wlroots 0.19 rewrites _NET_WM_STATE from its own state when the window maps, and learns the
+-- 
+2.56.1
+

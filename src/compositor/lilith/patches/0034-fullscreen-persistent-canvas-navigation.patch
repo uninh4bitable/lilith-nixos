@@ -1,0 +1,335 @@
+Subject: [PATCH] fullscreen: navigate the canvas without changing native fullscreen
+
+Use the saved canvas box for directional selection. Present only the front
+fullscreen scene, and keep its client mapped at native size when focus moves.
+After camera-goto, resolve the target point against live canvas boxes only
+when fullscreen participates. The key bindings stay unchanged.
+diff --git a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -248,6 +248,7 @@
+ 	struct wlr_output *wlr_output;
+ 	struct wlr_scene_output *scene_output;
+ 	struct wlr_scene_rect *fullscreen_bg;
++	bool canvas_focused; /* A camera jump away from fullscreen may land on empty canvas. */
+ 	struct wl_listener frame;
+ 	struct wl_event_source *frame_retry;
+ 	struct wl_array glides;
+@@ -506,6 +507,7 @@
+ static void camera_layout(Monitor *m, struct wlr_box box);
+ static void camera_stop(Monitor *m);
+ static void camera_goto(Monitor *m, Camera cam);
++static void camera_focus(Monitor *m);
+ static void zoom(const Arg *arg);
+ static void zoomreset(const Arg *arg);
+ static void zoomfit(const Arg *arg);
+@@ -826,7 +828,8 @@
+ 
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->mon == m) {
+-			wlr_scene_node_set_enabled(&c->scene->node, VISIBLEON(c, m) && c != waiting_geo_client && !c->opening);
++			if (!c->isfullscreen)
++				wlr_scene_node_set_enabled(&c->scene->node, VISIBLEON(c, m) && c != waiting_geo_client && !c->opening);
+ 			client_set_suspended(c, !VISIBLEON(c, m));
+ 		}
+ 	}
+@@ -2290,8 +2293,10 @@
+ 		wl_list_insert(&fstack, &c->flink);
+ 		selmon = c->mon;
+ 		c->isurgent = 0;
+-		if (c->mon)
++		if (c->mon) {
++			c->mon->canvas_focused = false;
+ 			fullscreen_restack(c->mon);
++		}
+ 
+ 		if (!exclusive_focus && !seat->drag)
+ 			client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
+@@ -2310,6 +2315,13 @@
+ 			client_activate_surface(old, 0);
+ 		}
+ 	}
++	/* A button held through a fullscreen switch would otherwise keep
++	 * motionnotify pinned to the outgoing surface until release. */
++	if (cursor_mode == CurPressed && !seat->drag
++			&& ((old_c && old_c->isfullscreen) || (c && c->isfullscreen))) {
++		cursor_mode = CurNormal;
++		wlr_seat_pointer_notify_clear_focus(seat);
++	}
+ 	printstatus();
+ 
+ 	if (!c) {
+@@ -2324,25 +2336,27 @@
+ 	client_activate_surface(client_surface(c), 1);
+ }
+ 
+-/* As on Plasma, a fullscreen client covers its monitor only while it is the focused window
+- * there. Focusing another window (Super+Tab, a notification action, lilithctl focus) shows it
+- * above the game, which stays fullscreen behind it; focusing the game brings it back up. */
++/* Keep the native surface in LyrFS. Lowering it to LyrTile leaves a
++ * monitor-sized input target behind every gap in the canvas. */
+ static void
+ fullscreen_restack(Monitor *m)
+ {
+ 	Client *w, *top = focustop(m);
++	bool changed = false;
+ 
+ 	wl_list_for_each(w, &clients, link) {
+-		if (w->mon != m || !w->isfullscreen || !w->scene)
++		if (w->mon != m || !w->isfullscreen || !w->scene
++				|| w->scene->node.enabled == (w == top))
+ 			continue;
+-		if (w == top) {
+-			wlr_scene_node_reparent(&w->scene->node, layers[LyrFS]);
+-		} else if (w->scene->node.parent == layers[LyrFS]) {
+-			wlr_scene_node_reparent(&w->scene->node, layers[LyrTile]);
+-			wlr_scene_node_lower_to_bottom(&w->scene->node);
+-		}
++		/* updatemons resizes only the foreground client on a mode change. */
++		if (w == top && !wlr_box_equal(&w->geom, &m->m))
++			resize(w, m->m, 0);
++		wlr_scene_node_set_enabled(&w->scene->node, w == top);
++		changed = true;
+ 	}
+ 	wlr_scene_node_set_enabled(&m->fullscreen_bg->node, top && top->isfullscreen);
++	if (changed)
++		checkidleinhibitor(NULL);
+ }
+ 
+ void
+@@ -2361,6 +2375,11 @@
+ focusstack(const Arg *arg)
+ {
+ 	Client *c, *sel = focustop(selmon);
++	if (!sel && selmon && selmon->canvas_focused) {
++		selmon->canvas_focused = false;
++		focusclient(focustop(selmon), 1);
++		return;
++	}
+ 	if (!sel)
+ 		return;
+ 	if (arg->i > 0) {
+@@ -2414,9 +2433,18 @@
+ 	canvas_shift(m, dx, dy, animatecanvas);
+ }
+ 
++/* canvas_translate keeps prev in the same coordinate space as ordinary
++ * windows. The native fullscreen rectangle always stays on the output. */
++static const struct wlr_box *
++canvas_box(Client *c)
++{
++	return c->isfullscreen ? &c->prev : &c->geom;
++}
++
+ void
+ focusdir(const Arg *arg)
+ {
++	const struct wlr_box *box;
+ 	Monitor *m;
+ 	Client *c, *sel, *best = NULL;
+ 	double scx, scy, dx, dy, prim, perp, score, bestscore = 0;
+@@ -2424,16 +2452,23 @@
+ 	int cdx, cdy;
+ 
+ 	sel = focustop(selmon);
+-	if (!sel || (sel->isfullscreen && !client_has_children(sel)))
++	if (sel) {
++		box = canvas_box(sel);
++		scx = box->x + box->width / 2.0;
++		scy = box->y + box->height / 2.0;
++	} else if (selmon && selmon->canvas_focused) {
++		scx = selmon->m.x + selmon->m.width / 2.0;
++		scy = selmon->m.y + selmon->m.height / 2.0;
++	} else {
+ 		return;
+-	scx = sel->geom.x + sel->geom.width / 2.0;
+-	scy = sel->geom.y + sel->geom.height / 2.0;
++	}
+ 
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c == sel || !VISIBLEON(c, selmon))
+ 			continue;
+-		dx = c->geom.x + c->geom.width / 2.0 - scx;
+-		dy = c->geom.y + c->geom.height / 2.0 - scy;
++		box = canvas_box(c);
++		dx = box->x + box->width / 2.0 - scx;
++		dy = box->y + box->height / 2.0 - scy;
+ 
+ 		switch (arg->ui) {
+ 		case 0: prim = -dy; perp = fabs(dx); break;
+@@ -2457,10 +2492,9 @@
+ 	focusclient(best, 1);
+ 
+ 	m = selmon;
+-	if (!m)
+-		return;
+-	if (!(c = focustop(m)) || c->isfullscreen)
++	if (!m || !(c = focustop(m)))
+ 		return;
++	box = canvas_box(c);
+ 
+ 	s = m->zoom_scale;
+ 	if (fabs(s) < 1e-9)
+@@ -2469,18 +2503,21 @@
+ 	scr_cx = ((m->w.x + m->w.width  / 2.0) - m->zoom_pan_x) / s;
+ 	scr_cy = ((m->w.y + m->w.height / 2.0) - m->zoom_pan_y) / s;
+ 
+-	cdx = (int)llround(scr_cx - (c->geom.x + c->geom.width  / 2.0));
+-	cdy = (int)llround(scr_cy - (c->geom.y + c->geom.height / 2.0));
+-	if (cdx == 0 && cdy == 0)
++	cdx = (int)llround(scr_cx - (box->x + box->width  / 2.0));
++	cdy = (int)llround(scr_cy - (box->y + box->height / 2.0));
++	if (cdx == 0 && cdy == 0 && !c->isfullscreen)
+ 		return;
+ 
+-	canvas_shift(m, cdx, cdy, animatecanvas);
++	/* No animation to render underneath an opaque game. */
++	canvas_shift(m, cdx, cdy, animatecanvas && !c->isfullscreen);
+ }
+ 
+ Client *
+ focustop(Monitor *m)
+ {
+ 	Client *c;
++	if (m && m->canvas_focused)
++		return NULL;
+ 	wl_list_for_each(c, &fstack, flink) {
+ 		if (VISIBLEON(c, m))
+ 			return c;
+@@ -3353,7 +3390,7 @@
+ mapnotify(struct wl_listener *listener, void *data)
+ {
+ 	Client *p = NULL;
+-	Client *w, *c = wl_container_of(listener, c, map);
++	Client *c = wl_container_of(listener, c, map);
+ 	Monitor *m;
+ 	int i, wantfs;
+ 
+@@ -3379,7 +3416,7 @@
+ 			focusclient(c, 1);
+ 			exclusive_focus = c;
+ 		}
+-		goto unset_fullscreen;
++		goto mapped;
+ 	}
+ 
+ 	for (i = 0; i < 4; i++) {
+@@ -3442,13 +3479,8 @@
+ 			spawnregion(NULL);
+ 		}
+ 	}
+-unset_fullscreen:
++mapped:
+ 	m = c->mon ? c->mon : xytomon(c->geom.x, c->geom.y);
+-	wl_list_for_each(w, &clients, link) {
+-		if (w != c && w != p && w->isfullscreen && m == w->mon && (w->tags & c->tags))
+-			setfullscreen(w, 0);
+-	}
+-
+ 	if (m) {
+ 		int tagidx = getcurrenttag(m);
+ 		c->home_cx = m->canvas[tagidx].cx;
+@@ -4237,8 +4269,12 @@
+ {
+ 	if (c->isfakefullscreen)
+ 		return;
+-	if (fullscreen && !c->isfullscreen && c->mon && c->scene && client_surface(c)->mapped)
++	/* On initial fullscreen map setmon already prepared the centred prev.
++	 * Repeated client requests must not replace it with the output box. */
++	if (fullscreen && !c->isfullscreen && c->mon && c->scene && client_surface(c)->mapped) {
+ 		openanim_abort(c);
++		c->prev = c->geom;
++	}
+ 	c->isfullscreen = fullscreen;
+ 	if (!c->mon || !client_surface(c)->mapped)
+ 		return;
+@@ -4252,7 +4288,6 @@
+ 			? LyrFS : c->isfloating ? LyrFloat : LyrTile]);
+ 
+ 	if (fullscreen) {
+-		c->prev = c->geom;
+ 		resize(c, c->mon->m, 0);
+ 	} else {
+ 		resize(c, c->prev, 0);
+@@ -4277,6 +4312,8 @@
+ 	if (m) {
+ 		resize(c, c->geom, 0);
+ 		c->tags = newtags ? newtags : m->tagset[m->seltags];
++		if (VISIBLEON(c, m) && client_surface(c)->mapped)
++			m->canvas_focused = false;
+ 
+ #if CENTER_NEW_WINDOWS
+ c->prev.x = (m->w.width - c->prev.width) / 2 + m->w.x;
+@@ -5364,7 +5401,8 @@
+ {
+ 	Client *c = wl_container_of(listener, c, activate);
+ 
+-	if (!client_is_unmanaged(c))
++	/* Do not hand the X keyboard back to a hidden fullscreen window. */
++	if (!client_is_unmanaged(c) && (!c->isfullscreen || c == focustop(c->mon)))
+ 		wlr_xwayland_surface_activate(c->surface.xwayland, 1);
+ }
+ 
+@@ -6712,6 +6750,37 @@
+ 	zoom_to(m, s, fx * (1.0 - s), fy * (1.0 - s));
+ }
+ 
++/* camera-goto moves the view. Only transfer focus when
++ * crossing a fullscreen scene. canvas_shift has already translated the
++ * boxes to their destinations, even during a flight. No animation callback
++ * retains a client. */
++static void
++camera_focus(Monitor *m)
++{
++	CanvasOffset *offset = &m->canvas[getcurrenttag(m)];
++	double x = m->m.x + m->m.width / 2.0 - offset->frac_x;
++	double y = m->m.y + m->m.height / 2.0 - offset->frac_y;
++	Client *c, *top = focustop(m);
++
++	/* A panel may still own the keyboard. focusclient updates
++	 * the stack and leaves that layer in control until it closes. */
++	if (locked || m != selmon || (exclusive_focus && ((LayerSurface *)exclusive_focus)->type != LayerShell))
++		return;
++	wl_list_for_each(c, &fstack, flink) {
++		if (!VISIBLEON(c, m) || !wlr_box_contains_point(canvas_box(c), x, y))
++			continue;
++		if (c != top && (c->isfullscreen || (top && top->isfullscreen) || m->canvas_focused))
++			focusclient(c, 1);
++		return;
++	}
++	if (top && top->isfullscreen) {
++		m->canvas_focused = true;
++		fullscreen_restack(m);
++		focusclient(NULL, 0);
++		motionnotify(0, NULL, 0, 0, 0, 0);
++	}
++}
++
+ void
+ zoom(const Arg *arg)
+ {
+diff --git a/src/ipc.h b/src/ipc.h
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -150,9 +150,11 @@
+ 	ipc_buf_printf(b, ",\"output\":");
+ 	ipc_buf_str(b, c->mon ? c->mon->wlr_output->name : "");
+ 	ipc_buf_printf(b, ",\"tags\":%" PRIu32 ",\"focused\":%s,\"urgent\":%s,\"fullscreen\":%s"
+-			",\"x11\":%s,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
++			",\"fullscreen_presented\":%s,\"x11\":%s,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
+ 			c->tags, c == focused ? "true" : "false", c->isurgent ? "true" : "false",
+-			c->isfullscreen ? "true" : "false", client_is_x11(c) ? "true" : "false",
++			c->isfullscreen ? "true" : "false",
++			c->isfullscreen && c->scene && c->scene->node.enabled ? "true" : "false",
++			client_is_x11(c) ? "true" : "false",
+ 			box.x, box.y, box.width, box.height);
+ }
+ 
+@@ -479,6 +481,7 @@
+ 		return ipc_write(cl, "err no output\n", 14);
+ 	if (go) {
+ 		camera_goto(m, cam);
++		camera_focus(m);
+ 		return ipc_write(cl, "ok\n", 3);
+ 	}
+ 	ipc_camera_json(&b, m, 0, 0);

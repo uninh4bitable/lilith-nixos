@@ -1,0 +1,797 @@
+--- a/Makefile
++++ b/Makefile
+@@ -19,7 +19,7 @@
+ all: lilith
+ lilith: lilith.o util.o
+ 	$(CC) lilith.o util.o $(LILITHCFLAGS) $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c special.h inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++lilith.o: lilith.c window_glitch.h special.h inertia.h client.h wallpaper.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -17,6 +17,7 @@
+ #include <wlr/render/allocator.h>
+ #include <wlr/render/swapchain.h>
+ #include <wlr/types/wlr_buffer.h>
++#include <wlr/util/transform.h>
+ #include <wlr/render/wlr_renderer.h>
+ #include <wlr/types/wlr_alpha_modifier_v1.h>
+ #include <wlr/types/wlr_compositor.h>
+@@ -496,8 +497,8 @@
+ static void virtualkeyboard(struct wl_listener *listener, void *data);
+ static void virtualpointer(struct wl_listener *listener, void *data);
+ static Monitor *xytomon(double x, double y);
+-static void xytonode(double x, double y, struct wlr_surface **psurface,
+-		Client **pc, LayerSurface **pl, double *nx, double *ny);
++static bool xytonode(double x, double y, struct wlr_surface **psurface,
++		Client **pc, LayerSurface **pl, double *nx, double *ny, bool press);
+ static int getcurrenttag(Monitor *m);
+ static void canvas_move_window(Client *c, int x, int y);
+ static void snap_edges(Client *c, Monitor *m, int *nx, int *ny);
+@@ -531,6 +532,8 @@
+ static void closeanim_start(Client *c);
+ static void closeanim_step(Monitor *m);
+ static void closeanim_flush(Monitor *m);
++static void windowfx_counts(int *opening, int *closing, int *nodes, int *buffers);
++static void windowfx_refresh(Client *c, struct wlr_scene_buffer *buf);
+ static void openanim_reveal(Client *c);
+ static void openanim_start(Client *c);
+ static void openanim_abort(Client *c);
+@@ -995,7 +998,10 @@
+ 		return;
+ #endif
+ 	click = ClkRoot;
+-	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
++	if (xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy, true)) {
++		wlr_seat_pointer_notify_clear_focus(seat);
++		return;
++	}
+ 	if (cursor_mode == CurNormal && !seat->drag
+ 			&& (!active_constraint || active_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED))
+ 		pointerfocus(c, surface, sx, sy, 0);
+@@ -1045,15 +1051,34 @@
+ 	LayerSurface *l;
+ 	const Button *b;
+ 	Monitor *barmon;
++	static uint32_t shielded[WLR_POINTER_BUTTONS_CAP];
++	static size_t nshielded;
++	size_t idx;
+ 
+ 	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
++	/* A release can arrive after the last fragment disappeared. Consume
++	 * only the buttons for which we swallowed the corresponding press. */
++	for (idx = 0; idx < nshielded; ++idx) {
++		if (shielded[idx] == event->button) {
++			shielded[idx] = shielded[--nshielded];
++			if (event->state == WL_POINTER_BUTTON_STATE_RELEASED)
++				return;
++			break;
++		}
++	}
+ 
+ #ifdef XWAYLAND
+ 	if (special_watch && !locked && !seat->drag && cursor_mode == CurNormal && !exclusive_focus)
+ 		return;
+ #endif
+ 	click = ClkRoot;
+-	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
++	if (xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy,
++			event->state == WL_POINTER_BUTTON_STATE_PRESSED)) {
++		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && nshielded < LENGTH(shielded))
++			shielded[nshielded++] = event->button;
++		wlr_seat_pointer_notify_clear_focus(seat);
++		return;
++	}
+ 	if (cursor_mode == CurNormal && !seat->drag
+ 			&& (!active_constraint || active_constraint->type != WLR_POINTER_CONSTRAINT_V1_LOCKED))
+ 		pointerfocus(c, surface, sx, sy, 0);
+@@ -2009,6 +2034,8 @@
+ 		return;
+ 	project_tree(c, tree, x, y, c->scale_x, c->scale_y,
+ 			branch == c->scene_surface && !client_is_unmanaged(c) ? &clip : NULL);
++	if (c->opening && surface == client_surface(c) && (surface->current.committed & WLR_SURFACE_STATE_BUFFER))
++		windowfx_refresh(c, b->buffer);
+ 	if (surface->current.committed & WLR_SURFACE_STATE_INPUT_REGION)
+ 		queue_pointer_refresh();
+ }
+@@ -2820,6 +2847,9 @@
+ 	float opacity;
+ 	float color[4];
+ 	int sx, sy;
++	size_t band;
++	struct wlr_fbox crop;
++	bool main_buffer;
+ } CloseNode;
+ 
+ typedef struct {
+@@ -2841,6 +2871,9 @@
+ 	double z0, px0, py0, zr;
+ 	int x0, y0;
+ 	int zused;
++	int buffers;
++	double world_x, world_y, interrupted;
++	struct wl_listener first_frame;
+ } CloseAnim;
+ 
+ static struct wl_list closeanims = { &closeanims, &closeanims };
+@@ -2857,6 +2890,8 @@
+ {
+ 	CloseAnim *a = wl_container_of(listener, a, destroy);
+ 	(void)data;
++	if (a->first_frame.notify)
++		wl_list_remove(&a->first_frame.link);
+ 	if (a->open && a->client) {
+ 		a->client->opening = 0;
+ 		a->client->open_tree = NULL;
+@@ -2902,6 +2937,8 @@
+ 	return &a->nodes[a->n++];
+ }
+ 
++#include "window_glitch.h"
++
+ static int
+ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
+ 		struct wlr_scene_tree *dstparent, int parent, int pax, int pay)
+@@ -3047,7 +3084,11 @@
+ 	a->zr = r;
+ 	if (fabs(r - 1.0) > 1e-9)
+ 		a->zused = 1;
+-	if (!a->open) {
++	if (!a->open && a->buffers) {
++		CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++		a->x = (int)llround((a->world_x + o->cx + m->pan_off_x) * m->zoom_scale + m->zoom_pan_x + m->tag_off_x);
++		a->y = (int)llround((a->world_y + o->cy + m->pan_off_y) * m->zoom_scale + m->zoom_pan_y);
++	} else if (!a->open) {
+ 		if (a->zused) {
+ 			a->x = (int)llround(((double)a->x0 - a->px0) * r + m->zoom_pan_x);
+ 			a->y = (int)llround(((double)a->y0 - a->py0) * r + m->zoom_pan_y);
+@@ -3058,6 +3099,23 @@
+ 	}
+ }
+ 
++static bool
++windowfx_main(Client *c)
++{
++	if (c->special || c->isfullscreen || c->isfakefullscreen || client_is_unmanaged(c)
++			|| client_get_parent(c) || !c->mon || !c->mon->wlr_output->enabled)
++		return false;
++#ifdef XWAYLAND
++	if (client_is_x11(c)) {
++		struct wlr_xwayland_surface *s = c->surface.xwayland;
++		if (s->window_type_len && !wlr_xwayland_surface_has_window_type(s,
++				WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NORMAL))
++			return false;
++	}
++#endif
++	return true;
++}
++
+ static void
+ closeanim_spawn(Client *c, int slide, int dir)
+ {
+@@ -3106,9 +3164,9 @@
+ 	if (fabs(m->zoom_scale - 1.0) >= 1e-9)
+ 		project_client(c);
+ 
+-	if (!closeanim_copy(a, &c->scene->node,
++	if (!(slide ? closeanim_copy(a, &c->scene->node,
+ 			(slide == 1 && tagstyle == 1) ? layers[LyrFloat] : c->scene->node.parent,
+-			-1, -c->scene->node.x, -c->scene->node.y) || a->n == 0) {
++			-1, -c->scene->node.x, -c->scene->node.y) : windowfx_build(a, c)) || a->n == 0) {
+ 		if (a->n > 0)
+ 			wlr_scene_node_destroy(a->nodes[0].node);
+ 		free(a->nodes);
+@@ -3132,7 +3190,8 @@
+ void
+ closeanim_start(Client *c)
+ {
+-	closeanim_spawn(c, 0, 0);
++	if (animateclose && closeduration > 0 && windowfx_main(c))
++		closeanim_spawn(c, 0, 0);
+ }
+ 
+ void
+@@ -3154,6 +3213,25 @@
+ 		if (a->mon != m)
+ 			continue;
+ 		t = (double)(now - a->start_ms) / (a->dur * 1000.0);
++		if (a->buffers) {
++			Client *oc = a->client;
++			if (t >= 1.0 || !animations || (oc && (oc->mon != m || oc->isfullscreen))) {
++				wlr_scene_node_destroy(&a->tree->node);
++				if (oc)
++					openanim_reveal(oc);
++				else
++					queue_pointer_refresh();
++				continue;
++			}
++			if (oc) {
++				a->x = oc->scene->node.x;
++				a->y = oc->scene->node.y;
++			}
++			closeanim_zoom_sync(a, m);
++			windowfx_apply(a, t);
++			busy = 1;
++			continue;
++		}
+ 		if (a->open) {
+ 			Client *oc = a->client;
+ 
+@@ -3264,8 +3342,10 @@
+ 	CloseAnim *a, *tmp;
+ 
+ 	wl_list_for_each_safe(a, tmp, &closeanims, link) {
+-		if (a->mon == m) {
++		if (!m || a->mon == m) {
+ 			Client *oc = a->open ? a->client : NULL;
++			if (!m && !oc && a->buffers)
++				queue_pointer_refresh();
+ 			wlr_scene_node_destroy(&a->tree->node);
+ 			if (oc)
+ 				openanim_reveal(oc);
+@@ -3284,7 +3364,7 @@
+ }
+ 
+ static void
+-openanim_spawn(Client *c)
++openanim_spawn(Client *c, bool mapping)
+ {
+ 	Monitor *m = c ? c->mon : NULL;
+ 	CloseAnim *a;
+@@ -3317,8 +3397,8 @@
+ 	if (fabs(m->zoom_scale - 1.0) >= 1e-9)
+ 		project_client(c);
+ 
+-	if (!closeanim_copy(a, &c->scene->node, c->scene->node.parent,
+-			-1, -c->scene->node.x, -c->scene->node.y) || a->n == 0) {
++	if (!(mapping ? windowfx_build(a, c) : closeanim_copy(a, &c->scene->node, c->scene->node.parent,
++			-1, -c->scene->node.x, -c->scene->node.y)) || a->n == 0) {
+ 		if (a->n > 0)
+ 			wlr_scene_node_destroy(a->nodes[0].node);
+ 		free(a->nodes);
+@@ -3331,7 +3411,8 @@
+ 
+ 	k = a->k0 < 0.01 ? 0.01 : a->k0;
+ 	alpha = a->a0 < 0.0 ? 0.0 : (a->a0 > 1.0 ? 1.0 : a->a0);
+-	closeanim_apply(a, k, alpha);
++	if (!mapping)
++		closeanim_apply(a, k, alpha);
+ 
+ 	a->destroy.notify = closeanim_destroy_notify;
+ 	wl_signal_add(&a->tree->node.events.destroy, &a->destroy);
+@@ -3347,7 +3428,8 @@
+ void
+ openanim_start(Client *c)
+ {
+-	openanim_spawn(c);
++	if (animateopen && openduration > 0 && windowfx_main(c))
++		openanim_spawn(c, true);
+ }
+ 
+ void
+@@ -3368,7 +3450,7 @@
+ 		return;
+ 	wl_list_for_each(c, &clients, link) {
+ 		if (c->mon == m && !c->was_vis && VISIBLEON(c, m))
+-			openanim_spawn(c);
++			openanim_spawn(c, false);
+ 	}
+ }
+ 
+@@ -3704,7 +3786,7 @@
+ 		return;
+ 	}
+ 
+-	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy);
++	xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy, false);
+ 	if (cursor_mode == CurPressed && !seat->drag && !locked
+ 			&& surface != seat->pointer_state.focused_surface
+ 			&& toplevel_from_wlr_surface(seat->pointer_state.focused_surface, &w, &l) >= 0) {
+@@ -3757,7 +3839,7 @@
+ {
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+-	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL);
++	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL, false);
+ 	/* No grab: a window left in grabc would count as held, a fixed body in the physics. */
+ 	if (!grabc || !grabc->mon || client_is_unmanaged(grabc) || grabc->isfullscreen) {
+ 		grabc = NULL;
+@@ -4069,6 +4151,8 @@
+ 	wlr_output_commit_state(m->wlr_output, &state);
+ 
+ 	m->asleep = !event->mode;
++	if (m->asleep)
++		closeanim_flush(m);
+ 	updatemons(NULL, NULL);
+ }
+ 
+@@ -4532,7 +4616,9 @@
+ 			c->home_cy = m->canvas[tagidx].cy;
+ 		}
+ 	}
+-	focusclient(focustop(selmon), 1);
++	/* On unmap keep the closing scene in its stacking slot. Raising
++	 * the next client would cover both the fragments and their input shield. */
++	focusclient(focustop(selmon), m || wl_list_empty(&closeanims));
+ }
+ 
+ void
+@@ -5326,14 +5412,16 @@
+ 		grabc = NULL;
+ 	}
+ 
+-	openanim_abort(c);
+ 	if (c->special) {
+ 		special_unmap(c);
+ 		goto detached;
+ 	}
+ 	if (c == special.root)
+ 		special.root = NULL;
+-	closeanim_start(c);
++	if (!windowfx_interrupt(c)) {
++		openanim_abort(c);
++		closeanim_start(c);
++	}
+ 
+ 	if (client_is_unmanaged(c)) {
+ #ifdef XWAYLAND
+@@ -5370,6 +5458,8 @@
+ 	double dx = box.x + box.width / 2.0 - (m->m.width ? m->m.x + m->m.width / 2.0 : 0);
+ 	double dy = box.y + box.height / 2.0 - (m->m.height ? m->m.y + m->m.height / 2.0 : 0);
+ 
++	if (!wlr_box_equal(&m->m, &box))
++		closeanim_flush(m);
+ 	m->zoom_pan_x += dx * (1.0 - m->zoom_scale);
+ 	m->zoom_pan_y += dy * (1.0 - m->zoom_scale);
+ 	m->zoom_start_pan_x += dx * (1.0 - m->zoom_start_scale);
+@@ -5575,15 +5665,16 @@
+ 	return o ? o->data : NULL;
+ }
+ 
+-void
++bool
+ xytonode(double x, double y, struct wlr_surface **psurface,
+-		Client **pc, LayerSurface **pl, double *nx, double *ny)
++		Client **pc, LayerSurface **pl, double *nx, double *ny, bool press)
+ {
+ 	struct wlr_scene_node *node, *pnode;
+ 	struct wlr_surface *surface = NULL;
+ 	Client *c = NULL;
+ 	LayerSurface *l = NULL;
+ 	int layer;
++	bool blocked = false;
+ 
+ 	bar_hover = NULL;
+ 	for (layer = NUM_LAYERS - 1; !surface && layer >= 0; layer--) {
+@@ -5598,6 +5689,27 @@
+ 		if (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, nx, ny)))
+ 			continue;
+ 
++		/* A snapshot never accepts client input. An intentional press inside
++		 * the opening window settles it first, then uses its real hit test.
++		 * An overhanging slice or a disappearing window shields the click. */
++		if (node->data == &closeanims) {
++			CloseAnim *a = node->parent->node.data;
++			Client *live = a->client;
++			struct wlr_box box = {a->x, a->y, (int)llround(a->w * a->zr), (int)llround(a->h * a->zr)};
++			if (cursor_mode != CurNormal || seat->drag || active_constraint
++					|| wlr_seat_pointer_has_grab(seat))
++				break;
++			if (!press || !live || !wlr_box_contains_point(&box, x, y)) {
++				blocked = true;
++				break;
++			}
++			openanim_abort(live);
++			node = wlr_scene_node_at(&live->scene->node, x, y, nx, ny);
++			if (!node) {
++				blocked = true;
++				break;
++			}
++		}
+ 		if (node->type == WLR_SCENE_NODE_BUFFER) {
+ 			struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(
+ 					wlr_scene_buffer_from_node(node));
+@@ -5610,7 +5722,7 @@
+ 					if (psurface) *psurface = NULL;
+ 					if (pc) *pc = NULL;
+ 					if (pl) *pl = NULL;
+-					return;
++					return false;
+ 				}
+ 				continue;
+ 			}
+@@ -5635,6 +5747,7 @@
+ 	if (psurface) *psurface = surface;
+ 	if (pc) *pc = c;
+ 	if (pl) *pl = l;
++	return blocked;
+ }
+ 
+ #ifdef XWAYLAND
+@@ -7391,7 +7504,7 @@
+ 
+ 	motionnotify(0, NULL, 0, 0, 0, 0);
+ 
+-	xytonode(cursor->x, cursor->y, &surface, NULL, NULL, &sx, &sy);
++	xytonode(cursor->x, cursor->y, &surface, NULL, NULL, &sx, &sy, false);
+ 	if (surface && !wlr_surface_accepts_tablet_v2(surface, tablet))
+ 		surface = NULL;
+ 
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -382,6 +382,8 @@
+ 		wlr_output_commit_state(m->wlr_output, &state);
+ 		wlr_output_state_finish(&state);
+ 		m->asleep = !on;
++		if (m->asleep)
++			closeanim_flush(m);
+ 	}
+ 	updatemons(NULL, NULL);
+ }
+@@ -412,6 +414,10 @@
+ 	Client *c;
+ 	Monitor *m;
+ 
++	int opening = 0, closing = 0, nodes = 0, buffers = 0;
++	windowfx_counts(&opening, &closing, &nodes, &buffers);
++	ipc_buf_printf(b, "windowfx open=%d close=%d nodes=%d buffers=%d\n",
++			opening, closing, nodes, buffers);
+ 	if (special.root)
+ 		ipc_buf_printf(b, "special shown=%d pending=%d effect=%d glide=%d\n",
+ 				special.shown, special.pending, glitch.tree != NULL, special.glide.client != NULL);
+@@ -671,6 +677,8 @@
+ 			animations = !animations;
+ 		else
+ 			reply = "err on|off|toggle\n";
++		if (!animations)
++			closeanim_flush(NULL);
+ 		if (!animations && glitch.tree)
+ 			glitch_step(special_top()->mon);
+ #else
+--- /dev/null
++++ b/src/window_glitch.h
+@@ -0,0 +1,342 @@
++/* Horizontal cuts in thousandths of the window height. Paired narrow
++ * scan lines break up wider, legible blocks. Distance and delay differ
++ * so neither edge resolves as a uniform wave. */
++static const struct { int end, shift, delay; } cuts[] = {
++	{  47, -23,  6 }, {  55,  71, 15 }, { 139,  19,  9 },
++	{ 205, -32,  4 }, { 216,  95, 23 }, { 239, -44, 11 },
++	{ 375,  12,  1 }, { 430, -25,  7 }, { 434,  82, 19 },
++	{ 539, -13,  0 }, { 560,  49, 13 }, { 681,  20,  3 },
++	{ 705, -58, 14 }, { 711,  93, 22 }, { 798, -20,  7 },
++	{ 905,  34, 10 }, { 921, -75, 17 }, {1000,  25,  5 },
++};
++
++static double
++windowfx_smooth(double t)
++{
++	t = MAX(0.0, MIN(t, 1.0));
++	return t * t * (3 - 2 * t);
++}
++
++/* Store the transformed source in pixels. Crop in displayed orientation,
++ * then invert the buffer transform for wlroots, including rotated clients. */
++static void
++windowfx_crop(CloseNode *n, struct wlr_scene_buffer *b, double left, double right)
++{
++	struct wlr_fbox src = n->crop;
++	int w = b->buffer->width, h = b->buffer->height;
++	bool swap = b->transform & WL_OUTPUT_TRANSFORM_90;
++	src.x += src.width * left;
++	src.width *= right - left;
++	if (b->transform != WL_OUTPUT_TRANSFORM_NORMAL)
++		wlr_fbox_transform(&src, &src, wlr_output_transform_invert(b->transform),
++				swap ? h : w, swap ? w : h);
++	wlr_scene_buffer_set_source_box(b, &src);
++}
++
++/* Only the main surface tree and its decorations. Subsurfaces share
++ * the parent's cut boundaries, never their own transition. Keep the
++ * temporary tree flat and disabled until construction has succeeded. */
++static bool
++windowfx_collect(CloseAnim *a, Client *c, struct wlr_scene_node *src, int x, int y)
++{
++	struct wlr_scene_buffer *sb = NULL;
++	struct wlr_scene_rect *sr = NULL;
++	struct wlr_fbox crop = {0};
++	int w, h, edge = 0;
++	size_t i;
++
++	if (!src->enabled)
++		return true;
++	x += src->x;
++	y += src->y;
++	if (src->type == WLR_SCENE_NODE_TREE) {
++		struct wlr_scene_node *ch;
++		struct wlr_scene_tree *tree = wlr_scene_tree_from_node(src);
++		wl_list_for_each(ch, &tree->children, link) {
++			if (tree == c->content && ch != &c->scene_surface->node)
++				continue;
++			if (!windowfx_collect(a, c, ch, x, y))
++				return false;
++		}
++		return true;
++	}
++	if (src->type == WLR_SCENE_NODE_BUFFER) {
++		sb = wlr_scene_buffer_from_node(src);
++		if (!sb->buffer)
++			return true;
++		/* Client buffers share the uploaded texture among all slices. */
++		if (!wlr_client_buffer_get(sb->buffer))
++			return false;
++		closeanim_buf_size(sb, &w, &h);
++		crop = sb->src_box;
++		if (wlr_fbox_empty(&crop))
++			crop = (struct wlr_fbox){0, 0, sb->buffer->width, sb->buffer->height};
++		wlr_fbox_transform(&crop, &crop, sb->transform, sb->buffer->width, sb->buffer->height);
++	} else {
++		sr = wlr_scene_rect_from_node(src);
++		w = sr->width;
++		h = sr->height;
++	}
++	for (i = 0; i < LENGTH(cuts); i++) {
++		CloseNode *n;
++		int start = MAX(edge, y), end;
++		edge = (int)llround(cuts[i].end * (a->h / 1000.0));
++		end = MIN(edge, y + h);
++		if (end <= start || w <= 0)
++			continue;
++		/* A pathological tree of nested subsurfaces falls back to live. */
++		if (a->n >= 256 || !(n = closeanim_push(a)))
++			return false;
++		n->band = i;
++		n->ax = x;
++		n->ay = start;
++		n->w = w;
++		n->h = end - start;
++		n->type = src->type;
++		if (sb) {
++			struct wlr_scene_buffer *b = wlr_scene_buffer_create(a->tree, sb->buffer);
++			if (!b)
++				return false;
++			n->node = &b->node;
++			n->main_buffer = wlr_scene_surface_try_from_buffer(sb)
++					&& wlr_scene_surface_try_from_buffer(sb)->surface == client_surface(c);
++			n->opacity = sb->opacity;
++			n->crop = crop;
++			n->crop.y += crop.height * (start - y) / h;
++			n->crop.height *= (double)n->h / h;
++			wlr_scene_buffer_set_transform(b, sb->transform);
++			wlr_scene_buffer_set_filter_mode(b, sb->filter_mode);
++			a->buffers++;
++		} else {
++			struct wlr_scene_rect *r = wlr_scene_rect_create(a->tree, w, n->h, sr->color);
++			if (!r)
++				return false;
++			n->node = &r->node;
++			memcpy(n->color, sr->color, sizeof(n->color));
++		}
++		/* A visual fragment is a shield, never a surface or a Client. */
++		n->node->data = &closeanims;
++	}
++	return true;
++}
++
++typedef struct {
++	int dx, dy, start, end;
++	double height, alpha, tint;
++} WindowBand;
++
++/* Reconstruction pulls wide blocks into register first, with two short
++ * corrections on fine edges. Destruction starts with a split, collapses
++ * rows towards their own centres, then shears the remnants off-axis. */
++static WindowBand
++windowfx_band(CloseAnim *a, size_t i, double t, bool opening)
++{
++	double lag = cuts[i].delay * 0.01;
++	double phase, shift, erased, height, opacity, flash;
++	double strength = MAX(0.0, MIN(1.6, windowglitchintensity));
++	double amplitude = MIN(124.0, a->w * 0.096) * cuts[i].shift / 100.0;
++	bool right = cuts[i].shift > 0;
++	int trim;
++
++	if (opening) {
++		phase = windowfx_smooth((t - lag) / (0.70 + lag * 0.25));
++		shift = (1 - phase) * (t < 0.19 + lag ? 1 : t < 0.40 + lag ? -0.35 : 0.13);
++		erased = (1 - windowfx_smooth((t - lag) / 0.42)) * (0.32 + 1.85 * lag);
++		height = 0.63 + 0.37 * windowfx_smooth((t - lag) / 0.44);
++		opacity = 0.29 + 0.71 * windowfx_smooth((t - lag * 0.75) / 0.32);
++		flash = 1 - phase;
++	} else {
++		phase = windowfx_smooth((t - 0.04 - (0.23 - lag) * 1.42) / 0.63);
++		shift = (t < 0.18 ? -0.18 * t / 0.18 : 0.12) + phase * phase * 1.7;
++		erased = phase * phase * (right ? 0.96 : 0.77);
++		height = 1 - 0.98 * phase;
++		opacity = 1 - windowfx_smooth((phase - 0.4) / 0.6);
++		flash = 4 * phase * (1 - phase);
++		right = (i % 3) == 1;
++	}
++	trim = (int)llround(a->w * MIN(0.99, erased * strength));
++	return (WindowBand){
++		.dx = (int)llround(shift * amplitude * strength),
++		.dy = (int)llround(shift * (right ? 3 : -3) * strength),
++		.start = right ? trim : 0, .end = right ? a->w : a->w - trim,
++		.height = MAX(0.02, 1 - (1 - height) * strength),
++		.alpha = opacity, .tint = MIN(1.0, flash * strength)
++	};
++}
++
++static void
++windowfx_apply(CloseAnim *a, double t)
++{
++	WindowBand band[LENGTH(cuts)];
++	double z = a->zr;
++	size_t i;
++	int j;
++	/* Batch changes off-scene. Each enabled leaf mutation would otherwise
++	 * recompute visibility against every overlapping scene node. */
++	wlr_scene_node_set_enabled(&a->tree->node, false);
++	for (i = 0; i < LENGTH(cuts); i++) {
++		WindowBand *b = &band[i];
++		*b = windowfx_band(a, i, t, a->open);
++		if (a->interrupted) {
++			WindowBand start = windowfx_band(a, i, a->interrupted, true);
++			b->start = MAX(b->start, start.start);
++			b->end = MIN(b->end, start.end);
++			b->dx += start.dx;
++			b->dy += start.dy;
++			b->height *= start.height;
++			b->alpha *= start.alpha;
++		}
++	}
++	wlr_scene_node_set_position(&a->tree->node, a->x, a->y);
++	for (j = 1; j < a->n; j++) {
++		CloseNode *n = &a->nodes[j];
++		WindowBand b = band[n->band];
++		int x = MAX(b.start, n->ax), end = MIN(b.end, n->ax + n->w);
++		int y0 = n->band ? cuts[n->band - 1].end : 0;
++		double mid = (y0 + cuts[n->band].end) * a->h / 2000.0;
++		double y = mid + (n->ay - mid) * b.height + b.dy;
++		int px = (int)llround((x + b.dx) * z), py = (int)llround(y * z);
++		int w = (int)llround((end + b.dx) * z) - px;
++		int h = (int)llround((y + n->h * b.height) * z) - py;
++		/* Carry vertical decorations along the exposed edge of a cut. */
++		if (n->type == WLR_SCENE_NODE_RECT && n->w <= 6 && b.end - b.start > 12) {
++			int edge = n->ax < a->w / 2 ? b.start + n->ax : b.end - (a->w - n->ax);
++			px = (int)llround((edge + b.dx) * z);
++			w = (int)llround((edge + b.dx + n->w) * z) - px;
++		}
++		if (w < 1 || h < 1 || b.alpha <= 0) {
++			wlr_scene_node_set_enabled(n->node, false);
++			continue;
++		}
++		wlr_scene_node_set_position(n->node, px, py);
++		if (n->type == WLR_SCENE_NODE_BUFFER) {
++			struct wlr_scene_buffer *buf = wlr_scene_buffer_from_node(n->node);
++			windowfx_crop(n, buf, (double)(x - n->ax) / n->w, (double)(end - n->ax) / n->w);
++			wlr_scene_buffer_set_dest_size(buf, w, h);
++			wlr_scene_buffer_set_opacity(buf, n->opacity * (float)b.alpha);
++		} else {
++			struct wlr_scene_rect *r = wlr_scene_rect_from_node(n->node);
++			float col[4], tint[4];
++			int k;
++			palette_set(tint, palette[n->band % 3 ? PalAccent : PalUrgent]);
++			for (k = 0; k < 4; k++)
++				col[k] = (float)((n->color[k] + (tint[k] - n->color[k]) * b.tint) * b.alpha);
++			wlr_scene_rect_set_color(r, col);
++			wlr_scene_rect_set_size(r, w, h);
++		}
++		wlr_scene_node_set_enabled(n->node, true);
++	}
++	wlr_scene_node_set_enabled(&a->tree->node, true);
++}
++
++/* The live tree is disabled during reconstruction. Forward the actual
++ * first sampled frame timestamp once so a client waiting on wl_surface.frame
++ * can replace its initial clear buffer. Never drive the output ourselves. */
++static void
++windowfx_first_frame(struct wl_listener *listener, void *data)
++{
++	CloseAnim *a = wl_container_of(listener, a, first_frame);
++	wl_list_remove(&listener->link);
++	listener->notify = NULL;
++	wlr_surface_send_frame_done(client_surface(a->client), data);
++}
++
++/* Anchor at unmap. The opening client may already have moved. */
++static void
++windowfx_anchor(CloseAnim *a, Client *c)
++{
++	Monitor *m = a->mon;
++	CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++	a->world_x = canvas_x(m, c->scene->node.x) - o->cx;
++	a->world_y = canvas_y(m, c->scene->node.y) - o->cy;
++}
++
++static bool
++windowfx_build(CloseAnim *a, Client *c)
++{
++	CloseNode *root;
++	if (!(root = closeanim_push(a)))
++		return false;
++	if (!(a->tree = wlr_scene_tree_create(c->scene->node.parent))) {
++		a->n = 0;
++		return false;
++	}
++	root->node = &a->tree->node;
++	a->tree->node.data = a;
++	wlr_scene_node_set_enabled(root->node, false);
++	if (!a->open)
++		windowfx_anchor(a, c);
++	if (!windowfx_collect(a, c, &c->scene->node, -a->x, -a->y) || !a->buffers)
++		return false;
++	windowfx_apply(a, 0);
++	if (a->open) {
++		int j;
++		CloseNode *best = NULL;
++		for (j = 1; j < a->n; j++)
++			if (a->nodes[j].main_buffer && (!best || best->h < a->nodes[j].h))
++				best = &a->nodes[j];
++		if (best)
++			LISTEN(&wlr_scene_buffer_from_node(best->node)->events.frame_done,
++					&a->first_frame, windowfx_first_frame);
++	}
++	return true;
++}
++
++static void
++windowfx_counts(int *opening, int *closing, int *nodes, int *buffers)
++{
++	CloseAnim *a;
++	wl_list_for_each(a, &closeanims, link) {
++		*opening += a->open;
++		*closing += !a->open;
++		*nodes += a->n;
++		*buffers += a->buffers;
++	}
++}
++
++/* A launcher or terminal may map a clear buffer before committing its
++ * content. Keep only the latest compatible buffer, without adding any
++ * frame callbacks. Leave geometry changes to the live scene on reveal. */
++static void
++windowfx_refresh(Client *c, struct wlr_scene_buffer *buf)
++{
++	CloseAnim *a = c->open_tree ? c->open_tree->node.data : NULL;
++	int j;
++	if (!a || !buf->buffer || !wlr_client_buffer_get(buf->buffer))
++		return;
++	for (j = 1; j < a->n; j++) {
++		CloseNode *n = &a->nodes[j];
++		struct wlr_scene_buffer *dst;
++		if (!n->main_buffer)
++			continue;
++		dst = wlr_scene_buffer_from_node(n->node);
++		if (dst->buffer == buf->buffer || dst->transform != buf->transform
++				|| dst->buffer->width != buf->buffer->width || dst->buffer->height != buf->buffer->height)
++			return;
++		wlr_scene_buffer_set_buffer(dst, buf->buffer);
++	}
++}
++
++/* Closing mid-reconstruction keeps those exact fragments. Detach both
++ * client references before the surface is destroyed. */
++static bool
++windowfx_interrupt(Client *c)
++{
++	CloseAnim *a = c->open_tree ? c->open_tree->node.data : NULL;
++	uint64_t now;
++	if (!a || !animateclose || closeduration <= 0 || !a->mon || a->mon->asleep)
++		return false;
++	now = lilith_monotonic_ms();
++	a->interrupted = MAX(0.001, MIN(1.0, (double)(now - a->start_ms) / (1000 * a->dur)));
++	if (a->first_frame.notify) {
++		wl_list_remove(&a->first_frame.link);
++		a->first_frame.notify = NULL;
++	}
++	windowfx_anchor(a, c);
++	a->open = c->opening = 0;
++	a->client = NULL;
++	c->open_tree = NULL;
++	a->dur = closeduration * (0.5 + a->interrupted * 0.5);
++	a->start_ms = now;
++	return true;
++}

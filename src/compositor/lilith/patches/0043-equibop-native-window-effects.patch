@@ -1,0 +1,364 @@
+Equibop show and hide reuse the window open and close effects
+
+Super+D plays the Cyberpsychosis open and close snapshots on the real client trees
+instead of the old edge cuts. Visibility transitions only: the client is never unmapped.
+
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2898,6 +2898,7 @@
+ 	int x0, y0;
+ 	int zused;
+ 	int buffers;
++	int special; /* Equibop show/hide: output space, ends in special_fx_closed */
+ 	int inks, spare;
+ 	uint32_t seed;
+ 	double world_x, world_y, interrupted;
+@@ -3229,8 +3230,6 @@
+ 	uint64_t now;
+ 	int busy = 0;
+ 
+-	if (glitch.tree)
+-		glitch_step(m);
+ 	if (wl_list_empty(&closeanims))
+ 		return;
+ 
+@@ -3244,18 +3243,22 @@
+ 		if (a->buffers) {
+ 			Client *oc = a->client;
+ 			if (t >= 1.0 || !animations || (oc && (oc->mon != m || oc->isfullscreen))) {
++				bool sp = a->special;
+ 				wlr_scene_node_destroy(&a->tree->node);
+ 				if (oc)
+ 					openanim_reveal(oc);
+ 				else
+ 					queue_pointer_refresh();
++				if (sp && !oc)
++					special_fx_closed();
+ 				continue;
+ 			}
+ 			if (oc) {
+ 				a->x = oc->scene->node.x;
+ 				a->y = oc->scene->node.y;
+ 			}
+-			closeanim_zoom_sync(a, m);
++			if (!a->special)
++				closeanim_zoom_sync(a, m);
+ 			windowfx_apply(a, t);
+ 			busy = 1;
+ 			continue;
+@@ -3368,17 +3371,21 @@
+ closeanim_flush(Monitor *m)
+ {
+ 	CloseAnim *a, *tmp;
++	bool special_closed = false;
+ 
+ 	wl_list_for_each_safe(a, tmp, &closeanims, link) {
+ 		if (!m || a->mon == m) {
+ 			Client *oc = a->open ? a->client : NULL;
+ 			if (!m && !oc && a->buffers)
+ 				queue_pointer_refresh();
++			special_closed |= a->special && !a->open;
+ 			wlr_scene_node_destroy(&a->tree->node);
+ 			if (oc)
+ 				openanim_reveal(oc);
+ 		}
+ 	}
++	if (special_closed)
++		special_fx_closed();
+ }
+ 
+ static void
+@@ -3386,7 +3393,7 @@
+ {
+ 	if (c->scene && c->mon) {
+ 		wlr_scene_node_set_enabled(&c->scene->node,
+-				VISIBLEON(c, c->mon) && c != waiting_geo_client);
++				(c->special || VISIBLEON(c, c->mon)) && c != waiting_geo_client);
+ 		queue_pointer_refresh();
+ 	}
+ }
+@@ -3469,6 +3476,102 @@
+ 	openanim_reveal(c);
+ }
+ 
++/* Equibop show/hide: the window open and close effects, reused as visibility
++ * transitions. Only the scene snapshot is animated; the client keeps running,
++ * hidden for the duration. Special windows live in output space, so the canvas
++ * zoom and camera never apply (zr stays 1 and closeanim_zoom_sync is skipped). */
++static int
++specialfx_state(void)
++{
++	CloseAnim *a;
++	int st = 0;
++	wl_list_for_each(a, &closeanims, link)
++		if (a->special)
++			st = a->open ? (st ? st : 1) : 2;
++	return st;
++}
++
++static bool
++specialfx_spawn(Client *c, bool open)
++{
++	Monitor *m = c->mon;
++	CloseAnim *a;
++
++	if (open ? (!animateopen || openduration <= 0.0) : (!animateclose || closeduration <= 0.0))
++		return false;
++	if (!m || m->asleep || !m->wlr_output->enabled || c->opening || client_is_unmanaged(c)
++			|| !client_surface(c)->mapped || !c->scene || !c->scene->node.parent
++			|| !c->scene->node.enabled)
++		return false;
++	if (!(a = calloc(1, sizeof(*a))))
++		return false;
++	a->mon = m;
++	a->x = c->scene->node.x;
++	a->y = c->scene->node.y;
++	a->w = MAX(1, c->geom.width);
++	a->h = MAX(1, c->geom.height);
++	a->special = 1;
++	a->open = open;
++	a->client = open ? c : NULL;
++	a->dur = open ? openduration : closeduration;
++	a->bezier = open ? openbezier : closebezier;
++	a->k0 = openscale;
++	a->a0 = openalpha;
++	a->endalpha = closealpha;
++	closeanim_zoom_init(a, m);
++	a->z0 = 1.0;
++	if (!windowfx_build(a, c) || a->n == 0) {
++		if (a->n > 0)
++			wlr_scene_node_destroy(a->nodes[0].node);
++		free(a->nodes);
++		free(a);
++		return false;
++	}
++	a->tree = wlr_scene_tree_from_node(a->nodes[0].node);
++	wlr_scene_node_place_above(&a->tree->node, &c->scene->node);
++	a->destroy.notify = closeanim_destroy_notify;
++	wl_signal_add(&a->tree->node.events.destroy, &a->destroy);
++	a->start_ms = lilith_monotonic_ms();
++	wl_list_insert(&closeanims, &a->link);
++	if (open) {
++		c->opening = 1;
++		c->open_tree = a->tree;
++	}
++	wlr_scene_node_set_enabled(&c->scene->node, 0);
++	wlr_output_schedule_frame(m->wlr_output);
++	return true;
++}
++
++/* A hide pressed while the window is still opening turns that very
++ * snapshot into the close effect, as for an ordinary window. */
++static bool
++specialfx_interrupt(void)
++{
++	CloseAnim *a;
++	bool any = false;
++	wl_list_for_each(a, &closeanims, link)
++		if (a->special && a->open && a->client)
++			any |= windowfx_interrupt(a->client);
++	if (!any)
++		specialfx_abort();
++	return any;
++}
++
++/* Drop every Equibop snapshot and give the real windows back. */
++static void
++specialfx_abort(void)
++{
++	CloseAnim *a, *tmp;
++	Client *c;
++	wl_list_for_each_safe(a, tmp, &closeanims, link) {
++		if (!a->special)
++			continue;
++		wlr_scene_node_destroy(&a->tree->node);
++	}
++	wl_list_for_each(c, &special.windows, link)
++		wlr_scene_node_set_enabled(&c->scene->node, true);
++}
++
+ void
+ tagopen_start(Monitor *m)
+ {
+--- a/src/special.h
++++ b/src/special.h
+@@ -208,88 +208,40 @@
+ 			|| wlr_seat_keyboard_has_grab(seat);
+ }
+ 
+-/* Sibling of the interactive layers: these thin palette cuts never take
+- * input, even on the first frame. Only the real client supplies pixels. */
+-static struct {
+-	struct wlr_scene_tree *tree;
+-	struct wlr_scene_rect *cut[6];
+-	uint64_t start;
+-	bool closing;
+-} glitch;
++/* Show and hide play the ordinary window open and close effects on the real
++ * client trees (specialfx_* in lilith.c). They are visibility transitions:
++ * nothing is unmapped, and the client stays hidden only while a snapshot plays. */
++static int specialfx_state(void);
++static bool specialfx_spawn(Client *c, bool open);
++static void specialfx_abort(void);
++static bool specialfx_interrupt(void);
+ 
+-static void
+-glitch_stop(void)
++static void special_display(bool show);
++
++static bool
++specialfx_play(bool open)
+ {
+-	if (glitch.tree) {
+-		wlr_scene_node_destroy(&glitch.tree->node);
+-		memset(&glitch, 0, sizeof(glitch));
+-	}
++	Client *c;
++	bool any = false;
++	wl_list_for_each(c, &special.windows, link)
++		any |= specialfx_spawn(c, open);
++	return any;
+ }
+ 
+-static void special_display(bool show);
+-
++/* The last closing snapshot is gone: finish the hide it was covering. */
+ static void
+-glitch_step(Monitor *m)
++special_fx_closed(void)
+ {
+-	Client *c = special_top();
+-	struct wlr_box b;
+-	uint64_t elapsed;
+-	int i, phase;
+-	double t;
+-	bool closing = glitch.closing;
+-
+-	if (!c || c->mon != m)
++	Client *c;
++	if (!special.shown || special.wanted || specialfx_state())
+ 		return;
+-	elapsed = lilith_monotonic_ms() - glitch.start;
+-	t = (double)elapsed / (closing ? 116 : 174);
+-	if (!animations || t >= 1) {
+-		glitch_stop();
+-		if (closing) {
+-			if (special_busy())
+-				special.pending = true;
+-			else
+-				special_display(false);
+-		}
++	if (special_busy()) {
++		wl_list_for_each(c, &special.windows, link)
++			wlr_scene_node_set_enabled(&c->scene->node, true);
++		special.pending = true;
+ 		return;
+ 	}
+-	b = c->geom;
+-	phase = (int)(elapsed / 31);
+-	for (i = 0; i < 6; ++i) {
+-		float color[4];
+-		int row = i / 2, jitter = (phase * 7 + row * 3) % 11;
+-		int w = MIN(b.width, 8 + (int)((22 + jitter * 5) * (closing ? t : 1 - t)));
+-		int x = row == 1 ? b.width - w : 0;
+-		int y = row == 0 ? 3 : row == 1 ? b.height / 3 : b.height - 9;
+-		palette_set(color, palette[i % 2 ? PalUrgent : PalAccent]);
+-		color[3] *= (float)((closing ? t : 1 - t) * (i % 2 ? 0.38 : 0.72));
+-		wlr_scene_rect_set_color(glitch.cut[i], color);
+-		wlr_scene_rect_set_size(glitch.cut[i], w, i % 2 ? 1 : 2);
+-		wlr_scene_node_set_position(&glitch.cut[i]->node, b.x + x + (i % 2 ? jitter - 5 : 0),
+-				b.y + y + (i % 2) * 4);
+-	}
+-	wlr_output_schedule_frame(m->wlr_output);
+-}
+-
+-static bool
+-glitch_start(bool closing)
+-{
+-	int i;
+-	glitch_stop();
+-	if (!animations || !specialglitch || !special_top()->mon || special_top()->mon->asleep)
+-		return false;
+-	if (!(glitch.tree = wlr_scene_tree_create(&scene->tree)))
+-		return false;
+-	wlr_scene_node_place_above(&glitch.tree->node, &layers[LyrSpecial]->node);
+-	for (i = 0; i < 6; ++i) {
+-		if (!(glitch.cut[i] = wlr_scene_rect_create(glitch.tree, 1, 1, focused_outer_border_color))) {
+-			glitch_stop();
+-			return false;
+-		}
+-	}
+-	glitch.start = lilith_monotonic_ms();
+-	glitch.closing = closing;
+-	glitch_step(special_top()->mon);
+-	return true;
++	special_display(false);
+ }
+ 
+ static void
+@@ -307,7 +259,9 @@
+ 		special.x = cursor->x;
+ 		special.y = cursor->y;
+ 	}
+-	glitch_stop();
++	specialfx_abort();
++	wl_list_for_each(c, &special.windows, link)
++		wlr_scene_node_set_enabled(&c->scene->node, true);
+ 	special.wanted = special.shown = show;
+ #ifdef XWAYLAND
+ 	special_cross(top, show ? focustop(selmon) : NULL);
+@@ -330,7 +284,7 @@
+ 		motionnotify(0, NULL, 0, 0, 0, 0);
+ 	checkidleinhibitor(NULL);
+ 	if (show)
+-		glitch_start(false);
++		specialfx_play(true);
+ 	ipc_notify();
+ }
+ 
+@@ -397,11 +351,13 @@
+ 		special_recall();
+ 	if (special.shown) {
+ 		if (special.wanted) {
+-			if (glitch.closing)
+-				glitch_start(false);
++			if (specialfx_state() == 2) {
++				specialfx_abort();
++				specialfx_play(true);
++			}
+ 			return;
+ 		}
+-		if (glitch_start(true))
++		if (specialfx_state() == 2 || specialfx_interrupt() || specialfx_play(false))
+ 			return;
+ 	}
+ 	special_display(special.wanted);
+@@ -508,7 +464,7 @@
+ 			|| special_busy() || !(m = top->mon))
+ 		return;
+ 	tag = getcurrenttag(m);
+-	glitch_stop();
++	specialfx_abort();
+ 	special.pending = special.shown = special.wanted = false;
+ 	special.glide.client = NULL;
+ 	wlr_scene_node_set_enabled(&layers[LyrSpecial]->node, false);
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -414,7 +414,7 @@
+ 			selection.outline != NULL, wl_list_length(&region_launches));
+ 	if (special.root)
+ 		ipc_buf_printf(b, "special shown=%d pending=%d effect=%d glide=%d\n",
+-				special.shown, special.pending, glitch.tree != NULL, special.glide.client != NULL);
++				special.shown, special.pending, specialfx_state() != 0, special.glide.client != NULL);
+ 	ipc_buf_printf(b, "cursor_mode=%u locked=%d waiting_geo=%s pending_geo=%d spawnregion=%d "
+ 			"resize_skips=%lu\n", cursor_mode, locked,
+ 			waiting_geo_client ? client_get_appid(waiting_geo_client) : "-",
+@@ -659,8 +659,6 @@
+ 			reply = "err on|off|toggle\n";
+ 		if (!animations)
+ 			closeanim_flush(NULL);
+-		if (!animations && glitch.tree)
+-			glitch_step(special_top()->mon);
+ #else
+ 		reply = "err unsupported\n";
+ #endif

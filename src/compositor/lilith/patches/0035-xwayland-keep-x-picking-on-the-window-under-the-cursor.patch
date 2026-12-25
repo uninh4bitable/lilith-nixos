@@ -1,0 +1,118 @@
+Subject: [PATCH] xwayland: keep X picking on the window under the cursor
+
+Rootless Xwayland picks the X window at the focused window's X origin plus
+the surface-local point, clamped to the X screen, in X stacking order. X
+origins stay where they were configured while the canvas pans, zooms and
+pushes windows, and wlroots restacks X windows by scene position, so a window
+drawn elsewhere took the clicks and points past the screen edge were clamped.
+
+When a managed X window gets the pointer by crossing or refresh, keep its
+root point on the X screen, move the X windows that overlap it in X to their
+canvas offset from it (off the X screen under fullscreen), and raise it.
+Motion only fits the window when the point leaves the screen. Refresh the
+pointer after Lilith configures an X window. No change to keyboard focus.
+
+diff --git a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -3792,6 +3792,79 @@ outputmgrtest(struct wl_listener *listener, void *data)
+ 	outputmgrapplyortest(config, 1);
+ }
+ 
++#ifdef XWAYLAND
++/* Rootless Xwayland adds the surface-local position to the window's X origin, clamps that
++ * root point to the X screen and hands the event to the X window found there by X stacking.
++ * Lilith leaves X origins where they were last configured (D21) and wlroots stacks X windows by
++ * scene position, so a window drawn elsewhere could own that point: Steam's clicks went to
++ * RustCord. Before a managed X window takes the pointer, keep its root point on the X screen,
++ * give each X window overlapping it in X its canvas offset from it, and raise it. A fullscreen
++ * window spans its output, so the windows it overlaps leave the X screen instead. Xwayland
++ * re-picks under the sprite whenever windows move or restack. On entry this window moves only
++ * as far as the clamp puts the point, correct whichever socket Xwayland reads first. */
++static void
++x11pointer(Client *c, double sx, double sy, int crossing, int refresh)
++{
++	struct wlr_xwayland_surface *xs = c->surface.xwayland, *ws;
++	struct wlr_box root, box, wbox;
++	int lx = (int)sx, ly = (int)sy, px, py, x, y, dx, dy, moved = 0;
++	Client *w;
++
++	/* Xwayland's screen spans from 0 to the far edge of the outputs. */
++	wlr_output_layout_get_box(output_layout, NULL, &root);
++	if (wlr_box_empty(&root))
++		return;
++	root.width += root.x;
++	root.height += root.y;
++	px = xs->x + lx;
++	py = xs->y + ly;
++	if (!c->isfullscreen && lx >= 0 && ly >= 0 && lx < xs->width && ly < xs->height
++			&& !seat->pointer_state.button_count
++			&& (px < 0 || py < 0 || px >= root.width || py >= root.height)) {
++		x = MAX(0, MIN(px, root.width - 1)) - lx;
++		y = MAX(0, MIN(py, root.height - 1)) - ly;
++		/* Later motion is physical and corrects the point, so fit the whole window
++		 * once rather than move it at every step. */
++		if (!crossing && !refresh) {
++			x = xs->width <= root.width ? MAX(0, MIN(xs->x, root.width - xs->width))
++					: MAX(root.width - xs->width, MIN(root.width / 2 - lx, 0));
++			y = xs->height <= root.height ? MAX(0, MIN(xs->y, root.height - xs->height))
++					: MAX(root.height - xs->height, MIN(root.height / 2 - ly, 0));
++		}
++		wlr_xwayland_surface_configure(xs, x, y, xs->width, xs->height);
++		moved = 1;
++	}
++	if (!crossing && !refresh && !moved)
++		return;
++
++	box = (struct wlr_box){xs->x, xs->y, xs->width, xs->height};
++	dx = xs->x - (c->geom.x + (int)c->bw);
++	dy = xs->y - (c->geom.y + (int)c->bw);
++	wl_list_for_each(w, &clients, link) {
++		if (w == c || !client_is_x11(w) || client_is_unmanaged(w) || w->isfullscreen
++				|| !client_surface(w) || !client_surface(w)->mapped || !w->scene->node.enabled)
++			continue;
++		ws = w->surface.xwayland;
++		wbox = (struct wlr_box){ws->x, ws->y, ws->width, ws->height};
++		if (!wlr_box_intersection(&wbox, &box, &wbox))
++			continue;
++		if (c->isfullscreen) {
++			x = root.width;
++			y = ws->y;
++		} else {
++			x = MAX(INT16_MIN, MIN(w->geom.x + (int)w->bw + dx, INT16_MAX - ws->width));
++			y = MAX(INT16_MIN, MIN(w->geom.y + (int)w->bw + dy, INT16_MAX - ws->height));
++		}
++		if (x != ws->x || y != ws->y)
++			wlr_xwayland_surface_configure(ws, x, y, ws->width, ws->height);
++	}
++	/* wlroots orders only the X windows inside one scene update. It returns at once
++	 * when this window is already on top. */
++	if (!c->isfullscreen && !wl_list_empty(&xs->stack_link))
++		wlr_xwayland_surface_restack(xs, NULL, XCB_STACK_MODE_ABOVE);
++}
++#endif
++
+ void
+ pointerfocus(Client *c, struct wlr_surface *surface, double sx, double sy,
+ 		uint32_t time)
+@@ -3806,6 +3879,10 @@ pointerfocus(Client *c, struct wlr_surface *surface, double sx, double sy,
+ 		wlr_seat_pointer_notify_clear_focus(seat);
+ 		return;
+ 	}
++#ifdef XWAYLAND
++	if (c && client_is_x11(c) && !client_is_unmanaged(c) && surface == client_surface(c))
++		x11pointer(c, sx, sy, surface != seat->pointer_state.focused_surface, !time);
++#endif
+ 
+ 	if (!time) {
+ 		clock_gettime(CLOCK_MONOTONIC, &now);
+@@ -4179,6 +4256,9 @@ resize(Client *c, struct wlr_box geo, int interact)
+ 
+ 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
+ 			c->geom.height - 2 * c->bw);
++	/* This moved the X origin to the layout position: let x11pointer check it. */
++	if (client_is_x11(c))
++		queue_pointer_refresh();
+ 	client_get_clip(c, &clip);
+ 	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
+ 	if (c->isfullscreen)

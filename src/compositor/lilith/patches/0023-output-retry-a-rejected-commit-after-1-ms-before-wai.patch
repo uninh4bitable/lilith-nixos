@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Sat, 12 Dec 2026 20:31:25 -0400
+Subject: [PATCH 23/25] output: retry a rejected commit after 1 ms before
+ waiting a refresh
+
+i915 refuses commits with EBUSY while it finishes the previous one (hundreds a minute in a
+normal session). The condition clears within a millisecond, so a quick retry keeps the
+frame instead of dropping it or delaying it by a whole refresh.
+---
+ src/lilith.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/lilith.c b/src/lilith.c
+index b9fe7fa..9af5a7d 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -234,6 +234,7 @@ struct Monitor {
+ 	struct wl_listener frame;
+ 	struct wl_event_source *frame_retry;
+ 	bool retrying, retry_gamma, direct_scanout;
++	int retries; /* retries spent on the frame being submitted */
+ 	int tear_backoff; /* frames to wait before probing async flips again */
+ 	bool async_hint, tearing;
+ 	unsigned long commit_failures;
+@@ -3702,14 +3703,18 @@ rendermon(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	if (!wlr_output_commit_state(output, &pending)) {
+-		int delay = output->refresh > 0 ? (999999 + output->refresh) / output->refresh : 17;
++		/* i915 often refuses a commit with EBUSY while it finishes the previous one; that
++		 * clears within about a millisecond, so try again almost at once, then at the next
++		 * refresh, then give up until new damage: never a tight idle loop. */
++		int delay = m->retries == 0 ? 1
++				: output->refresh > 0 ? (999999 + output->refresh) / output->refresh : 17;
+ 
+ 		m->commit_failures++;
+ 		m->retry_gamma = pending.committed & WLR_OUTPUT_STATE_GAMMA_LUT;
+-		/* No flip event follows a rejected commit. Retry once at the next
+-		 * refresh with fresh scene state, never in a tight idle loop. */
+-		if (!m->retrying && (m->frame_retry = wl_event_loop_add_timer(event_loop, retryframe, m))) {
++		/* No flip event follows a rejected commit: retry with fresh scene state. */
++		if (m->retries < 2 && (m->frame_retry = wl_event_loop_add_timer(event_loop, retryframe, m))) {
+ 			if (wl_event_source_timer_update(m->frame_retry, delay) == 0) {
++				m->retries++;
+ 				wlr_output_state_finish(&pending);
+ 				return;
+ 			}
+@@ -3728,6 +3733,7 @@ rendermon(struct wl_listener *listener, void *data)
+ 
+ skip:
+ 	m->retrying = false;
++	m->retries = 0;
+ 	clock_gettime(CLOCK_MONOTONIC, &now);
+ 	wlr_scene_output_send_frame_done(m->scene_output, &now);
+ 	wlr_output_state_finish(&pending);
+-- 
+2.56.1
+

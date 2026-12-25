@@ -1,0 +1,122 @@
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -112,6 +112,11 @@
+ } Arg;
+ 
+ typedef struct {
++	const char *id;
++	Arg command;
++} RaiseCommand;
++
++typedef struct {
+ 	unsigned int click;
+ 	unsigned int mod;
+ 	unsigned int button;
+@@ -562,6 +567,8 @@
+ static void canvas_inertia_step(Monitor *m);
+ static void spawnregion(const Arg *arg);
+ static void spawnapp(const Arg *arg);
++static void raiseapp(const Arg *arg);
++static Client *ipc_find(const char *key, int by_title);
+ static void region_start(const Arg *arg);
+ static void spawnregion_update_rect(void);
+ static void spawnregion_finish(void);
+@@ -2698,7 +2705,7 @@
+ 				special_display(false);
+ 			}
+ 			k->func(&k->arg);
+-			return k->func == spawnapp ? 2 : 1;
++			return (k->func == spawnapp || k->func == raiseapp) ? 2 : 1;
+ 		}
+ 	}
+ 	return 0;
+--- a/src/region.h
++++ b/src/region.h
+@@ -5,6 +5,7 @@
+ 	struct wlr_scene_tree *outline;
+ 	struct wlr_box world;
+ 	const Arg *command; /* static key table */
++	const char *raise_id;
+ 	KeyboardGroup *keyboard;
+ 	bool ready, right, discard_release;
+ } selection;
+@@ -95,6 +96,36 @@
+ 	return child;
+ }
+ 
++static struct wlr_box region_box(Client *c, RegionLaunch *l);
++
++/* A focus-or-start binding can already have a mapped window. Consume
++ * the gesture here, without launching a process or panning the camera. */
++static bool
++region_raise(const char *id)
++{
++	Client *c = ipc_find(id, 0);
++	RegionLaunch place = { .mon = selection.mon, .world = selection.world };
++	CanvasOffset *o;
++	if (!c)
++		return false;
++	region_drop_outline();
++	/* Keep the ordinary focus path for a window we must not move. */
++	if (!c->mon || c->isfullscreen || c->isfakefullscreen || c->special
++			|| client_is_unmanaged(c) || client_get_parent(c))
++		return false;
++	openanim_abort(c);
++	if (c->mon != place.mon)
++		setmon(c, place.mon, 0);
++	o = &place.mon->canvas[getcurrenttag(place.mon)];
++	c->home_cx = o->cx;
++	c->home_cy = o->cy;
++	c->inertia = 0;
++	resize(c, region_box(c, &place), 1);
++	focusclient(c, 1);
++	queue_pointer_refresh();
++	return true;
++}
++
+ static void
+ region_dispatch(void)
+ {
+@@ -104,6 +135,8 @@
+ 		return;
+ 	selection.command = NULL;
+ 	selection.keyboard = NULL;
++	if (selection.ready && selection.raise_id && region_raise(selection.raise_id))
++		return;
+ 	if (!selection.ready) {
+ 		spawn(arg);
+ 		return;
+@@ -129,7 +162,7 @@
+ /* A binding opts in by using this action instead of spawn. The Arg,
+  * including SHCMD or argv, remains the single source of the command. */
+ static void
+-spawnapp(const Arg *arg)
++region_arm(const Arg *arg, const char *raise_id)
+ {
+ 	if (special.shown || active_constraint || seat->drag || exclusive_focus
+ 			|| (!selection.right && cursor_mode != CurNormal)) {
+@@ -139,10 +172,24 @@
+ 	if (selection.command && !selection.right)
+ 		region_dispatch();
+ 	selection.command = arg;
++	selection.raise_id = raise_id;
+ 	if (selection.ready)
+ 		region_dispatch();
+ }
+ 
++static void
++spawnapp(const Arg *arg)
++{
++	region_arm(arg, NULL);
++}
++
++static void
++raiseapp(const Arg *arg)
++{
++	const RaiseCommand *app = arg->v;
++	region_arm(&app->command, app->id);
++}
++
+ static RegionLaunch *
+ region_match(Client *c)
+ {

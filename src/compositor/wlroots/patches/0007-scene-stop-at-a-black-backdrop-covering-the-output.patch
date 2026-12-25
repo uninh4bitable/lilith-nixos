@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Tue, 22 Dec 2026 03:07:00 -0400
+Subject: [PATCH] scene: stop at a black backdrop covering the output
+
+In the existing black rectangle omission path, visibility calculation
+has removed its full bounds from every lower leaf. When these include
+the logical output, no lower entry can pass the visible intersection
+test. Keep walking at fractional scale and for partial coverage.
+---
+diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1892,7 +1892,11 @@
+ 		float *black = (float[4]){ 0.f, 0.f, 0.f, 1.f };
+ 
+ 		if (memcmp(rect->color, black, sizeof(float) * 4) == 0) {
+-			return false;
++			// No lower node can be visible inside this opaque rectangle.
++			const struct wlr_box *box = &data->box;
++			return !data->fractional_scale && lx <= box->x && ly <= box->y &&
++				(int64_t)lx + rect->width >= (int64_t)box->x + box->width &&
++				(int64_t)ly + rect->height >= (int64_t)box->y + box->height;
+ 		}
+ 	}
+ 

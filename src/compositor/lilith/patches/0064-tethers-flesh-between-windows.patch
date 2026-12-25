@@ -1,0 +1,2035 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Thu, 24 Dec 2026 15:00:00 -0400
+Subject: [PATCH] tether: a limb of flesh between two windows
+
+Super+A lets it out of one window and into another. It hangs while it is loose, and pulls when it is drawn:
+glide_tug() and glide_haul() change speeds in the one solver there is (inertia.h). Super+Shift+A hauls the
+other window here and back, Super+Ctrl+A takes the view to it. A window that wants something says so through
+it, and what hangs together goes into the black hole together (abyss_kin).
+
+Which windows are bound is in native/spatial, how the limb moves in native/limb. src/tether.h does the rest,
+printed with the letters and inks of window_ascii.h. At rest it asks for no frame. docs/TETHERS.md.
+---
+diff --color -ruN a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -20,7 +20,7 @@
+ # native/lilith-parts, built and copied here with the headers of its parts by scripts/lilith/build.sh.
+ lilith: lilith.o util.o liblilith_parts.a
+ 	$(CC) lilith.o util.o liblilith_parts.a $(LILITHCFLAGS) -Wl,--gc-sections $(LDFLAGS) $(LDLIBS) -o $@
+-lilith.o: lilith.c window_ascii.h window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h nexus.h wormhole.h abyss.h spatial.h black_hole.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
++lilith.o: lilith.c window_ascii.h window_glitch.h region.h special.h inertia.h client.h wallpaper.h realwall.h real_wall.h chronos.h nexus.h wormhole.h abyss.h tether.h spatial.h black_hole.h limb.h bar.h ipc.h palette.h stb_image.h config.h config.mk \
+ 	config/config_appearance.h config/config_animation.h config/config_bar.h \
+ 	config/config_abyss.h config/config_input.h config/config_keys.h cursor-shape-v1-protocol.h \
+ 	pointer-constraints-unstable-v1-protocol.h wlr-layer-shell-unstable-v1-protocol.h \
+diff --color -ruN a/src/abyss.h b/src/abyss.h
+--- a/src/abyss.h
++++ b/src/abyss.h
+@@ -72,7 +72,8 @@
+ 	box[3] = MAX(1, round(MAX(1, round(c->geom.height * z)) * s));
+ }
+ 
+-/* What belongs together goes together: a group (nexus.h), and a window with its dialogs. */
++/* What belongs together goes together: a group (nexus.h), what hangs on each other (tether.h), and a
++ * window with its dialogs. */
+ static Client *
+ abyss_parent(Client *c)
+ {
+@@ -89,7 +90,7 @@
+ {
+ 	Client *p = abyss_parent(a), *q = abyss_parent(b);
+ 
+-	return p == q || (p->group && p->group == q->group);
++	return p == q || (p->group && p->group == q->group) || tether_tied(p, q);
+ }
+ 
+ static bool
+diff --color -ruN a/src/chronos.h b/src/chronos.h
+--- a/src/chronos.h
++++ b/src/chronos.h
+@@ -215,6 +215,7 @@
+ 
+ 	for (i = 0; i < plan->places_len; i++)
+ 		chronos_place(&plan->places[i]);
++	tether_loosen();
+ 	for (i = 0; i < plan->views_len; i++) {
+ 		const SpView *v = &plan->views[i];
+ 		Monitor *m = chronos_output(v->output);
+diff --color -ruN a/src/inertia.h b/src/inertia.h
+--- a/src/inertia.h
++++ b/src/inertia.h
+@@ -337,6 +337,73 @@
+ 	return a->p + (a->v < 0 ? -1 : 1) * tau * fmax(fabs(a->v) - cutoff, 0);
+ }
+ 
++/* A tether (tether.h) is drawn: there is `stretch` more between its two ends
++ * than it has, along the unit vector (nx, ny) from a to b. It draws them
++ * together, the faster the farther, and each by its share: what is heavy
++ * hardly moves, and comes later. It is a muscle, not a spring: what comes too
++ * fast it slows down, so that nothing is flung against the other window. NULL
++ * is an end that nothing moves, such as the held window. Only speeds change
++ * here, and only along the tether. Below the slack, nothing. A pull is never
++ * so weak that friction would swallow it: else it would be tried again in
++ * every frame, for nothing. */
++#define GLIDE_TUG_SLACK 8.0
++#define GLIDE_TUG_TIME 0.085   /* seconds in which it wants to be slack again; what is heavy gets more */
++#define GLIDE_TUG_LEAST 70.0
++#define GLIDE_TUG_MOST 3400.0
++#define GLIDE_TUG_MASS 240000.0  /* of a window that follows within GLIDE_TUG_LAG */
++#define GLIDE_TUG_LAG 0.035
++
++static bool
++glide_tug(Glide *a, Glide *b, double nx, double ny, double stretch, double dt)
++{
++	double wa = a && a->mass > 0 ? 1 / a->mass : 0, wb = b && b->mass > 0 ? 1 / b->mass : 0;
++	double apart, want, next, impulse, lag;
++
++	if (stretch <= GLIDE_TUG_SLACK || wa + wb == 0)
++		return false;
++	apart = (b ? b->axis[0].v * nx + b->axis[1].v * ny : 0) - (a ? a->axis[0].v * nx + a->axis[1].v * ny : 0);
++	lag = GLIDE_TUG_LAG * sqrt(1 / ((wa + wb) * GLIDE_TUG_MASS));
++	want = -fmin(GLIDE_TUG_LEAST + (stretch - GLIDE_TUG_SLACK) / fmax(GLIDE_TUG_TIME, 3 * lag), GLIDE_TUG_MOST);
++	next = fmin(apart + (want - apart) * (1 - exp(-dt / lag)), -GLIDE_TUG_LEAST);
++	impulse = (apart - next) / (wa + wb);
++	if (a) {
++		a->axis[0].v += nx * impulse * wa;
++		a->axis[1].v += ny * impulse * wa;
++	}
++	if (b) {
++		b->axis[0].v -= nx * impulse * wb;
++		b->axis[1].v -= ny * impulse * wb;
++	}
++	return true;
++}
++
++/* A tether hauls g to a place, `age` seconds after it began to: it takes up
++ * the slack, draws hard, and lets it down gently. True when it is there. From
++ * farther than GLIDE_HAUL_FAR it comes as fast as it must to be here soon: at
++ * such a speed it must not hit anything, which is for the caller to see to. */
++#define GLIDE_HAUL_TIME 0.085
++#define GLIDE_HAUL_LONG 0.11
++#define GLIDE_HAUL_MOST 5200.0
++#define GLIDE_HAUL_FAR 1200.0
++
++static bool
++glide_haul(Glide *g, const double to[2], double age, double dt)
++{
++	double dx = to[0] - g->axis[0].p, dy = to[1] - g->axis[1].p, far = hypot(dx, dy);
++	double grip = fmin(1, 0.12 + age / 0.24), speed, k = 1 - exp(-dt / 0.035);
++
++	if (far < 2.5) {
++		g->axis[0].p = to[0];
++		g->axis[1].p = to[1];
++		g->axis[0].v = g->axis[1].v = 0;
++		return true;
++	}
++	speed = fmin(far / GLIDE_HAUL_TIME, fmax(GLIDE_HAUL_MOST, far / GLIDE_HAUL_LONG)) * grip * grip * (3 - 2 * grip);
++	g->axis[0].v += (dx / far * speed - g->axis[0].v) * k;
++	g->axis[1].v += (dy / far * speed - g->axis[1].v) * k;
++	return false;
++}
++
+ /* Windows still leaving may overlap others leaving the same way: a quick run
+  * of spawns sends each out before the last has gone. An overlapping pair
+  * never touches in a sweep, so both could come to rest in the same place.
+diff --color -ruN a/src/ipc.h b/src/ipc.h
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -28,6 +28,10 @@
+  *                                 if there are none
+  *   abyss bring ID|APP_ID         gives back one
+  *   abyss orbit                   shows them all, to choose one; again to close
++ *   tether                        which windows hang on each other (JSON)
++ *   tether link ID ID | cut ID    a limb between two windows, and away with it
++ *   tether reach                  Super+A: out of the focused window, or into it
++ *   tether haul|follow [ID]       what hangs on it comes here, or back; the view goes there
+  *   spawn CMD                     /bin/sh -c CMD as a child of the compositor
+  *   reload-cursor                 refresh Birthday Parasite after a palette switch
+  *   reload-colors                 re-read the palette file and recolour the scene
+@@ -64,6 +68,9 @@
+ 
+ static void abyss_debug(IpcBuf *b);
+ static void abyss_json(IpcBuf *b);
++static int tether_count(Client *c);
++static void tether_debug(IpcBuf *b);
++static void tether_request(const char *line, const char **reply, size_t *len);
+ 
+ static int ipc_fd = -1;
+ static char ipc_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+@@ -163,9 +170,9 @@
+ 	ipc_buf_str(b, client_get_title(c));
+ 	ipc_buf_printf(b, ",\"output\":");
+ 	ipc_buf_str(b, c->mon ? c->mon->wlr_output->name : "");
+-	ipc_buf_printf(b, ",\"group\":%" PRIu32 ",\"folded\":%s,\"abyss\":%d,\"tags\":%" PRIu32 ",\"focused\":%s,\"urgent\":%s,\"fullscreen\":%s"
++	ipc_buf_printf(b, ",\"group\":%" PRIu32 ",\"folded\":%s,\"abyss\":%d,\"tethers\":%d,\"tags\":%" PRIu32 ",\"focused\":%s,\"urgent\":%s,\"fullscreen\":%s"
+ 			",\"fullscreen_presented\":%s,\"x11\":%s,\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
+-			c->group, c->folded ? "true" : "false", c->abyss,
++			c->group, c->folded ? "true" : "false", c->abyss, tether_count(c),
+ 			c->tags, c == focused ? "true" : "false", c->isurgent ? "true" : "false",
+ 			c->isfullscreen ? "true" : "false",
+ 			c->isfullscreen && c->scene && c->scene->node.enabled ? "true" : "false",
+@@ -494,6 +501,7 @@
+ 					m->rw->steps, m->rw->paints, m->rw->frames,
+ 					m->rw->ticks, m->rw->shared);
+ 	abyss_debug(b);
++	tether_debug(b);
+ 	wl_list_for_each(c, &clients, link) {
+ 		int n[3] = {0, 0, 0};
+ 		int minw, minh;
+@@ -624,6 +632,11 @@
+ 			return ipc_write(cl, "err busy\n", 9);
+ 		wormhole_request(arg, &reply, &len);
+ 		return ipc_write(cl, reply, len);
++	} else if (!strcmp(line, "tether")) {
++		size_t len;
++
++		tether_request(arg, &reply, &len);
++		return ipc_write(cl, reply, len);
+ 	} else if (!strcmp(line, "abyss")) {
+ 		if (*arg) {
+ 			reply = abyss_request(arg);
+diff --color -ruN a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -91,6 +91,7 @@
+ #include "inertia.h"
+ #include "spatial.h"
+ #include "black_hole.h"
++#include "limb.h"
+ 
+ #define MAX(A, B)               ((A) > (B) ? (A) : (B))
+ #define MIN(A, B)               ((A) < (B) ? (A) : (B))
+@@ -329,6 +330,7 @@
+ 	double wp_k, wp_ox, wp_oy;
+ 	struct RwView *rw; /* realwall.h */
+ 	struct Abyss *abyss; /* abyss.h: the hole that is out */
++	struct TetherView *tether; /* tether.h; NULL while there is none on it */
+ 	struct wlr_scene_buffer *bar_scene;
+ 	struct wlr_box bar_area;
+ 	int showbar;
+@@ -597,6 +599,20 @@
+ static void abyss_send(const Arg *arg);
+ static void abyss_urgent(Client *c);
+ static bool nexus_visiting(void);
++enum { TetherReach, TetherHaul, TetherFollow }; /* tether_key */
++static bool tether_click(uint32_t button);
++static void tether_cleanup(void);
++static bool tether_escape(void);
++static void tether_forget(Client *c);
++static void tether_frame(Monitor *m);
++static void tether_key(const Arg *arg);
++static void tether_loosen(void);
++static void tether_output_gone(Monitor *m);
++static void tether_point(Client *c);
++static bool tether_tied(Client *a, Client *b);
++static void tether_tug(Monitor *m, Glide *g, size_t n, double dt);
++static void tether_urgent(Client *c);
++static void tether_whole(Monitor *m, Glide *g, size_t n);
+ static void camera_focus(Monitor *m);
+ static void zoom(const Arg *arg);
+ static void zoomreset(const Arg *arg);
+@@ -628,6 +644,7 @@
+ static void inertia_sample(int x, int y);
+ static void inertia_release(Client *c);
+ static void inertia_step(Monitor *m);
++static void inertia_wake(Monitor *m);
+ /* What maps the pointer onto the canvas. A camera move during a drag carries the held
+  * window across the canvas without the hand moving: that is not a push. */
+ typedef struct { int tag, cx, cy; double x0, y0, scale; } InertiaView;
+@@ -1191,6 +1208,12 @@
+ 		abyss_click(abyss_orbiting(), event->button);
+ 		return;
+ 	}
++	/* A limb is looking for a window (tether.h), and a click shows it one. */
++	if (!locked && event->state == WL_POINTER_BUTTON_STATE_PRESSED && tether_click(event->button)) {
++		if (nshielded < LENGTH(shielded))
++			shielded[nshielded++] = event->button;
++		return;
++	}
+ 	/* During a visit a left click stays there and any other goes back. No client sees it. */
+ 	if (nexus_visiting() && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+ 		if (nshielded < LENGTH(shielded))
+@@ -1415,6 +1438,7 @@
+ 	cursor_finish();
+ 	wlr_xcursor_manager_destroy(cursor_mgr);
+ 	abyss_flush(NULL);
++	tether_cleanup();
+ 	realwall_cleanup();
+ 	wallpaper_cleanup();
+ 	windowfx_cleanup();
+@@ -1449,6 +1473,7 @@
+ 
+ 	region_clear(m);
+ 	nexus_output_gone(m);
++	tether_output_gone(m);
+ 	closeanim_flush(m);
+ 	wl_list_remove(&m->destroy.link);
+ 	wl_list_remove(&m->frame.link);
+@@ -2919,7 +2944,7 @@
+ 	int taken = abyss_key(mods, sym);
+ 	if (taken)
+ 		return taken;
+-	if (sym == XKB_KEY_Escape && region_cancel())
++	if (sym == XKB_KEY_Escape && (region_cancel() || tether_escape()))
+ 		return 2;
+ 	for (k = keys; k < END(keys); k++) {
+ 		if (CLEANMASK(mods) == CLEANMASK(k->mod)
+@@ -2934,7 +2959,7 @@
+ 				nexus_visit_end(false);
+ 			k->func(&k->arg);
+ 			return (k->func == spawnapp || k->func == raiseapp || k->func == abyss_send
+-					|| k->func == abyss_call || k->func == abyss_orbit) ? 2 : 1;
++					|| k->func == abyss_call || k->func == abyss_orbit || k->func == tether_key) ? 2 : 1;
+ 		}
+ 	}
+ 	return 0;
+@@ -3230,6 +3255,7 @@
+ #include "nexus.h"
+ #include "wormhole.h"
+ #include "abyss.h"
++#include "tether.h"
+ 
+ static int
+ closeanim_copy(CloseAnim *a, struct wlr_scene_node *src,
+@@ -4311,6 +4337,7 @@
+ 	if (!surface && !seat->drag && !spawnregion_active)
+ 		cursor_named("default");
+ 
++	tether_point(c);
+ 	pointerfocus(c, surface, sx, sy, time);
+ 	cursor_drag();
+ }
+@@ -4856,6 +4883,7 @@
+ 	zoom_frame(m);
+ 	abyss_frame(m);
+ 	realwall_frame(m);
++	tether_frame(m);
+ 	wlr_scene_release(scene);
+ 
+ 	/* A flip completion is also a frame event. Don't submit the same frame
+@@ -5972,6 +6000,7 @@
+ 	if (c == special.root)
+ 		special.root = NULL;
+ 	abyss_forget(c);
++	tether_forget(c);
+ 	if (!windowfx_interrupt(c)) {
+ 		openanim_abort(c);
+ 		closeanim_start(c);
+@@ -6134,6 +6163,7 @@
+ 
+ 	c->isurgent = 1;
+ 	abyss_urgent(c);
++	tether_urgent(c);
+ 	printstatus();
+ 
+ 	if (client_surface(c)->mapped)
+@@ -6653,8 +6683,10 @@
+ 		return;
+ 
+ 	c->isurgent = xcb_icccm_wm_hints_get_urgency(c->surface.xwayland->hints);
+-	if (c->isurgent)
++	if (c->isurgent) {
+ 		abyss_urgent(c);
++		tether_urgent(c);
++	}
+ 	printstatus();
+ 
+ 	if (c->isurgent && surface && surface->mapped)
+@@ -7307,7 +7339,9 @@
+ 	 * pans translate geom for all clients equally; only the fraction persists. */
+ 	if (!inertia_gather(m, &n, 0))
+ 		return;
++	tether_tug(m, m->glides.data, n, (double)(now - m->inertia_ms) / 1000.0);
+ 	glide_step(m->glides.data, n, (double)(now - m->inertia_ms) / 1000.0, inertiatau, inertiaminspeed);
++	tether_whole(m, m->glides.data, n);
+ 	if (inertia_publish(m, n)) {
+ 		m->inertia_ms = now;
+ 		wlr_output_schedule_frame(m->wlr_output);
+@@ -7364,7 +7398,9 @@
+ 	bool moved = false;
+ 	Glide *b;
+ 
+-	if (c->spawn != 1 || c == waiting_geo_client)
++	bool hauled = c->spawn == 3; /* tether.h: it did not come by itself, and is a gesture already */
++
++	if ((c->spawn != 1 && !hauled) || c == waiting_geo_client)
+ 		return;
+ 	c->spawn = 2;
+ 	if (!animateinertia || !inertiaevict || !m || !inertia_candidate(c, m) || inertia_ghost(c))
+@@ -7398,7 +7434,8 @@
+ 	}
+ 	if (!moved)
+ 		return;
+-	chronos_open();
++	if (!hauled)
++		chronos_open();
+ 	if (inertia_publish(m, n))
+ 		inertia_wake(m);
+ }
+diff --color -ruN a/src/tether.h b/src/tether.h
+--- a/src/tether.h
++++ b/src/tether.h
+@@ -0,0 +1,1662 @@
++/* Tethers: a limb of flesh between two windows (docs/TETHERS.md). It hangs while it is loose and pulls
++ * when it is drawn, it can haul the other window in, and the view can follow it there.
++ *
++ * Which windows hang on each other lives in native/spatial, beside the groups. How the limb moves and
++ * what shape it has is native/limb. What it does to the windows is a change of their speeds in the one
++ * solver there is (glide_tug and glide_haul in inertia.h). And it is printed with the letters and the
++ * inks of the guts (window_ascii.h), at one pixel a character.
++ *
++ * It lies below all windows, so it never covers what somebody reads; only its fingers lie on the two
++ * that it holds. At rest it asks for no frame. Its skin creeps on in frames that others asked for. */
++#define TETHER_CREEP 41000000u  /* ns: 24 times a second at most, as the bar */
++#define TETHER_IDLE 30.0        /* seconds after which it stops groping */
++#define TETHER_FRESH 1.1        /* seconds that a new one lies over everything, to be seen arriving */
++#define TETHER_NEAR 60.0        /* canvas units from which the pointer stirs it */
++
++typedef struct {
++	struct wl_list link;
++	uint32_t id;                /* in the library. 0: it reaches, or it has let go */
++	uint32_t own;
++	uint64_t ends[2];           /* its windows, 0 for one that it does not have */
++	Monitor *m;                 /* where it is drawn */
++	Limb *limb;                 /* NULL while its windows are not to be seen */
++	struct wlr_scene_buffer *body, *grip[2];
++	bool raised, sinks, awake;
++	double age, limit;
++	double at[2][4];            /* the last boxes of its windows, on the canvas */
++	double speed[2][2];         /* of a group that it pulls, which has none of its own */
++	double vain;                /* seconds that it has pulled something that does not come */
++	double still[4];            /* where its ends were then */
++	struct {
++		int guest, way;         /* 1 it comes, 2 it is here, 3 it goes back; 0 none of that */
++		double to[2], home[2], limit, age, stuck, was[2];
++		bool over, landed;
++	} haul;
++} Tether;
++
++/* What an output shows of them. */
++typedef struct TetherView {
++	GLuint cells;
++	int size[2];
++	LbVertex *strip;
++	size_t corners, room;
++	bool stale;                 /* the strip is newer than the cells */
++	uint64_t last, crept;
++	double creep, hand[2], camera[2];
++	double seen[4];             /* zoom, shift and scale that it was made for */
++	bool pointed;
++	pixman_region32_t reach;    /* what it covers, in pixels of the buffer */
++} TetherView;
++
++static struct {
++	struct wl_list list;
++	Tether *reach;              /* the one that is looking for a window */
++	uint32_t born;
++	Ascii tissue;               /* only its inks */
++	GLuint flesh, printer, letters, corners;
++	GLint flesh_size, flesh_seconds, flesh_pass, print_origin, print_right, print_down, print_dot, print_part;
++	uint32_t worn[8];           /* what the inks were mixed from */
++	bool dyed, day;             /* day: what it lies on is not black */
++	unsigned long frames, steps, crept;
++} tether = { .list = {&tether.list, &tether.list} };
++
++/* A character of the flesh to a pixel: its light, as skin() of the bar has it (window_ascii.h). */
++static const char tether_vertex[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"layout(location=0) in vec4 place;layout(location=1) in vec4 where;layout(location=2) in float pull;\n"
++"layout(location=3) in uvec4 what;uniform vec2 size;\n"
++"out float along,side,over,wide,strain;out vec2 way;flat out ivec4 tag;\n"
++"void main(){along=where.x;side=where.y;over=where.z;wide=where.w;strain=pull;way=place.zw;tag=ivec4(what);\n"
++" gl_Position=vec4(place.xy/size*2.-1.,0.,1.);}\n";
++
++static const char tether_flesh[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform float seconds;uniform int pass;in float along,side,over,wide,strain;in vec2 way;flat in ivec4 tag;out vec4 result;\n"
++"const int SETS[108]=int[108](0,0,0,0,0,0,0,0,0, 46,58,46,58,46,58,46,58,46, 45,126,94,45,126,94,45,126,94, 33,34,39,44,33,34,39,44,33,\n"
++" 40,41,60,62,123,125,40,41,60, 43,105,114,118,120,43,105,114,118, 61,63,89,102,74,76,99,49,61, 97,107,110,111,116,117,119,115,122,\n"
++" 67,84,86,37,88,104,112,113,121, 51,80,83,85,50,54,57,65,98, 53,56,71,72,78,81,87,90,53, 35,64,66,48,77,68,82,35,64);\n"
++"uint hash(uint a,uint b){uint h=a*0x9E3779B1u^b*0x85EBCA77u;h^=h>>15;h*=0x2C1B3C6Du;return h^h>>13;}\n"
++"float chance(uint a,uint b){return float(hash(a,b)&1023u)/1023.;}\n"
++"void main(){\n"
++" float r=max(wide,1.),up=over/r,own=float(tag.x)*1.7+float(tag.w)*.9,layer=tag.z==1?1.:.5;uint id=uint(tag.x*16+tag.w);\n"
++" if(over!=0.&&length(vec2(side,up))>1.+.10*sin(atan(up,side)*5.+own))discard;\n"
++" vec2 nor=vec2(-way.y,way.x),face=nor*side+way*up;\n"
++/* What is nearer to the light throws a shadow on what is behind it. On black that is a dark letter. By day
++ * it has to darken what it falls on, whatever that is, and is laid before all flesh (pass 1, then 2). */
++" if(pass==1){float to=dot(nor*sign(side),vec2(.48,.88)),off=(abs(side)-1.)*r/9.;\n"
++"  if(tag.w>0||over!=0.||to<0.)discard;result=vec4(254./255.,.66*smoothstep(0.,.55,to)*(1.-clamp(off,0.,1.)*.75),0.,layer);return;}\n"
++" if(pass==2&&side*side>1.)discard;\n"
++" if(side*side>1.){if(tag.w>0||over!=0.||dot(nor*sign(side),vec2(.48,.88))<.15)discard;result=vec4(1.,float(tag.y*12)/255.,1.,layer);return;}\n"
++" float coarse=smoothstep(6.,22.,r),slack=1.-strain,run=along-seconds*(tag.w>0?0.:3.4);\n"
++/* It lies in folds while it is loose, and is drawn smooth. */
++" float bulge=fract(run/(r*1.35+9.))*2.-1.,lean=bulge*bulge*bulge*mix(.5,.95,coarse)*(.25+.75*slack);\n"
++/* Boils, and sores that ran out. */
++" float nest=floor(run/(r*2.6)),in_=(fract(run/(r*2.6))-.5)*r*2.6;uint egg=hash(uint(int(nest)&4095),id+11u);\n"
++" vec2 boil=vec2(in_,(side-(float(egg&255u)/255.*1.1-.55))*r)/(r*(.30+.22*float(egg>>8&255u)/255.));\n"
++" float swells=tag.w==0&&(egg>>16&7u)<4u?max(0.,1.-dot(boil,boil)):0.;bool sore=(egg>>19&3u)==0u;\n"
++" vec2 tilt=swells>0.?(way*boil.x+nor*boil.y)*(sore?-.55:.75)*(1.-.4*swells):vec2(0.);\n"
++" float flat_=sqrt(max(0.,1.-dot(face,face)));vec3 q=normalize(vec3(face+way*lean+tilt,flat_)+vec3(0.,0.,1e-3));\n"
++" float lit=max(0.,dot(q,vec3(-.38,-.70,.60))),wet=max(0.,dot(q,vec3(-.22,-.44,.87)));\n"
++" float light=mix(.13,.10,coarse)+.62*lit+mix(.26*pow(wet,8.),.62*pow(wet,26.),coarse);\n"
++" light+=.05*exp(-pow((fract(seconds*.9-along*.0016)-.2)/.1,2.));\n"
++/* Drawn out, it is all sinew: cords along it, with the light on them and the dark between. */
++" float cord=.5+.5*sin(side*11.+.8*sin(along*.018+own)+1.4*sin(along*.007));\n"
++" light=mix(light,light*(.42+.85*cord),strain*.9);\n"
++" float vein=.55*sin(run*.043+own),slow=sin(run*.019+own*2.3);\n"
++" float near=min(abs(side-vein),abs(side-vein-.8*max(slow,0.))),patch_=slow+(vein+.4)*side;int kind=tag.y;\n"
++" if(near<.16*coarse&&strain<.6){kind=3;light*=.92;}else if(patch_>1.02){kind=kind==0?1:kind==1?0:1;light*=1.08;}\n"
++" if(strain>.45&&cord>.62)kind=1;\n"
++" if(swells>0.){if(sore){kind=swells>.35?3:1;light*=mix(1.15,.34,swells);}else{kind=swells>.18?2:0;light+=.16*swells+.30*pow(swells,6.);}}\n"
++/* By day its outline is its own dark, not that of the ground. */
++" if(pass==2)light*=1.-.45*smoothstep(.70,1.,dot(face,face));\n"
++/* A finger ends in a claw, and presses where it lies. */
++" if(tag.w>0){light*=.94;if(along<r*1.5&&along<9.){kind=1;light=.62+.5*lit;}}\n"
++/* What rots is alive: maggots. */
++" float brood=run*.055+seconds*.22,cot=floor(brood),at_=fract(brood);uint grub=hash(uint(int(cot)&1023),id+5u);\n"
++" float crawls=float(grub&255u)/255.*1.3-.65+.16*sin(at_*9.+seconds*7.+float(grub&15u));\n"
++" if(tag.w==0&&r>8.&&(grub>>8&15u)<3u&&at_>.2&&at_<.72&&abs(side-crawls)*r<5.){kind=1;light=.80+.25*sin(at_*22.+seconds*8.);}\n"
++" uint place=hash(id*64u+(uint(int(floor(run/7.)))&63u),uint(side*3.4+4.));\n"
++" int shade=int(clamp((light+(float(place>>16&255u)/255.-.5)*.05)*12.,0.,11.)),glyph=SETS[shade*9+int(place&63u)%9]-33;\n"
++" result=vec4(float(glyph<0?255:glyph)/255.,float(kind*12+shade)/255.,pass==2||tag.w>0||dot(face,face)<.86?1.:0.,layer);\n"
++"}\n";
++
++/* And the characters themselves, as the bar prints them. part: 0 the body, 1 the fingers, 2 all. */
++static const char tether_print[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D cells,letters,dye;uniform vec2 origin,right,down;uniform int dot_,part;out vec4 result;\n"
++"void main(){\n"
++" vec2 q=gl_FragCoord.xy-origin;ivec2 p=ivec2(floor(vec2(dot(q,right),dot(q,down)))),cell=ivec2(6,9)*dot_,c=p/cell;\n"
++" vec4 m=texelFetch(cells,c,0);if(m.a<.25||(part==0&&m.a>.75)||(part==1&&m.a<.75))discard;\n"
++" ivec2 d=(p-c*cell)/dot_;int g=int(m.r*255.+.5),i=int(m.g*255.+.5);\n"
++" if(g==254){result=vec4(0.,0.,0.,m.g);return;}\n"
++" float on=g>93?0.:texelFetch(letters,ivec2(d.x,g*9+d.y),0).r;\n"
++" if(on<.5&&m.b<.5)discard;\n"
++" result=vec4(texelFetch(dye,ivec2(i,on>.5?0:1),0).rgb,1.);\n"
++"}\n";
++
++static uint64_t
++tether_now(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++}
++
++/* --- the GPU --- */
++
++static bool
++tether_tools(void)
++{
++	static const char *const corner[] = {tether_vertex}, *const quad[] = {asc_quad};
++	uint8_t dots[ASC_LETTERS * ASC_PRINT_H][ASC_PRINT_W];
++	int i, k;
++
++	if (tether.printer)
++		return true;
++	tether.flesh = asc_link(corner, 1, tether_flesh);
++	tether.printer = asc_link(quad, 1, tether_print);
++	if (!tether.flesh || !tether.printer) {
++		glDeleteProgram(tether.flesh);
++		glDeleteProgram(tether.printer);
++		tether.flesh = tether.printer = 0;
++		return false;
++	}
++	tether.flesh_size = glGetUniformLocation(tether.flesh, "size");
++	tether.flesh_seconds = glGetUniformLocation(tether.flesh, "seconds");
++	tether.flesh_pass = glGetUniformLocation(tether.flesh, "pass");
++	tether.print_origin = glGetUniformLocation(tether.printer, "origin");
++	tether.print_right = glGetUniformLocation(tether.printer, "right");
++	tether.print_down = glGetUniformLocation(tether.printer, "down");
++	tether.print_dot = glGetUniformLocation(tether.printer, "dot_");
++	tether.print_part = glGetUniformLocation(tether.printer, "part");
++	glUseProgram(tether.printer);
++	glUniform1i(glGetUniformLocation(tether.printer, "cells"), 0);
++	glUniform1i(glGetUniformLocation(tether.printer, "letters"), 1);
++	glUniform1i(glGetUniformLocation(tether.printer, "dye"), 2);
++	glUseProgram(0);
++	for (i = 0; i < ASC_LETTERS * ASC_PRINT_H; i++)
++		for (k = 0; k < ASC_PRINT_W; k++)
++			dots[i][k] = asc_print[i / ASC_PRINT_H][i % ASC_PRINT_H] >> (ASC_PRINT_W - 1 - k) & 1 ? 255 : 0;
++	tether.letters = asc_texture(GL_NEAREST);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, ASC_PRINT_W, ASC_LETTERS * ASC_PRINT_H, 0, GL_RED, GL_UNSIGNED_BYTE, dots);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++	tether.tissue.dye = asc_texture(GL_NEAREST);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glGenBuffers(1, &tether.corners);
++	tether.dyed = false;
++	return true;
++}
++
++/* The last one is gone, and with it all that it needed. */
++static void
++tether_tools_drop(void)
++{
++	EGLContext was;
++	EGLDisplay display;
++
++	if (!tether.printer || !windowfx_enter(&was, &display))
++		return;
++	glDeleteProgram(tether.flesh);
++	glDeleteProgram(tether.printer);
++	glDeleteTextures(1, &tether.letters);
++	glDeleteTextures(1, &tether.tissue.dye);
++	glDeleteBuffers(1, &tether.corners);
++	tether.flesh = tether.printer = tether.letters = tether.tissue.dye = tether.corners = 0;
++	windowfx_leave(was, display);
++	if (windowfx_sweeper) {
++		windowfx_sweeps = 2;
++		wl_event_source_timer_update(windowfx_sweeper, WINDOWFX_SWEEP);
++	}
++}
++
++/* Whether the inks are still those of the palette. */
++static bool
++tether_worn(void)
++{
++	const uint32_t now[] = {palette[PalBackground], palette[PalForeground], palette[PalAccent], palette[PalMuted],
++		palette[PalWall], realwall.on, realwall.inverted, 1};
++
++	if (!memcmp(now, tether.worn, sizeof(now)))
++		return true;
++	memcpy(tether.worn, now, sizeof(now));
++	tether.dyed = false;
++	return false;
++}
++
++/* From one colour to another. */
++static float
++tether_mix(float a, float b, double t)
++{
++	return (float)(a + (b - a) * fmin(1, fmax(0, t)));
++}
++
++/* The guts take the light from the wall, and on a bright one their shades are turned around with it. That is
++ * right for a print, but no body has its light below. On such a ground this is raw meat by day: nearly black
++ * where it turns away, its own colour in the light, wet at the top, and a third of it is the state that the
++ * theme has it in. It is never so bright that it does not stand out. */
++static void
++tether_dye(void)
++{
++	static const float meat[ASC_KINDS][3] = {{0.84f, 0.11f, 0.10f}, {0.92f, 0.44f, 0.35f}, {0.66f, 0.50f, 0.20f}, {0.44f, 0.10f, 0.28f}};
++	static const float wet[ASC_KINDS][3] = {{1, 0.80f, 0.74f}, {1, 0.93f, 0.86f}, {0.98f, 0.96f, 0.66f}, {0.93f, 0.68f, 0.78f}};
++	static const float share[ASC_KINDS] = {0.34f, 0.18f, 0.12f, 0.20f};
++	uint8_t dye[2][ASC_KINDS * ASC_SHADES][4];
++	float ground[4], blood[4], c[4], most, hue;
++	RwInk ink;
++	int kind, shade, i;
++
++	windowfx_dye(&tether.tissue);
++	palette_set(ground, palette[PalBackground]);
++	if ((tether.day = realwall.on ? realwall.inverted : asc_shine(ground) > 0.18f) && realwall.on) {
++		ink = rw_ink(palette[PalForeground], palette[PalAccent], palette[PalMuted], palette[PalBackground], palette[PalWall], true);
++		palette_set(ground, ink.ground << 8 | 0xff);
++	}
++	if (!tether.day || asc_shine(ground) <= 0.18f)
++		return;
++	ink = rw_ink(palette[PalForeground], palette[PalAccent], palette[PalMuted], palette[PalBackground], 0, false);
++	palette_set(blood, ink.blood << 8 | 0xff);
++	/* A theme without a colour leaves the meat as red as it is. */
++	most = fmaxf(0.01f, fmaxf(blood[0], fmaxf(blood[1], blood[2])));
++	hue = 1 - fminf(blood[0], fminf(blood[1], blood[2])) / most;
++	for (kind = 0; kind < ASC_KINDS; kind++) {
++		double far;
++
++		for (i = 0; i < 3; i++)
++			c[i] = tether_mix(meat[kind][i], blood[i], share[kind] * hue);
++		far = pow(fmin(1, (kind == 1 ? 0.58 : 0.44) * asc_shine(ground) / fmax(asc_shine(c), 0.001)), 1 / 2.2);
++		for (shade = 0; shade < ASC_SHADES; shade++) {
++			const double v = (double)shade / (ASC_SHADES - 1), lit = pow(fmin(1, v / 0.62), 1.25), high = (v - 0.62) / 0.38;
++
++			for (i = 0; i < 4; i++) {
++				const int k = i < 3 ? i : 0;
++				const float body = (float)(c[k] * far), dark = body * 0.10f;
++				/* Below the letters it is darker, so that they are what one sees. */
++				const float under = tether_mix(tether_mix(dark, body * 0.60f, lit), body, high * 0.75);
++				const float over = tether_mix(tether_mix(dark * 2.4f, body * 1.12f, lit), wet[kind][k], high * 0.92 + 0.08 * lit);
++
++				dye[0][kind * ASC_SHADES + shade][i] = i < 3 ? asc_byte(over) : 255;
++				dye[1][kind * ASC_SHADES + shade][i] = i < 3 ? asc_byte(under) : 255;
++			}
++		}
++	}
++	glBindTexture(GL_TEXTURE_2D, tether.tissue.dye);
++	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ASC_KINDS * ASC_SHADES, 2, GL_RGBA, GL_UNSIGNED_BYTE, dye);
++	glBindTexture(GL_TEXTURE_2D, 0);
++}
++
++static int
++tether_dot(Monitor *m)
++{
++	return MAX(1, (int)lround(m->wlr_output->scale));
++}
++
++/* The strip, a character to a pixel. What is bound, and the viewport, are left as they were. */
++static void
++tether_lay(TetherView *v, Monitor *m)
++{
++	const GLsizei stride = sizeof(LbVertex);
++	const int dot = tether_dot(m);
++	GLint old, view[4];
++	GLuint into;
++	int w, h, i;
++
++	wlr_output_transformed_resolution(m->wlr_output, &w, &h);
++	w = w / (ASC_PRINT_W * dot) + 1;
++	h = h / (ASC_PRINT_H * dot) + 1;
++	if (v->size[0] != w || v->size[1] != h) {
++		glDeleteTextures(1, &v->cells);
++		v->cells = asc_texture(GL_NEAREST);
++		glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
++		glBindTexture(GL_TEXTURE_2D, 0);
++		v->size[0] = w;
++		v->size[1] = h;
++	}
++	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old);
++	glGetIntegerv(GL_VIEWPORT, view);
++	glGenFramebuffers(1, &into);
++	glBindFramebuffer(GL_FRAMEBUFFER, into);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, v->cells, 0);
++	glViewport(0, 0, w, h);
++	glDisable(GL_BLEND);
++	glDisable(GL_SCISSOR_TEST);
++	glClearColor(0, 0, 0, 0);
++	glClear(GL_COLOR_BUFFER_BIT);
++	glUseProgram(tether.flesh);
++	glUniform2f(tether.flesh_size, (float)(w * ASC_PRINT_W * dot), (float)(h * ASC_PRINT_H * dot));
++	glUniform1f(tether.flesh_seconds, (float)fmod(v->creep, 3600));
++	glBindBuffer(GL_ARRAY_BUFFER, tether.corners);
++	glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(v->corners * sizeof(LbVertex)), v->strip, GL_STREAM_DRAW);
++	for (i = 0; i < 4; i++)
++		glEnableVertexAttribArray((GLuint)i);
++	glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(LbVertex, at));
++	glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(LbVertex, along));
++	glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(LbVertex, strain));
++	glVertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, stride, (void *)offsetof(LbVertex, own));
++	for (i = tether.day ? 1 : 0; i <= (tether.day ? 2 : 0); i++) {
++		glUniform1i(tether.flesh_pass, i);
++		glDrawArrays(GL_TRIANGLE_STRIP, 0, (GLsizei)v->corners);
++	}
++	for (i = 0; i < 4; i++)
++		glDisableVertexAttribArray((GLuint)i);
++	glBindBuffer(GL_ARRAY_BUFFER, 0);
++	glUseProgram(0);
++	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)old);
++	glDeleteFramebuffers(1, &into);
++	glViewport(view[0], view[1], view[2], view[3]);
++	v->stale = false;
++}
++
++static void
++tether_paint(struct wlr_scene_buffer *node, struct wlr_scene_output *so, struct wlr_render_pass *pass,
++		const pixman_region32_t *clip)
++{
++	Tether *t = node->node.data;
++	TetherView *v = t->m ? t->m->tether : NULL;
++	const pixman_box32_t *box;
++	const GLuint texture[] = {v ? v->cells : 0, tether.letters, tether.tissue.dye};
++	BhPlace place;
++	int i, n;
++
++	if (!v || so != t->m->scene_output || !tether_tools())
++		return;
++	if (!tether.dyed) {
++		tether_dye();
++		tether.dyed = true;
++	}
++	if (v->stale)
++		tether_lay(v, t->m);
++	box = pixman_region32_rectangles(clip, &n);
++	if (!n || !v->cells)
++		return;
++	place = abyss_place(so->output);
++	glUseProgram(tether.printer);
++	glUniform2f(tether.print_origin, (float)place.origin[0], (float)place.origin[1]);
++	glUniform2f(tether.print_right, (float)place.right[0], (float)place.right[1]);
++	glUniform2f(tether.print_down, (float)place.down[0], (float)place.down[1]);
++	glUniform1i(tether.print_dot, tether_dot(t->m));
++	glUniform1i(tether.print_part, node != t->body ? 1 : t->raised ? 2 : 0);
++	for (i = 2; i >= 0; i--) {
++		glActiveTexture(GL_TEXTURE0 + (GLenum)i);
++		glBindTexture(GL_TEXTURE_2D, i ? texture[i] : v->cells);
++	}
++	/* Only its shadow lets anything through. */
++	glEnable(GL_BLEND);
++	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++	glEnable(GL_SCISSOR_TEST);
++	/* Only in the damage: what lies over it is drawn again nowhere else. */
++	for (i = 0; i < n; i++) {
++		glScissor(box[i].x1, box[i].y1, box[i].x2 - box[i].x1, box[i].y2 - box[i].y1);
++		glDrawArrays(GL_TRIANGLES, 0, 3);
++	}
++	glDisable(GL_SCISSOR_TEST);
++	glDisable(GL_BLEND);
++	for (i = 2; i >= 0; i--) {
++		glActiveTexture(GL_TEXTURE0 + (GLenum)i);
++		glBindTexture(GL_TEXTURE_2D, 0);
++	}
++	glUseProgram(0);
++}
++
++static void
++tether_prepare(struct wlr_scene_buffer *node, struct wlr_scene_output *so, struct wlr_buffer *target,
++		const pixman_region32_t *visible, const pixman_region32_t *shared, pixman_region32_t *damage)
++{
++	/* tether_weave() has said what changed. */
++}
++
++static const struct wlr_scene_painter tether_painter = {
++	.prepare = tether_prepare,
++	.paint = tether_paint,
++};
++
++/* Nobody can click on it: what is below gets that. */
++static bool
++tether_accepts(struct wlr_scene_buffer *node, double *sx, double *sy)
++{
++	return false;
++}
++
++/* --- where it is --- */
++
++static struct wlr_scene_buffer *
++tether_node(Tether *t)
++{
++	struct wlr_scene_buffer *node = wlr_scene_buffer_create(&scene->tree, NULL);
++
++	if (!node)
++		return NULL;
++	node->node.data = t;
++	node->point_accepts_input = tether_accepts;
++	/* Anything short of opaque: what is below goes on being drawn. */
++	wlr_scene_buffer_set_opacity(node, 0.999f);
++	wlr_scene_node_set_enabled(&node->node, false);
++	wlr_scene_buffer_set_painter(node, &tether_painter);
++	return node;
++}
++
++static void
++tether_nodes_drop(Tether *t)
++{
++	int e;
++
++	if (t->body)
++		wlr_scene_node_destroy(&t->body->node);
++	t->body = NULL;
++	for (e = 0; e < 2; e++) {
++		if (t->grip[e])
++			wlr_scene_node_destroy(&t->grip[e]->node);
++		t->grip[e] = NULL;
++	}
++}
++
++static void
++tether_drop(Tether *t)
++{
++	if (tether.reach == t)
++		tether.reach = NULL;
++	tether_nodes_drop(t);
++	lb_free(t->limb);
++	wl_list_remove(&t->link);
++	free(t);
++}
++
++static Tether *
++tether_make(void)
++{
++	Tether *t = ecalloc(1, sizeof(*t));
++
++	t->own = ++tether.born & 15;
++	wl_list_insert(tether.list.prev, &t->link);
++	return t;
++}
++
++/* The canvas box of a window, which no camera changes. */
++static bool
++tether_box(Client *c, double box[4])
++{
++	const struct wlr_box *b;
++	CanvasOffset *o;
++
++	if (!c || !c->mon)
++		return false;
++	b = canvas_box(c);
++	o = chronos_canvas(c);
++	box[0] = b->x - o->cx;
++	box[1] = b->y - o->cy;
++	box[2] = MAX(1, b->width);
++	box[3] = MAX(1, b->height);
++	return true;
++}
++
++/* How far inside of its edge the flesh of a window begins. What draws its own edge is ragged there. */
++static double
++tether_inset(Client *c)
++{
++	return c && !c->bw ? 24 : 7;
++}
++
++static bool
++tether_shows(Client *c)
++{
++	return c && c->mon && VISIBLEON(c, c->mon) && !c->isfullscreen && !c->arriving && !c->special
++			&& c != waiting_geo_client && client_surface(c)->mapped;
++}
++
++/* What lets it reach farther than when it was bound: whoever puts windows somewhere else wants them
++ * there. Nothing is pulled for that. */
++static double
++tether_slack(double far)
++{
++	return MAX(180, far * tetherslack + 60);
++}
++
++static double
++tether_far(Tether *t, Client *c[2], double ends[2][2])
++{
++	const double inset[2] = {tether_inset(c[0]), tether_inset(c[1])};
++	double at[2][4];
++
++	if (!tether_box(c[0], at[0]) || !tether_box(c[1], at[1]))
++		return 0;
++	memcpy(t->at, at, sizeof(at));
++	return lb_between(at, inset, ends);
++}
++
++static void
++tether_loosen(void)
++{
++	Tether *t;
++	double ends[2][2];
++
++	wl_list_for_each(t, &tether.list, link) {
++		Client *c[2] = {chronos_client(t->ends[0]), chronos_client(t->ends[1])};
++
++		if (!t->id || !c[0] || !c[1])
++			continue;
++		t->haul.way = 0;
++		t->limit = MAX(t->limit, tether_slack(tether_far(t, c, ends)));
++	}
++}
++
++/* It has lost the window at `end`, or both (2). What is left of it draws back, and is nobody's. */
++static void
++tether_shed(Tether *t, int end)
++{
++	t->id = 0;
++	t->haul.way = 0;
++	if (tether.reach == t)
++		tether.reach = NULL;
++	if (!t->limb || !t->m || !animations) {
++		tether_drop(t);
++		return;
++	}
++	if (end != 1)
++		lb_release(t->limb, 0);
++	if (end != 0)
++		lb_release(t->limb, 1);
++	if (end != 1)
++		t->ends[0] = 0;
++	if (end != 0)
++		t->ends[1] = 0;
++	t->awake = true;
++	wlr_output_schedule_frame(t->m->wlr_output);
++}
++
++/* Its windows are not to be seen any longer, but still hang on each other. The limb goes where they
++ * went if that is a black hole, and comes anew with them. */
++static void
++tether_hide(Tether *t)
++{
++	Client *a = chronos_client(t->ends[0]), *b = chronos_client(t->ends[1]);
++	Tether *left;
++
++	if (t->m && t->m->abyss && animations && a && b && a->abyss && b->abyss) {
++		left = tether_make();
++		left->m = t->m;
++		left->limb = t->limb;
++		left->own = t->own;
++		memcpy(left->at, t->at, sizeof(left->at));
++		left->sinks = true;
++		t->limb = NULL;
++		tether_shed(left, 2);
++	}
++	lb_free(t->limb);
++	t->limb = NULL;
++	tether_nodes_drop(t);
++}
++
++/* The compositor ends. */
++static void
++tether_cleanup(void)
++{
++	Tether *t, *tmp;
++
++	wl_list_for_each_safe(t, tmp, &tether.list, link)
++		tether_drop(t);
++	tether_tools_drop();
++}
++
++/* Bring what is here in line with what the library knows. */
++static void
++tether_sync(void)
++{
++	Tether *t, *tmp;
++	uint64_t ends[2];
++	uint32_t id;
++	size_t i;
++
++	if (!chronos.spatial)
++		return;
++	wl_list_for_each_safe(t, tmp, &tether.list, link) {
++		for (i = 0; t->id && (id = sp_tether(chronos.spatial, i, ends)) && id != t->id; i++)
++			;
++		if (t->id && !id)
++			tether_shed(t, 1);
++	}
++	for (i = 0; (id = sp_tether(chronos.spatial, i, ends)); i++) {
++		double at[2][2];
++		Client *c[2];
++
++		wl_list_for_each(t, &tether.list, link)
++			if (t->id == id)
++				break;
++		if (&t->link != &tether.list)
++			continue;
++		if (tether.reach && tether.reach->ends[0] == ends[0]) {
++			t = tether.reach;
++			tether.reach = NULL;
++		} else {
++			t = tether_make();
++		}
++		t->id = id;
++		t->age = 0;
++		t->awake = true;
++		memcpy(t->ends, ends, sizeof(ends));
++		c[0] = chronos_client(ends[0]);
++		c[1] = chronos_client(ends[1]);
++		t->limit = tether_slack(tether_far(t, c, at));
++		if (t->limb && c[1] && c[1]->mon)
++			lb_bind(t->limb, t->at[1]);
++		if (c[0] && c[0]->mon)
++			wlr_output_schedule_frame(c[0]->mon->wlr_output);
++	}
++	printstatus();
++}
++
++/* --- what it does to the windows (inertia.h) --- */
++
++static Glide *
++tether_glide(Glide *g, size_t n, Client *c)
++{
++	size_t i;
++
++	for (i = 0; i < n; i++)
++		if (g[i].client == c)
++			return &g[i];
++	return NULL;
++}
++
++/* A window that can be moved by what hangs on it: itself, or its whole group. */
++static bool
++tether_yields(Client *c)
++{
++#ifdef XWAYLAND
++	if (client_is_x11(c) && c->surface.xwayland->sticky)
++		return false;
++#endif
++	return c->isfloating && !nexus_held(c);
++}
++
++/* A group is one body: what one of its windows gets, all get. */
++static void
++tether_group(Glide *g, size_t n, Glide *one, const double speed[2])
++{
++	double mass = 0;
++	size_t i;
++
++	if (!one->client->group)
++		return;
++	for (i = 0; i < n; i++)
++		if (g[i].client->group == one->client->group)
++			mass += g[i].axis[0].size * g[i].axis[1].size;
++	for (i = 0; i < n; i++) {
++		if (g[i].client->group != one->client->group)
++			continue;
++		g[i].mass = mass;
++		g[i].axis[0].v = speed[0];
++		g[i].axis[1].v = speed[1];
++	}
++}
++
++/* Before a step of the solver: speeds change, nothing else. */
++static void
++tether_tug(Monitor *m, Glide *g, size_t n, double dt)
++{
++	Tether *t;
++	double ends[2][2], far;
++	int e;
++
++	wl_list_for_each(t, &tether.list, link) {
++		Client *c[2] = {chronos_client(t->ends[0]), chronos_client(t->ends[1])};
++		Glide *b[2];
++		CanvasOffset *o;
++		bool over;
++
++		if (!t->id || !tether_shows(c[0]) || !tether_shows(c[1]) || c[0]->mon != m || c[1]->mon != m)
++			continue;
++		b[0] = tether_glide(g, n, c[0]);
++		b[1] = tether_glide(g, n, c[1]);
++		if (t->haul.way & 1) {
++			Glide *guest = b[t->haul.guest], *host = b[!t->haul.guest];
++			double to[2];
++
++			if (!guest || !tether_yields(c[t->haul.guest])) {
++				t->haul.way = 0;
++				continue;
++			}
++			o = chronos_canvas(c[0]);
++			to[0] = t->haul.to[0] + o->cx;
++			to[1] = t->haul.to[1] + o->cy;
++			/* Who hauls stands its ground. */
++			if (host && t->haul.way == 1 && !host->held) {
++				host->mass = 0;
++				host->axis[0].v = host->axis[1].v = 0;
++			}
++			tether_group(g, n, guest, t->speed[t->haul.guest]);
++			t->haul.age += dt;
++			/* What cannot give way is climbed over. */
++			if (hypot(guest->axis[0].p - t->haul.was[0], guest->axis[1].p - t->haul.was[1]) > 40 * dt)
++				t->haul.stuck = 0;
++			else if ((t->haul.stuck += dt) > 0.14)
++				t->haul.over = true;
++			t->haul.was[0] = guest->axis[0].p;
++			t->haul.was[1] = guest->axis[1].p;
++			guest->driven = true;
++			over = t->haul.over || hypot(to[0] - guest->axis[0].p, to[1] - guest->axis[1].p) > GLIDE_HAUL_FAR;
++			guest->ghost |= over;
++			if (glide_haul(guest, to, t->haul.age, dt)) {
++				t->haul.landed = true;
++				t->haul.way = t->haul.way == 1 ? 2 : 0;
++			}
++			for (e = 0; e < 2; e++)
++				t->speed[t->haul.guest][e] = guest->axis[e].v;
++			if (c[t->haul.guest]->group) {
++				size_t i;
++
++				tether_group(g, n, guest, t->speed[t->haul.guest]);
++				for (i = 0; i < n; i++)
++					if (g[i].client->group == guest->client->group) {
++						g[i].driven = true;
++						g[i].ghost |= over;
++						if (!t->haul.landed)
++							continue;
++						/* The last bit of the way is a jump, and all of them make it. */
++						g[i].axis[0].p = g[i].client->geom.x + guest->axis[0].p - guest->client->geom.x;
++						g[i].axis[1].p = g[i].client->geom.y + guest->axis[1].p - guest->client->geom.y;
++					}
++			}
++			continue;
++		}
++		far = tether_far(t, c, ends);
++		for (e = 0; e < 2; e++) {
++			if (b[e] && !tether_yields(c[e]))
++				b[e] = NULL;
++			if (b[e])
++				tether_group(g, n, b[e], t->speed[e]);
++		}
++		if (!glide_tug(b[0], b[1], (ends[1][0] - ends[0][0]) / MAX(far, 1), (ends[1][1] - ends[0][1]) / MAX(far, 1),
++				far - t->limit, dt)) {
++			memset(t->speed, 0, sizeof(t->speed));
++			continue;
++		}
++		for (e = 0; e < 2; e++) {
++			if (!b[e] || !c[e]->group)
++				continue;
++			t->speed[e][0] = b[e]->axis[0].v;
++			t->speed[e][1] = b[e]->axis[1].v;
++			tether_group(g, n, b[e], t->speed[e]);
++		}
++	}
++}
++
++/* And after it: a group that ran into something stopped as a whole. */
++static void
++tether_whole(Monitor *m, Glide *g, size_t n)
++{
++	Tether *t;
++	size_t i;
++	int e, k;
++
++	wl_list_for_each(t, &tether.list, link) {
++		if (!t->id)
++			continue;
++		for (e = 0; e < 2; e++) {
++			Client *c = chronos_client(t->ends[e]);
++
++			if (!c || !c->group || c->mon != m || (!t->speed[e][0] && !t->speed[e][1]) || nexus_held(c))
++				continue;
++			for (k = 0; k < 2; k++) {
++				double least = INFINITY, v = 0;
++
++				for (i = 0; i < n; i++) {
++					double was = k ? g[i].client->geom.y : g[i].client->geom.x;
++					if (g[i].client->group == c->group && fabs(g[i].axis[k].p - was) < fabs(least)) {
++						least = g[i].axis[k].p - was;
++						v = g[i].axis[k].v;
++					}
++				}
++				for (i = 0; i < n; i++)
++					if (g[i].client->group == c->group) {
++						g[i].axis[k].p = (k ? g[i].client->geom.y : g[i].client->geom.x) + least;
++						g[i].axis[k].v = v;
++					}
++				t->speed[e][k] = v;
++			}
++		}
++	}
++}
++
++/* --- frames --- */
++
++static void
++tether_view_drop(Monitor *m)
++{
++	TetherView *v = m->tether;
++	EGLContext was;
++	EGLDisplay display;
++
++	if (!v)
++		return;
++	m->tether = NULL;
++	if (v->cells && windowfx_enter(&was, &display)) {
++		glDeleteTextures(1, &v->cells);
++		windowfx_leave(was, display);
++	}
++	pixman_region32_fini(&v->reach);
++	free(v->strip);
++	free(v);
++}
++
++/* An output goes. Its windows go to another one, and what hangs between them is made anew there. */
++static void
++tether_output_gone(Monitor *m)
++{
++	Tether *t, *tmp;
++
++	wl_list_for_each_safe(t, tmp, &tether.list, link) {
++		if (t->m != m)
++			continue;
++		if (!t->id) {
++			tether_drop(t);
++			continue;
++		}
++		tether_nodes_drop(t);
++		lb_free(t->limb);
++		t->limb = NULL;
++		t->m = NULL;
++	}
++	tether_view_drop(m);
++}
++
++/* Puts a node around these boxes, in steps, so that it does not change with every frame. */
++static void
++tether_cover(struct wlr_scene_buffer *node, Monitor *m, int32_t box[][4], int n, int step)
++{
++	struct wlr_box all, whole = {0, 0, m->m.width, m->m.height};
++	double s = m->wlr_output->scale;
++	int32_t r[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
++	int i;
++
++	for (i = 0; i < n; i++) {
++		if (box[i][0] > box[i][2])
++			continue;
++		r[0] = MIN(r[0], box[i][0]);
++		r[1] = MIN(r[1], box[i][1]);
++		r[2] = MAX(r[2], box[i][2]);
++		r[3] = MAX(r[3], box[i][3]);
++	}
++	if (r[0] > r[2]) {
++		wlr_scene_node_set_enabled(&node->node, false);
++		return;
++	}
++	all.x = (int)floor(r[0] / s / step) * step;
++	all.y = (int)floor(r[1] / s / step) * step;
++	all.width = (int)ceil(r[2] / s / step) * step - all.x;
++	all.height = (int)ceil(r[3] / s / step) * step - all.y;
++	if (!wlr_box_intersection(&all, &all, &whole)) {
++		wlr_scene_node_set_enabled(&node->node, false);
++		return;
++	}
++	wlr_scene_node_set_position(&node->node, m->m.x + all.x, m->m.y + all.y);
++	wlr_scene_buffer_set_dest_size(node, all.width, all.height);
++	wlr_scene_node_set_enabled(&node->node, true);
++}
++
++/* Whether its fingers still lie right over that window. Whoever raises one leaves them below. With more
++ * than one limb on it they lie on each other. */
++static bool
++tether_holds(Tether *t, int e)
++{
++	Client *c = chronos_client(t->ends[e]);
++	struct wl_list *l;
++
++	if (!c || !t->grip[e] || !t->grip[e]->node.enabled)
++		return true;
++	if (!c->scene->node.enabled || c->scene->node.parent != t->grip[e]->node.parent)
++		return false;
++	for (l = c->scene->node.link.next; l != &c->scene->node.parent->children; l = l->next) {
++		struct wlr_scene_node *node = wl_container_of(l, node, link);
++
++		if (node == &t->grip[e]->node)
++			return true;
++		if (node->type != WLR_SCENE_NODE_BUFFER
++				|| wlr_scene_buffer_from_node(node)->point_accepts_input != tether_accepts)
++			return false;
++	}
++	return false;
++}
++
++/* Its body below all windows, its fingers right over the two that it holds. While there is something
++ * to be seen happening it is over all of them. */
++static void
++tether_stack(Tether *t, int32_t box[LB_BOXES][4])
++{
++	int e;
++
++	if (!t->body && !(t->body = tether_node(t)))
++		return;
++	wlr_scene_node_place_above(&t->body->node, &layers[t->raised ? LyrFloat : LyrBottom]->node);
++	tether_cover(t->body, t->m, box, LB_BOXES, 32);
++	for (e = 0; e < 2; e++) {
++		Client *c = chronos_client(t->ends[e]);
++		struct wlr_scene_node *below = c ? &c->scene->node : NULL;
++
++		if (t->raised || !below || !below->enabled) {
++			if (t->grip[e])
++				wlr_scene_node_set_enabled(&t->grip[e]->node, false);
++			continue;
++		}
++		if (!t->grip[e] && !(t->grip[e] = tether_node(t)))
++			continue;
++		if (t->grip[e]->node.parent != below->parent)
++			wlr_scene_node_reparent(&t->grip[e]->node, below->parent);
++		wlr_scene_node_place_above(&t->grip[e]->node, below);
++		tether_cover(t->grip[e], t->m, box + LB_BOXES - 2 + e, 1, 8);
++	}
++}
++
++/* Everything of an output anew: the strip, the nodes, and what of the output that changes. */
++static void
++tether_weave(Monitor *m, TetherView *v)
++{
++	struct wlr_scene_output *so = m->scene_output;
++	struct wlr_output *output = so->output;
++	CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++	double s = output->scale, z = m->zoom_scale;
++	const LbView view = {z * s, {((o->cx + m->pan_off_x) * z + m->zoom_pan_x + m->tag_off_x - m->m.x) * s,
++		((o->cy + m->pan_off_y) * z + m->zoom_pan_y - m->m.y) * s}, tether_dot(m)};
++	pixman_region32_t now, both;
++	Tether *t;
++	size_t n = 0;
++	int w, h, i;
++
++	wl_list_for_each(t, &tether.list, link)
++		n += t->m == m && t->limb;
++	if (n > v->room) {
++		LbVertex *more = realloc(v->strip, n * (LB_VERTICES + 2) * sizeof(*more));
++		if (!more)
++			return;
++		v->strip = more;
++		v->room = n;
++	}
++	wlr_output_transformed_resolution(output, &w, &h);
++	pixman_region32_init(&now);
++	v->corners = 0;
++	/* All bodies first, so that no fingers disappear below another limb. */
++	wl_list_for_each(t, &tether.list, link) {
++		int32_t box[LB_BOXES][4];
++		LbVertex *to = v->strip + v->corners;
++		size_t got;
++
++		if (t->m != m || !t->limb)
++			continue;
++		if (v->corners) {
++			/* Two strips in one. */
++			to[0] = to[-1];
++			to += 2;
++		}
++		got = lb_mesh(t->limb, &view, t->own, to, box);
++		if (v->corners && got) {
++			to[-1] = to[0];
++			got += 2;
++		}
++		v->corners += got;
++		tether_stack(t, box);
++		for (i = 0; i < LB_BOXES; i++) {
++			struct wlr_box b = {box[i][0], box[i][1], box[i][2] - box[i][0], box[i][3] - box[i][1]};
++			/* To whole characters, for those are what changes. */
++			int cw = ASC_PRINT_W * tether_dot(m), ch = ASC_PRINT_H * tether_dot(m), x, y;
++
++			if (box[i][0] > box[i][2])
++				continue;
++			x = (int)floor((double)b.x / cw) * cw;
++			y = (int)floor((double)b.y / ch) * ch;
++			b.width = b.width + (b.x - x) + cw;
++			b.height = b.height + (b.y - y) + ch;
++			b.x = x;
++			b.y = y;
++			if (!wlr_box_intersection(&b, &b, &(struct wlr_box){0, 0, w, h}))
++				continue;
++			wlr_box_transform(&b, &b, wlr_output_transform_invert(output->transform), w, h);
++			pixman_region32_union_rect(&now, &now, b.x, b.y, (unsigned)b.width, (unsigned)b.height);
++		}
++	}
++	pixman_region32_init(&both);
++	pixman_region32_union(&both, &now, &v->reach);
++	if (pixman_region32_not_empty(&both)) {
++		wlr_damage_ring_add(&so->damage_ring, &both);
++		pixman_region32_union(&so->WLR_PRIVATE.pending_commit_damage,
++				&so->WLR_PRIVATE.pending_commit_damage, &both);
++	}
++	pixman_region32_copy(&v->reach, &now);
++	pixman_region32_fini(&both);
++	pixman_region32_fini(&now);
++	v->stale = true;
++	tether.frames++;
++}
++
++/* Whether any of it can be on the output: the windows, and what hangs down between them. */
++static bool
++tether_near(Tether *t, Monitor *m, const double view[4])
++{
++	double hang = t->id ? MIN(t->limit, 1600) * 0.5 + 80 : 400;
++	double l = MIN(t->at[0][0], t->at[1][0]) - 80, u = MIN(t->at[0][1], t->at[1][1]) - 80;
++	double r = MAX(t->at[0][0] + t->at[0][2], t->at[1][0] + t->at[1][2]) + 80;
++	double d = MAX(t->at[0][1] + t->at[0][3], t->at[1][1] + t->at[1][3]) + hang;
++
++	return !t->id || (r > view[0] && l < view[0] + view[2] && d > view[1] && u < view[1] + view[3]);
++}
++
++/* One frame of one of them. Returns whether it has to be drawn anew. */
++static bool
++tether_step(Tether *t, Monitor *m, TetherView *v, double seconds, const double camera[2], const double view[4])
++{
++	Client *c[2] = {chronos_client(t->ends[0]), chronos_client(t->ends[1])};
++	LbAround a = {.limit = t->limit, .calm = !animations};
++	double ends[2][2], far = 0, x = canvas_x(m, cursor->x), y = canvas_y(m, cursor->y);
++	CanvasOffset *o = &m->canvas[getcurrenttag(m)];
++	bool raised, was = t->raised, fresh = false;
++	int e;
++
++	x -= o->cx;
++	y -= o->cy;
++	t->age += seconds;
++	/* Whoever holds it gone from sight. */
++	if (t == tether.reach && (!tether_shows(c[0]) || t->age > TETHER_IDLE)) {
++		tether_shed(t, tether_shows(c[0]) ? 1 : 2);
++		return true;
++	}
++	if (t->id && (!tether_shows(c[0]) || !tether_shows(c[1]))) {
++		if (!t->limb)
++			return false;
++		tether_hide(t);
++		return true;
++	}
++	for (e = 0; e < 2; e++) {
++		if (c[e])
++			tether_box(c[e], t->at[e]);
++		memcpy(a.windows[e], t->at[e], sizeof(a.windows[e]));
++		a.inset[e] = tether_inset(c[e]);
++	}
++	if (t->id) {
++		far = lb_between(t->at, a.inset, ends);
++		if (!t->limb) {
++			/* They were put back, not dragged. */
++			t->limit = a.limit = MAX(t->limit, tether_slack(far) * (t->haul.way ? 0 : 1));
++			if (!(t->limb = lb_new(t->own * 7919u + 31u, t->at[0], a.inset[0],
++					(double[]){t->at[1][0] + t->at[1][2] / 2, t->at[1][1] + t->at[1][3] / 2})))
++				return false;
++			lb_bind(t->limb, t->at[1]);
++			t->age = 0;
++			if (!animations || !tether_near(t, m, view))
++				lb_settle(t->limb, &a);
++			fresh = true;
++		}
++		/* Out of sight it is not worked out, but it still pulls. */
++		if (!tether_near(t, m, view)) {
++			fresh = t->awake;
++			t->awake = false;
++			return fresh;
++		}
++		/* A pull that moves nothing is not tried again until something changes. */
++		if (memcmp(t->still, (double[]){t->at[0][0], t->at[0][1], t->at[1][0], t->at[1][1]}, sizeof(t->still))) {
++			memcpy(t->still, (double[]){t->at[0][0], t->at[0][1], t->at[1][0], t->at[1][1]}, sizeof(t->still));
++			t->vain = 0;
++		}
++	}
++	/* While it hauls it is drawn tight, however short the way has become. */
++	if (t->id && t->haul.way == 1)
++		a.limit = MAX(40, far * 0.86);
++	a.goal[0] = x;
++	a.goal[1] = y;
++	if (t->sinks) {
++		double at[3];
++
++		if (m->abyss) {
++			bh_where(m->abyss->hole, at);
++			a.goal[0] = canvas_x(m, m->m.x + at[0] / m->wlr_output->scale) - o->cx;
++			a.goal[1] = canvas_y(m, m->m.y + at[1] / m->wlr_output->scale) - o->cy;
++			a.sink = true;
++		}
++	}
++	if (v->pointed && seconds > 0 && pointer_points(m)) {
++		a.here = true;
++		a.hand[0] = x;
++		a.hand[1] = y;
++		a.speed[0] = (x - v->hand[0]) / seconds;
++		a.speed[1] = (y - v->hand[1]) / seconds;
++	}
++	a.drift[0] = camera[0] - v->camera[0];
++	a.drift[1] = camera[1] - v->camera[1];
++	if (hypot(a.drift[0], a.drift[1]) > 1200)
++		a.drift[0] = a.drift[1] = 0;
++	t->awake = lb_step(t->limb, seconds, &a);
++	if (!animations && t->awake) {
++		lb_settle(t->limb, &a);
++		t->awake = false;
++		fresh = true;
++	}
++	tether.steps++;
++	if (lb_over(t->limb)) {
++		tether_drop(t);
++		return true;
++	}
++	raised = animations && (!t->id || (t->haul.way & 1) || (t->age < TETHER_FRESH && t->awake));
++	t->raised = raised;
++	return t->awake || fresh || raised != was;
++}
++
++/* A tether that is drawn runs the clock of the solver, as long as something comes of it. */
++static void
++tether_pull(Tether *t, Monitor *m, double seconds)
++{
++	Client *c[2] = {chronos_client(t->ends[0]), chronos_client(t->ends[1])};
++	double ends[2][2];
++
++	if (!t->id || !tether_shows(c[0]) || !tether_shows(c[1]))
++		return;
++	if (t->haul.landed) {
++		Client *guest = c[t->haul.guest];
++
++		t->haul.landed = false;
++		memset(t->speed, 0, sizeof(t->speed));
++		t->limit = t->haul.way == 2 ? tether_slack(tether_far(t, c, ends)) : MAX(t->haul.limit, tether_far(t, c, ends) + 60);
++		/* It climbed over somebody: they make room now, as for a new window. */
++		if (t->haul.over && !guest->group) {
++			guest->spawn = 3;
++			inertia_spawn(guest);
++		}
++	}
++	if (t->haul.way & 1) {
++		inertia_wake(m);
++		return;
++	}
++	if (tether_far(t, c, ends) - t->limit <= GLIDE_TUG_SLACK || (!tether_yields(c[0]) && !tether_yields(c[1])))
++		return;
++	if ((t->vain += seconds) < 0.3)
++		inertia_wake(m);
++}
++
++static void
++tether_frame(Monitor *m)
++{
++	TetherView *v = m->tether;
++	Tether *t, *tmp;
++	uint64_t now;
++	double seconds, period, view[4], camera[2], seen[4];
++	bool changed = false, awake = false;
++	int here = 0;
++	CanvasOffset *o;
++
++	if (wl_list_empty(&tether.list)) {
++		if (v)
++			tether_view_drop(m);
++		if (tether.printer)
++			tether_tools_drop();
++		return;
++	}
++	if (locked || m->asleep || !m->wlr_output->enabled || !wlr_renderer_is_gles2(drw))
++		return;
++	wl_list_for_each_safe(t, tmp, &tether.list, link) {
++		Client *c = chronos_client(t->ends[0] ? t->ends[0] : t->ends[1]);
++		Client *d = t->id ? chronos_client(t->ends[1]) : NULL;
++
++		/* They were parted: one went to another output or canvas. */
++		if (t->id && c && d && (c->mon != d->mon || c->tags != d->tags)) {
++			char line[32];
++			const char *reply;
++			SpPlan plan;
++			SpScene none = {0};
++			size_t len;
++
++			snprintf(line, sizeof(line), "cut %u", t->id);
++			sp_command(chronos.spatial, SP_TETHER, line, &none, &plan, &reply, &len);
++			tether_shed(t, 1);
++			continue;
++		}
++		if (c && c->mon == m && t->m != m) {
++			tether_nodes_drop(t);
++			t->m = m;
++		}
++		here += t->m == m;
++	}
++	if (!here) {
++		if (v)
++			tether_view_drop(m);
++		return;
++	}
++	if (!v) {
++		v = m->tether = ecalloc(1, sizeof(*v));
++		pixman_region32_init(&v->reach);
++	}
++	now = tether_now();
++	period = m->wlr_output->refresh > 0 ? 1000.0 / m->wlr_output->refresh : 1.0 / 60;
++	/* After a rest the time goes on with this frame. */
++	seconds = v->last ? MIN(0.05, (double)(now - v->last) / 1e9) : period;
++	o = &m->canvas[getcurrenttag(m)];
++	abyss_view(m, view);
++	view[0] -= o->cx + m->pan_off_x;
++	view[1] -= o->cy + m->pan_off_y;
++	camera[0] = view[0] + view[2] / 2;
++	camera[1] = view[1] + view[3] / 2;
++	if (!v->last && !v->camera[0] && !v->camera[1])
++		memcpy(v->camera, camera, sizeof(camera));
++	seen[0] = m->zoom_scale;
++	seen[1] = view[0] - m->tag_off_x;
++	seen[2] = view[1];
++	seen[3] = m->wlr_output->scale;
++	changed = memcmp(seen, v->seen, sizeof(seen)) || !tether_worn();
++	memcpy(v->seen, seen, sizeof(seen));
++
++	wl_list_for_each_safe(t, tmp, &tether.list, link)
++		if (t->m == m)
++			changed |= tether_step(t, m, v, seconds, camera, view);
++	wl_list_for_each_safe(t, tmp, &tether.list, link) {
++		if (t->m != m)
++			continue;
++		tether_pull(t, m, seconds);
++		awake |= t->awake;
++		changed |= !tether_holds(t, 0) || !tether_holds(t, 1);
++	}
++	memcpy(v->camera, camera, sizeof(camera));
++	v->hand[0] = canvas_x(m, cursor->x) - o->cx;
++	v->hand[1] = canvas_y(m, cursor->y) - o->cy;
++	v->pointed = pointer_points(m);
++	if (awake)
++		v->creep += seconds;
++	else if (!changed && animations && now - v->crept >= TETHER_CREEP && pixman_region32_not_empty(&v->reach)
++			&& wlr_scene_output_needs_frame(m->scene_output)) {
++		/* A frame is on its way anyway: its skin goes on in it. */
++		wl_list_for_each(t, &tether.list, link)
++			if (t->m == m)
++				lb_creep(t->limb, 0.041);
++		v->creep += 0.041;
++		v->crept = now;
++		tether.crept++;
++		changed = true;
++	}
++	if (changed)
++		tether_weave(m, v);
++	v->last = awake ? now : 0;
++	if (awake)
++		wlr_output_schedule_frame(m->wlr_output);
++}
++
++/* --- what happens to it --- */
++
++/* The pointer moved, over this window or over none. */
++static void
++tether_point(Client *c)
++{
++	Monitor *m;
++	Tether *t;
++	double x, y;
++
++	if (wl_list_empty(&tether.list) || locked)
++		return;
++	if (tether.reach && tether.reach->m) {
++		wlr_output_schedule_frame(tether.reach->m->wlr_output);
++		return;
++	}
++	/* It lies below the windows, so only where there is none can it be touched. */
++	if (c || !(m = xytomon(cursor->x, cursor->y)) || !m->tether)
++		return;
++	x = canvas_x(m, cursor->x) - m->canvas[getcurrenttag(m)].cx;
++	y = canvas_y(m, cursor->y) - m->canvas[getcurrenttag(m)].cy;
++	wl_list_for_each(t, &tether.list, link)
++		if (t->m == m && t->limb && !t->awake && lb_distance(t->limb, x, y) < TETHER_NEAR) {
++			wlr_output_schedule_frame(m->wlr_output);
++			return;
++		}
++}
++
++/* A window is unmapped. Its picture belongs to window_glitch.h now, and the limb lets go of it. */
++static void
++tether_forget(Client *c)
++{
++	Tether *t, *tmp;
++
++	if (!c->id)
++		return;
++	wl_list_for_each_safe(t, tmp, &tether.list, link) {
++		if (t->ends[0] == c->id)
++			tether_shed(t, t->ends[1] ? 0 : 2);
++		else if (t->ends[1] == c->id)
++			tether_shed(t, t->ends[0] ? 1 : 2);
++	}
++}
++
++/* It wants something: that goes through the limb to whoever hangs on it. */
++static void
++tether_urgent(Client *c)
++{
++	Tether *t;
++	int i;
++
++	wl_list_for_each(t, &tether.list, link) {
++		if (!t->id || !t->limb || !t->m || !animations || (t->ends[0] != c->id && t->ends[1] != c->id))
++			continue;
++		for (i = 0; i < 3; i++)
++			lb_lump(t->limb, t->ends[1] == c->id, 1.15);
++		wlr_output_schedule_frame(t->m->wlr_output);
++	}
++}
++
++/* Whether they hang on each other, over however many. */
++static bool
++tether_tied(Client *a, Client *b)
++{
++	return chronos.spatial && a->id && b->id && sp_tied(chronos.spatial, a->id, b->id);
++}
++
++static int
++tether_count(Client *c)
++{
++	Tether *t;
++	int n = 0;
++
++	wl_list_for_each(t, &tether.list, link)
++		n += t->id && c->id && (t->ends[0] == c->id || t->ends[1] == c->id);
++	return n;
++}
++
++/* --- keys and requests --- */
++
++static uint32_t
++tether_command(const char *line, const char **reply, size_t *len)
++{
++	SpPlan plan;
++	SpScene s;
++
++	if (!chronos.spatial || !chronos_scene(&s)) {
++		*reply = "err none\n";
++		*len = strlen(*reply);
++		return 0;
++	}
++	nexus_offer(&s, true);
++	return sp_command(chronos.spatial, SP_TETHER, line, &s, &plan, reply, len);
++}
++
++static bool
++tether_may(Client *c)
++{
++	return c && c->id && c->mon && !c->special && !c->abyss && !c->folded && !c->isfullscreen
++			&& !client_is_unmanaged(c) && c != waiting_geo_client && client_surface(c)->mapped;
++}
++
++static const char *
++tether_answer(const char *reply)
++{
++	return !strncmp(reply, "ok", 2) ? "ok\n" : abyss_refuse(selmon, reply);
++}
++
++static const char *
++tether_bind(Client *a, Client *b)
++{
++	const char *reply;
++	uint32_t id;
++	char line[64];
++	size_t len;
++
++	/* The same two once more: they are let go. */
++	if (chronos.spatial && (id = sp_tethered(chronos.spatial, a->id, b->id)))
++		snprintf(line, sizeof(line), "cut %u", id);
++	else
++		snprintf(line, sizeof(line), "link %" PRIu64 " %" PRIu64, a->id, b->id);
++	tether_command(line, &reply, &len);
++	if (!strncmp(line, "cut", 3) && tether.reach)
++		tether_shed(tether.reach, 1);
++	tether_sync();
++	return tether_answer(reply);
++}
++
++static bool
++tether_escape(void)
++{
++	if (!tether.reach)
++		return false;
++	tether_shed(tether.reach, 1);
++	return true;
++}
++
++/* Out of the window with the focus; and then into the one that has it by then. */
++static const char *
++tether_grow(Client *c)
++{
++	Tether *t = tether.reach;
++	double toward[2];
++
++	if (t) {
++		Client *from = chronos_client(t->ends[0]);
++
++		if (!from || !tether_may(c) || c == from) {
++			tether_escape();
++			return "ok\n";
++		}
++		return tether_bind(from, c);
++	}
++	if (abyss_busy())
++		return "err busy\n";
++	if (!tether_may(c) || !wlr_renderer_is_gles2(drw))
++		return abyss_refuse(selmon, "err none\n");
++	t = tether_make();
++	t->ends[0] = c->id;
++	t->m = c->mon;
++	tether_box(c, t->at[0]);
++	memcpy(t->at[1], t->at[0], sizeof(t->at[1]));
++	toward[0] = canvas_x(c->mon, cursor->x) - c->mon->canvas[getcurrenttag(c->mon)].cx;
++	toward[1] = canvas_y(c->mon, cursor->y) - c->mon->canvas[getcurrenttag(c->mon)].cy;
++	t->limb = lb_new(t->own * 7919u + 31u, t->at[0], tether_inset(c), toward);
++	t->awake = t->raised = true;
++	tether.reach = t;
++	wlr_output_schedule_frame(c->mon->wlr_output);
++	return "ok\n";
++}
++
++/* A click while it gropes: on a window it takes that, anywhere else it goes back. */
++static bool
++tether_click(uint32_t button)
++{
++	Client *c = NULL;
++
++	if (!tether.reach)
++		return false;
++	xytonode(cursor->x, cursor->y, NULL, &c, NULL, NULL, NULL, false);
++	if (button == BTN_LEFT && tether_may(c))
++		tether_grow(c);
++	else
++		tether_escape();
++	return true;
++}
++
++/* The box of a window with its group, on the canvas. */
++static void
++tether_body(Client *c, double box[4])
++{
++	double one[4], r, d;
++	Client *o;
++
++	tether_box(c, box);
++	if (!c->group)
++		return;
++	wl_list_for_each(o, &clients, link) {
++		if (o->group != c->group || !tether_box(o, one))
++			continue;
++		r = MAX(box[0] + box[2], one[0] + one[2]);
++		d = MAX(box[1] + box[3], one[1] + one[3]);
++		box[0] = MIN(box[0], one[0]);
++		box[1] = MIN(box[1], one[1]);
++		box[2] = r - box[0];
++		box[3] = d - box[1];
++	}
++}
++
++/* Hauls in whatever hangs on a window, beside it and into view; or lets all of it go back if it is
++ * here already. */
++static const char *
++tether_haul(Client *host)
++{
++	double box[4], view[4], taken[ABYSS_SET][4];
++	Tether *t;
++	Monitor *m;
++	CanvasOffset *o;
++	size_t n = 0;
++	int away = 0, some = 0;
++
++	if (abyss_busy())
++		return "err busy\n";
++	if (!tether_may(host))
++		return abyss_refuse(selmon, "err none\n");
++	m = host->mon;
++	o = &m->canvas[getcurrenttag(m)];
++	wl_list_for_each(t, &tether.list, link) {
++		int guest = t->ends[0] == host->id;
++		Client *c = chronos_client(t->ends[guest]);
++
++		if (!t->id || (t->ends[0] != host->id && t->ends[1] != host->id) || !tether_shows(c) || !tether_yields(c)
++				|| (c->group && c->group == host->group))
++			continue;
++		some++;
++		away += !((t->haul.way == 1 || t->haul.way == 2) && t->haul.guest == guest);
++	}
++	if (!some)
++		return abyss_refuse(m, "err none\n");
++	chronos_open();
++	tether_box(host, box);
++	abyss_view(m, view);
++	view[0] -= o->cx + m->pan_off_x;
++	view[1] -= o->cy + m->pan_off_y;
++	view[2] -= 24 / m->zoom_scale;
++	view[3] -= 24 / m->zoom_scale;
++	view[0] += 12 / m->zoom_scale;
++	view[1] += 12 / m->zoom_scale;
++	wl_list_for_each(t, &tether.list, link) {
++		int guest = t->ends[0] == host->id;
++		Client *c = chronos_client(t->ends[guest]);
++		double body[4], own[4], to[2];
++
++		if (!t->id || (t->ends[0] != host->id && t->ends[1] != host->id) || !tether_shows(c) || !tether_yields(c)
++				|| (c->group && c->group == host->group))
++			continue;
++		tether_box(c, own);
++		if (away) {
++			tether_body(c, body);
++			if ((t->haul.way == 1 || t->haul.way == 2) && t->haul.guest == guest) {
++				if (n < LENGTH(taken))
++					memcpy(taken[n++], body, sizeof(body));
++				continue;
++			}
++			/* On its way back it still knows where from. */
++			if (t->haul.way != 3) {
++				t->haul.home[0] = own[0];
++				t->haul.home[1] = own[1];
++				t->haul.limit = t->limit;
++			}
++			sp_land(box, body, view, (const double (*)[4])taken, n, to);
++			t->haul.to[0] = to[0] + own[0] - body[0];
++			t->haul.to[1] = to[1] + own[1] - body[1];
++			body[0] = to[0];
++			body[1] = to[1];
++			if (n < LENGTH(taken))
++				memcpy(taken[n++], body, sizeof(body));
++			t->haul.way = 1;
++		} else {
++			memcpy(t->haul.to, t->haul.home, sizeof(t->haul.to));
++			t->haul.way = 3;
++		}
++		t->haul.guest = guest;
++		t->haul.age = t->haul.stuck = 0;
++		t->haul.over = t->haul.landed = false;
++		if (t->limb && animations) {
++			lb_lump(t->limb, (uint32_t)(away ? guest : !guest), 1.0);
++			lb_lump(t->limb, (uint32_t)(away ? guest : !guest), 0.8);
++		}
++		if (m->inertia_ms)
++			inertia_step(m);
++	}
++	inertia_wake(m);
++	return "ok\n";
++}
++
++/* The view goes along it to the other window, and the focus. With more than one it is the one that
++ * had it longest ago, so that the same key goes around. */
++static const char *
++tether_follow(Client *host)
++{
++	Client *c, *to = NULL;
++	Tether *t, *by = NULL;
++	Monitor *m;
++	int dx, dy;
++
++	if (abyss_busy() || !host || !host->id)
++		return "err busy\n";
++	wl_list_for_each(c, &fstack, flink)
++		wl_list_for_each(t, &tether.list, link)
++			if (t->id && c != host && ((t->ends[0] == host->id && t->ends[1] == c->id)
++					|| (t->ends[1] == host->id && t->ends[0] == c->id))) {
++				to = c;
++				by = t;
++			}
++	if (!to)
++		return abyss_refuse(selmon, "err none\n");
++	if (by->limb && animations)
++		lb_lump(by->limb, by->ends[1] == host->id, 1.0);
++	focusclient(to, 1);
++	if (!(m = to->mon) || to->isfullscreen)
++		return "ok\n";
++	centre_shift(m, &to->geom, &dx, &dy);
++	if (dx || dy)
++		canvas_shift(m, dx, dy, animatecanvas);
++	wlr_output_schedule_frame(m->wlr_output);
++	return "ok\n";
++}
++
++static void
++tether_key(const Arg *arg)
++{
++	Client *c = selmon ? selected(selmon) : NULL;
++
++	if (arg->i == TetherReach)
++		tether_grow(c);
++	else if (arg->i == TetherHaul)
++		tether_haul(c);
++	else
++		tether_follow(c);
++}
++
++/* `tether ...` over IPC. */
++static void
++tether_request(const char *line, const char **reply, size_t *len)
++{
++	Client *c = selmon ? selected(selmon) : NULL;
++	uint64_t id = 0;
++	char word[8] = "";
++
++	if (locked && *line) {
++		*reply = "err locked\n";
++	} else if (sscanf(line, "%7s %" SCNu64, word, &id) >= 1 && strcmp(word, "link") && strcmp(word, "cut")) {
++		if (id)
++			c = chronos_client(id);
++		*reply = !strcmp(word, "reach") ? tether_grow(c) : !strcmp(word, "haul") ? tether_haul(c)
++			: !strcmp(word, "follow") ? tether_follow(c)
++			: "err tether [reach|link ID ID|cut ID|haul [WINDOW]|follow [WINDOW]]\n";
++	} else {
++		if (!chronos.spatial)
++			chronos.spatial = sp_new();
++		tether_command(line, reply, len);
++		if (*line)
++			tether_sync();
++		return;
++	}
++	*len = strlen(*reply);
++}
++
++static void
++tether_debug(IpcBuf *b)
++{
++	Tether *t;
++	int limbs = 0, awake = 0, nodes = 0, held = 0;
++
++	wl_list_for_each(t, &tether.list, link) {
++		limbs += t->limb != NULL;
++		awake += t->awake;
++		nodes += t->body != NULL;
++		held += t->id && tether_holds(t, 0) && tether_holds(t, 1);
++	}
++	ipc_buf_printf(b, "tether limbs=%d awake=%d nodes=%d held=%d reach=%d programs=%d frames=%lu steps=%lu crept=%lu\n",
++			limbs, awake, nodes, held, tether.reach != NULL, tether.printer != 0, tether.frames, tether.steps, tether.crept);
++	wl_list_for_each(t, &tether.list, link)
++		ipc_buf_printf(b, "tether %u way=%d raised=%d limit=%.0f vain=%.2f\n", t->id, t->haul.way, t->raised, t->limit, t->vain);
++}

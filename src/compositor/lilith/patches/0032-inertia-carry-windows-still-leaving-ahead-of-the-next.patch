@@ -1,0 +1,79 @@
+Subject: [PATCH] inertia: carry windows still leaving ahead of the next
+
+Opening windows faster than they leave left two in the same place: the
+window evicted by the previous spawn still overlapped the one the next
+spawn evicts, and an overlapping pair never touches in a sweep. When
+every side held such a window the plan took the side with the least
+overlap growth, and the second window came to rest on the first.
+
+A driven window now carries every driven window that overlaps it, moves
+the same way and lies ahead of it: that one gets at least the speed that
+brings it to rest clear of where the carrier will rest, and passes the
+rule on. A quick run of spawns ends as a slow one does.
+
+diff --git a/src/inertia.h b/src/inertia.h
+index 7001762..f9badd3 100644
+--- a/src/inertia.h
++++ b/src/inertia.h
+@@ -319,6 +319,37 @@ glide_overlap_growth(const Glide *was, const Glide *now, size_t n, size_t s)
+ 	return grown;
+ }
+ 
++/* A window still leaving may lie in the way of the next window to leave the
++ * same way, but the pair already overlaps, so no sweep makes them touch and
++ * both would come to rest in the same place. Every driven body that overlaps
++ * driven body k, moves the same way along k's axis and lies ahead of it gets
++ * at least the speed that brings it to rest clear of where k will rest, and
++ * carries what lies ahead of it in turn. */
++static void
++glide_carry(Glide *b, size_t n, size_t k, double tau, double cutoff)
++{
++	int ax = b[k].axis[0].v ? 0 : 1;
++	const GlideAxis *a = &b[k].axis[ax];
++	double sign = a->v < 0 ? -1 : 1, reach = tau * fmax(fabs(a->v) - cutoff, 0);
++	double edge = sign > 0 ? a->p + a->size + reach : a->p - reach;
++	size_t j;
++
++	for (j = 0; j < n; j++) {
++		GlideAxis *z = &b[j].axis[ax];
++		double need;
++
++		if (j == k || !b[j].driven || b[j].ghost || !b[j].mass || sign * z->v <= 0
++				|| sign * (2 * z->p + z->size - 2 * a->p - a->size) <= 0
++				|| !glide_overlap(&b[j], &b[k]))
++			continue;
++		need = (sign > 0 ? edge - z->p : z->p + z->size - edge) / tau + cutoff;
++		if (fabs(z->v) < need) {
++			z->v = sign * need;
++			glide_carry(b, n, j, tau, cutoff);
++		}
++	}
++}
++
+ /* Send body k out of body s, which keeps its place: a new window appearing
+  * over an older one. Try the four sides on a copy of the scene, with s and
+  * every body not already leaving held still, and run each to rest. Keep the
+@@ -346,6 +377,7 @@ glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, doub
+ 
+ 		if (fabs(v) < need)
+ 			b[k].axis[ax].v = v < 0 ? -need : need;
++		glide_carry(b, n, k, tau, cutoff);
+ 		return true;
+ 	}
+ 	for (side = 0; side < 4; side++) {
+@@ -362,6 +394,7 @@ glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, doub
+ 		tmp[k].axis[ax].v = side & 1 ? -v : v;
+ 		tmp[k].axis[1 - ax].v = 0;
+ 		tmp[k].driven = true;
++		glide_carry(tmp, n, k, tau, cutoff);
+ 		glide_step(tmp, n, INFINITY, tau, cutoff);
+ 		l = glide_overlap(&tmp[k], &tmp[s]);
+ 		for (i = 0; i < n; i++)
+@@ -383,6 +416,7 @@ glide_evict(Glide *b, Glide *tmp, size_t n, size_t k, size_t s, double tau, doub
+ 	b[k].axis[best >> 1].v = (best & 1 ? -1 : 1) * (glide_exit(b, k, s, best) / tau + cutoff);
+ 	b[k].axis[1 - (best >> 1)].v = 0;
+ 	b[k].driven = true;
++	glide_carry(b, n, k, tau, cutoff);
+ 	return true;
+ }
+ 

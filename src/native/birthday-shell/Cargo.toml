@@ -1,0 +1,19 @@
+[package]
+name = "birthday-shell"
+version = "0.1.0"
+description = "Birthday, the desktop shell: a grid of characters, drawn by the processor"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Only for its inks: what the wall prints with, the shell prints with (D68).
+real-wall = { path = "../real-wall" }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "process"] }
+libc = "0.2"
+dbus = "0.9"
+serde_json = "1"

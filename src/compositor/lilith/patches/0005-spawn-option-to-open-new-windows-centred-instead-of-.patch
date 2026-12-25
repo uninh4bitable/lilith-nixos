@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 10:03:41 -0400
+Subject: [PATCH 05/11] spawn: option to open new windows centred instead of
+ waiting for a region
+
+Every new window used to stay hidden, with a crosshair cursor, until a region was drawn
+for it; to someone who does not know that, opening a terminal looks like a freeze.
+spawninteractive = 0 opens it in the middle of the view at its own size (60 % of the
+monitor if it asked for none), converted through the zoom like a drawn region. The
+default, 1, keeps the original behaviour.
+---
+ config/config_appearance.h |  4 ++++
+ src/lilith.c               | 40 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/config/config_appearance.h b/config/config_appearance.h
+index bd16e79..ae560f4 100644
+--- a/config/config_appearance.h
++++ b/config/config_appearance.h
+@@ -37,6 +37,10 @@ static const float unfocused_outer_border_color[]  = COLOR(0x444444ff);  /* oute
+ /* --- Spawn region: the rectangle drawn while dragging out an area on the
+  *     empty canvas to choose where a new window opens --- */
+ 
++/* 1 = every new window waits, hidden, until a region is drawn for it (or a click shows it as is);
++ * 0 = new windows open centred in view at their own size. */
++static const int spawninteractive = 1;
++
+ /* Appearance: 0 = invisible, 1 = filled with SPAWNREGION_COLOR,
+  * 2 = outlined using the spawnregion_* border settings below. */
+ #define SPAWNREGION_STYLE 1
+diff --git a/src/lilith.c b/src/lilith.c
+index a19e2f9..968fc58 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2811,6 +2811,44 @@ tagopen_start(Monitor *m)
+ 	}
+ }
+ 
++/* Open a new window in the middle of the visible canvas instead of waiting for a region to be
++ * drawn (spawninteractive = 0). It keeps the size it asked for; one that asked for none gets
++ * 60 % of the monitor. Coordinates follow the spawn region's: screen space converted through
++ * the monitor's zoom, so the window lands where the user is looking at any zoom level. */
++static void
++spawncentred(Client *c)
++{
++	Monitor *m = c->mon ? c->mon : selmon;
++	double s, w, h, cx, cy;
++
++	if (!m)
++		return;
++	if (!c->mon)
++		c->mon = m;
++	s = m->zoom_scale;
++	if (fabs(s) < 1e-9)
++		s = 1.0;
++	w = c->geom.width;
++	h = c->geom.height;
++	if (w < 100 || h < 60) {
++		w = m->w.width * 0.6 / s;
++		h = m->w.height * 0.6 / s;
++	}
++	w = MIN(w, m->w.width / s);
++	h = MIN(h, m->w.height / s);
++	cx = m->w.x + m->w.width / 2.0;
++	cy = m->w.y + m->w.height / 2.0;
++	if (fabs(s - 1.0) >= 1e-9) {
++		cx = (cx - m->zoom_pan_x) / s;
++		cy = (cy - m->zoom_pan_y) / s;
++	}
++	c->isfloating = 1;
++	c->geom.x = (int)(cx - w / 2.0);
++	c->geom.y = (int)(cy - h / 2.0);
++	c->geom.width = (int)w;
++	c->geom.height = (int)h;
++}
++
+ void
+ mapnotify(struct wl_listener *listener, void *data)
+ {
+@@ -2882,6 +2920,8 @@ mapnotify(struct wl_listener *listener, void *data)
+ 					pending_spawn_geo.height = min_hint.height + bw2;
+ 				c->geom = pending_spawn_geo;
+ 			}
++		} else if (!spawninteractive) {
++			spawncentred(c);
+ 		} else {
+ 			wlr_scene_node_set_enabled(&c->scene->node, 0);
+ 			waiting_geo_client = c;
+-- 
+2.56.1
+

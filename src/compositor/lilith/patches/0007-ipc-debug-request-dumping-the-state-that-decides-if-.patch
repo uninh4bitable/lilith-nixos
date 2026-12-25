@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dev <dev@localhost>
+Date: Sat, 12 Dec 2026 10:23:24 -0400
+Subject: [PATCH 07/11] ipc: debug request dumping the state that decides if a
+ window shows and repaints
+
+"debug" replies with text lines closed by "end": cursor mode, pending spawn geometry, frames
+skipped for a tiled window's resize, each monitor's zoom animation, and per window its
+floating/opening flags, scene node state, pending and acked configure serials, and how many
+of its buffers are shown and have a primary output (only those get frame callbacks). It
+exists to diagnose windows that stop repainting on the canvas.
+---
+ src/ipc.h    | 61 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/lilith.c |  4 +++-
+ 2 files changed, 64 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipc.h b/src/ipc.h
+index e03a53a..2bfebdd 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -298,6 +298,60 @@ ipc_dpms(int mode)
+ 	updatemons(NULL, NULL);
+ }
+ 
++/* Frames rendermon skipped because a tiled window had a resize in flight (lilithctl debug). */
++static unsigned long ipc_dbg_resize_skips;
++
++static void
++ipc_debug_buffer(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
++{
++	int *n = data;
++
++	(void)sx;
++	(void)sy;
++	n[0]++;
++	if (buf->node.enabled)
++		n[1]++;
++	/* Only buffers with a primary output receive frame callbacks: a window whose buffers
++	 * have none stops repainting while still on screen. */
++	if (buf->primary_output)
++		n[2]++;
++}
++
++/* Text dump of the internals that decide whether a window shows and repaints. */
++static void
++ipc_debug(IpcBuf *b)
++{
++	Client *c;
++	Monitor *m;
++
++	ipc_buf_printf(b, "cursor_mode=%u locked=%d waiting_geo=%s pending_geo=%d spawnregion=%d "
++			"resize_skips=%lu\n", cursor_mode, locked,
++			waiting_geo_client ? client_get_appid(waiting_geo_client) : "-",
++			has_pending_spawn_geo, spawnregion_active, ipc_dbg_resize_skips);
++	wl_list_for_each(m, &mons, link)
++		ipc_buf_printf(b, "mon %s asleep=%d enabled=%d zoom=%.3f anim_t=%.3f pan=%.0f,%.0f\n",
++				m->wlr_output->name, m->asleep, m->wlr_output->enabled, m->zoom_scale,
++				m->zoom_anim_t, m->zoom_pan_x, m->zoom_pan_y);
++	wl_list_for_each(c, &clients, link) {
++		int n[3] = {0, 0, 0};
++		uint32_t acked = 0;
++
++		if (c->scene)
++			wlr_scene_node_for_each_buffer(&c->scene->node, ipc_debug_buffer, n);
++		if (c->type == XDGShell && c->surface.xdg)
++			acked = c->surface.xdg->current.configure_serial;
++		ipc_buf_printf(b, "client %s floating=%d fullscreen=%d tags=%u visible=%d opening=%d "
++				"node=%d mapped=%d resize=%u acked=%u geom=%d,%d %dx%d buffers=%d shown=%d "
++				"framed=%d\n",
++				client_get_appid(c), c->isfloating, c->isfullscreen, c->tags,
++				c->mon ? VISIBLEON(c, c->mon) : 0, c->opening,
++				c->scene ? c->scene->node.enabled : -1, client_surface(c)->mapped,
++				c->resize, acked, c->geom.x, c->geom.y, c->geom.width, c->geom.height,
++				n[0], n[1], n[2]);
++	}
++	ipc_buf_add(b, "end\n", 4);
++}
++
+ /* Runs one request and writes its reply. Returns -1 when the client must go. */
+ static int
+ ipc_handle(IpcClient *cl, char *line)
+@@ -332,6 +386,13 @@ ipc_handle(IpcClient *cl, char *line)
+ 		r = b.s ? ipc_write(cl, b.s, b.len) : -1;
+ 		free(b.s);
+ 		return r;
++	} else if (!strcmp(line, "debug")) {
++		IpcBuf b = {0};
++		int r;
++		ipc_debug(&b);
++		r = b.s ? ipc_write(cl, b.s, b.len) : -1;
++		free(b.s);
++		return r;
+ 	} else if (!strcmp(line, "view") || !strcmp(line, "toggleview")
+ 			|| !strcmp(line, "tag") || !strcmp(line, "toggletag")) {
+ 		a.ui = ipc_tagmask(arg, &ok);
+diff --git a/src/lilith.c b/src/lilith.c
+index 23b58c0..41c5959 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -3368,8 +3368,10 @@ rendermon(struct wl_listener *listener, void *data)
+ 	zoom_frame(m);
+ 
+ 	wl_list_for_each(c, &clients, link) {
+-		if (c->resize && !c->isfloating && client_is_rendered_on_mon(c, m) && !client_is_stopped(c))
++		if (c->resize && !c->isfloating && client_is_rendered_on_mon(c, m) && !client_is_stopped(c)) {
++			ipc_dbg_resize_skips++;
+ 			goto skip;
++		}
+ 	}
+ 
+ 	if (fabs(m->zoom_scale - 1.0) > 1e-5)
+-- 
+2.56.1
+
