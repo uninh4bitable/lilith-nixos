@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:07:00 -0400
+Subject: [PATCH] palette: the special windows get the new colours too
+
+A change of the palette gave new borders to the windows on the canvas, and not to those of the special place
+(Super+D), which are in a list of their own: theirs kept the old colours until the focus moved.
+---
+diff --git a/src/ipc.h b/src/ipc.h
+index a55afd6..d0b2c04 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -869,6 +869,17 @@ palette_load(void)
+ 	fclose(f);
+ }
+ 
++static void
++palette_border(Client *c, bool focused)
++{
++	if (c->isurgent)
++		client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
++	else if (focused)
++		client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
++	else
++		client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
++}
++
+ static void
+ palette_reload(void)
+ {
+@@ -886,16 +897,10 @@ palette_reload(void)
+ 			wlr_scene_rect_set_color(m->wp_bg, wallpaper_bgcolor);
+ 	}
+ 	focused = selmon ? selected(selmon) : NULL;
+-	wl_list_for_each(c, &clients, link) {
+-		if (!c->inner_border[0])
+-			continue;
+-		if (c->isurgent)
+-			client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
+-		else if (c == focused)
+-			client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
+-		else
+-			client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
+-	}
++	wl_list_for_each(c, &clients, link)
++		palette_border(c, c == focused);
++	wl_list_for_each(c, &special.windows, link)
++		palette_border(c, c == focused);
+ 	for (int i = 0; i < 8; i++)
+ 		if (spawnregion_border[i])
+ 			wlr_scene_rect_set_color(spawnregion_border[i], i < 4
