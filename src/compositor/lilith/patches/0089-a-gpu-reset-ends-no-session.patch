@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:10:00 -0400
+Subject: [PATCH] renderer: a reset of the GPU does not end the session
+
+The renderer was made anew, and the old one destroyed, inside the signal that says it is lost. wlroots 0.19
+aborts when a renderer goes while somebody listens to it, and its own signal does while it is being sent; and
+the frame that noticed the reset still had that renderer in its hands. It is made anew right after now, once
+for however many outputs noticed, and each output gets a frame to show it.
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index cd57099..f57031c 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -397,6 +397,7 @@ static void focusdir(const Arg *arg);
+ static Client *focustop(Monitor *m);
+ static void fullscreennotify(struct wl_listener *listener, void *data);
+ static void gpureset(struct wl_listener *listener, void *data);
++static void gpurecover(void *data);
+ static void handlesig(int signo);
+ static void inputdevice(struct wl_listener *listener, void *data);
+ static int keybinding(uint32_t mods, xkb_keysym_t sym);
+@@ -701,6 +702,7 @@ static struct wl_listener cursor_frame = {.notify = cursorframe};
+ static struct wl_listener cursor_motion = {.notify = motionrelative};
+ static struct wl_listener cursor_motion_absolute = {.notify = motionabsolute};
+ static struct wl_listener gpu_reset = {.notify = gpureset};
++static struct wl_event_source *gpu_recovery; /* while a new renderer is due */
+ static struct wl_listener layout_change = {.notify = updatemons};
+ static struct wl_listener new_idle_inhibitor = {.notify = createidleinhibitor};
+ static struct wl_listener new_input_device = {.notify = inputdevice};
+@@ -1402,6 +1404,8 @@ cleanuplisteners(void)
+ 	wl_list_remove(&cursor_motion.link);
+ 	wl_list_remove(&cursor_motion_absolute.link);
+ 	wl_list_remove(&gpu_reset.link);
++	if (gpu_recovery)
++		wl_event_source_remove(gpu_recovery);
+ 	wl_list_remove(&new_idle_inhibitor.link);
+ 	wl_list_remove(&layout_change.link);
+ 	wl_list_remove(&new_input_device.link);
+@@ -2777,10 +2781,20 @@ fullscreennotify(struct wl_listener *listener, void *data)
+ 
+ void
+ gpureset(struct wl_listener *listener, void *data)
++{
++	if (!gpu_recovery)
++		gpu_recovery = wl_event_loop_add_idle(event_loop, gpurecover, NULL);
++}
++
++/* Not in gpureset(): wlroots is in the middle of a frame there, with the renderer that goes. */
++static void
++gpurecover(void *data)
+ {
+ 	struct wlr_renderer *old_drw = drw;
+ 	struct wlr_allocator *old_alloc = alloc;
+ 	struct Monitor *m;
++
++	gpu_recovery = NULL;
+ 	/* What they hold is of the old renderer. */
+ 	closeanim_flush(NULL);
+ 	if (!(drw = wlr_renderer_autocreate(backend)))
+@@ -2797,6 +2811,7 @@ gpureset(struct wl_listener *listener, void *data)
+ 	wl_list_for_each(m, &mons, link) {
+ 		wlr_output_init_render(m->wlr_output, alloc, drw);
+ 		cursor_plane_drop(m);
++		wlr_output_schedule_frame(m->wlr_output);
+ 	}
+ 	parasite.image = NULL;
+ 

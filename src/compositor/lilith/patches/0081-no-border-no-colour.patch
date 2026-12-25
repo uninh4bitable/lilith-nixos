@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:02:00 -0400
+Subject: [PATCH] urgent: a window without a border has none to colour
+
+An override-redirect X11 window (a tooltip, a splash, a game) that asked for attention while it was mapped
+ended the session: its border was to get the colour of an urgent one, and such a window has no border. The
+pointers to the border are now cleared with the window's scene as well, so that they never outlive it.
+---
+diff --git a/src/client.h b/src/client.h
+index 1876b60..0c6f96d 100644
+--- a/src/client.h
++++ b/src/client.h
+@@ -317,6 +317,9 @@ static inline void
+ client_set_border_color(Client *c, const float inner[static 4], const float outer[static 4])
+ {
+ 	int i;
++	/* Menus and other override-redirect windows have none. */
++	if (!c->inner_border[0])
++		return;
+ 	for (i = 0; i < 4; i++) {
+ 		wlr_scene_rect_set_color(c->inner_border[i], inner);
+ 		wlr_scene_rect_set_color(c->outer_border[i], outer);
+diff --git a/src/lilith.c b/src/lilith.c
+index 705ef1b..3343ce8 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -5180,6 +5180,8 @@ unmapnotify(struct wl_listener *listener, void *data)
+ 	wl_list_remove(&c->output_sample.link);
+ 	wl_list_remove(&c->output_sample_destroy.link);
+ 	wlr_scene_node_destroy(&c->scene->node);
++	memset(c->inner_border, 0, sizeof(c->inner_border));
++	memset(c->outer_border, 0, sizeof(c->outer_border));
+ 	/* The surface can outlive its tree, and so can its idle inhibitor. */
+ 	client_surface(c)->data = NULL;
+ 	checkidleinhibitor(NULL);

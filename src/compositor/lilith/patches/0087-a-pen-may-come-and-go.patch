@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:08:00 -0400
+Subject: [PATCH] tablet: pens, pads and tablets may come and go
+
+Unplugging a tablet read what wlroots had freed a moment before. Unplugging one of two pads ended the session:
+the second had been added to the lists that the first was in, and is left out now, as a second tablet is. So
+did a pen that came near while there was no output. The pen's requests for a cursor went to the listener of the
+pointer's: one link in two lists, for which wlroots aborted when the session ended, and an event of another
+layout read as if it were the pointer's. They have a listener of their own now, which goes with the pen.
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index 33a3e52..cd57099 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -593,6 +593,7 @@ static void destroytablettool(struct wl_listener *listener, void *data);
+ static void tablettoolmotion(struct wlr_tablet_v2_tablet_tool *tool, bool change_x, bool change_y, double x, double y, double dx, double dy);
+ static void tablettoolproximity(struct wl_listener *listener, void *data);
+ static void tabletpadbutton(struct wl_listener *listener, void *data);
++static void tabletsetcursor(struct wl_listener *listener, void *data);
+ static void tablettoolaxis(struct wl_listener *listener, void *data);
+ static void tablettoolbutton(struct wl_listener *listener, void *data);
+ static void tablettooltip(struct wl_listener *listener, void *data);
+@@ -627,6 +628,7 @@ static struct wl_listener tablet_pad_button = {.notify = tabletpadbutton};
+ static struct wl_listener tablet_tool_axis = {.notify = tablettoolaxis};
+ static struct wl_listener tablet_tool_button = {.notify = tablettoolbutton};
+ static struct wl_listener tablet_tool_destroy = {.notify = destroytablettool};
++static struct wl_listener tablet_tool_cursor = {.notify = tabletsetcursor};
+ static struct wl_listener tablet_tool_proximity = {.notify = tablettoolproximity};
+ static struct wl_listener tablet_tool_tip = {.notify = tablettooltip};
+ 
+@@ -2837,6 +2839,8 @@ inputdevice(struct wl_listener *listener, void *data)
+ 		createtablet(device);
+ 		break;
+ 	case WLR_INPUT_DEVICE_TABLET_PAD:
++		if (tablet_pad) /* one, as with the tablets */
++			break;
+ 		pad = wlr_tablet_pad_from_input_device(device);
+ 		tablet_pad = wlr_tablet_pad_create(tablet_mgr, seat, device);
+ 		wl_signal_add(&pad->events.button,  &tablet_pad_button);
+@@ -6999,7 +7003,8 @@ void
+ destroytablet(struct wl_listener *listener, void *data)
+ {
+ 	wl_list_remove(&tablet_device_destroy.link);
+-	wlr_cursor_detach_input_device(cursor, tablet->wlr_device);
++	/* wlroots heard it first, and its tablet is freed already. */
++	wlr_cursor_detach_input_device(cursor, data);
+ 	tablet = NULL;
+ }
+ 
+@@ -7022,14 +7027,26 @@ destroytabletsurfacenotify(struct wl_listener *listener, void *data)
+ void
+ destroytablettool(struct wl_listener *listener, void *data)
+ {
++	wl_list_remove(&tablet_tool_destroy.link);
++	wl_list_remove(&tablet_tool_cursor.link);
+ 	destroytabletsurfacenotify(NULL, NULL);
+ 	tablet_tool = NULL;
+ }
+ 
++/* As setcursor(), for what the pen points with: another event, and another list of listeners. */
++void
++tabletsetcursor(struct wl_listener *listener, void *data)
++{
++	struct wlr_tablet_v2_event_cursor *event = data;
++
++	if (event->seat_client == seat->pointer_state.focused_client)
++		cursor_client(event->surface, event->hotspot_x, event->hotspot_y);
++}
++
+ void
+ tabletapplymap(double x, double y, struct wlr_input_device *dev)
+ {
+-	Client *p;
++	Client *p = NULL;
+ 	struct wlr_box geom = {0};
+ 	if (tablet_curr_surface) {
+ 		toplevel_from_wlr_surface(tablet_curr_surface, &p, NULL);
+@@ -7042,7 +7059,7 @@ tabletapplymap(double x, double y, struct wlr_input_device *dev)
+ 			wlr_cursor_map_input_to_region(cursor, dev, &geom);
+ 		}
+ 	}
+-	wlr_cursor_map_input_to_output(cursor, dev, selmon->wlr_output);
++	wlr_cursor_map_input_to_output(cursor, dev, selmon ? selmon->wlr_output : NULL);
+ }
+ 
+ void
+@@ -7116,9 +7133,10 @@ tablettoolproximity(struct wl_listener *listener, void *data)
+ 	struct wlr_tablet_tool *tool = event->tool;
+ 
+ 	if (!tablet_tool) {
+-		tablet_tool = wlr_tablet_tool_create(tablet_mgr, seat, tool);
++		if (!(tablet_tool = wlr_tablet_tool_create(tablet_mgr, seat, tool)))
++			return;
+ 		wl_signal_add(&tablet_tool->wlr_tool->events.destroy, &tablet_tool_destroy);
+-		wl_signal_add(&tablet_tool->events.set_cursor, &request_cursor);
++		wl_signal_add(&tablet_tool->events.set_cursor, &tablet_tool_cursor);
+ 	}
+ 
+ 	switch (event->state) {

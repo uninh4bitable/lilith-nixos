@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:03:00 -0400
+Subject: [PATCH] lock: a held key does not repeat behind it
+
+A key pressed for a binding is not looked at while the session is locked, but the repeat of one that was held
+at that moment never asked: the canvas went on panning, or the focus on going around, behind the lock screen,
+until the key was let go.
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index 3343ce8..d3a964b 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -2955,6 +2955,9 @@ keyrepeat(void *data)
+ {
+ 	KeyboardGroup *group = data;
+ 	int i;
++	/* A key held while the session locks works no more, and does not go on after the lock either. */
++	if (locked)
++		group->nsyms = 0;
+ 	if (!group->nsyms || group->wlr_group->keyboard.repeat_info.rate <= 0)
+ 		return 0;
+ 
