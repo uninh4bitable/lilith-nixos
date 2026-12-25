@@ -79,6 +79,8 @@ impl Canvas {
 
 pub struct Host {
     lilith: Option<UnixStream>,
+    /// When to call it again, after it has hung up.
+    again: Option<Instant>,
     heard: Vec<u8>,
     pub canvas: Canvas,
     files: Option<OwnedFd>,
@@ -142,6 +144,7 @@ impl Host {
         let now = Instant::now();
         Self {
             lilith: None,
+            again: None,
             heard: vec![],
             canvas: Canvas {
                 zoom: 1.0,
@@ -166,14 +169,25 @@ impl Host {
         }
     }
 
+    /// Lilith hangs up on whoever does not read fast enough. The first thing it says is how all is.
+    fn join(&mut self) {
+        self.heard.clear();
+        let Some(path) = std::env::var_os("LILITH_SOCKET") else {
+            return;
+        };
+        self.lilith = UnixStream::connect(path).ok().and_then(|mut s| {
+            s.write_all(b"subscribe\n").ok()?;
+            s.set_nonblocking(true).ok()?;
+            Some(s)
+        });
+        self.again = self
+            .lilith
+            .is_none()
+            .then(|| Instant::now() + Duration::from_secs(2));
+    }
+
     pub fn connect(&mut self) {
-        self.lilith = std::env::var_os("LILITH_SOCKET")
-            .and_then(|p| UnixStream::connect(p).ok())
-            .and_then(|mut s| {
-                s.write_all(b"subscribe\n").ok()?;
-                s.set_nonblocking(true).ok()?;
-                Some(s)
-            });
+        self.join();
         use inotify::{CreateFlags, WatchFlags as W, add_watch, init};
         if let Ok(fd) = init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK) {
             // The directories: every writer of these replaces the file.
@@ -229,12 +243,16 @@ impl Host {
 
     /// The clock and the counters. Neither is looked at while the bar cannot be seen.
     pub fn next(&self) -> Option<Instant> {
-        (!self.canvas.covers()).then(|| self.sample.min(self.minute))
+        let look = (!self.canvas.covers()).then(|| self.sample.min(self.minute));
+        look.into_iter().chain(self.again).min()
     }
 
     pub fn tick(app: &mut App) {
         let now = Instant::now();
         let host = &mut app.host;
+        if host.again.is_some_and(|t| now >= t) {
+            host.join();
+        }
         if host.canvas.covers() {
             return;
         }
@@ -373,6 +391,7 @@ impl Host {
                 let Some(s) = &host.lilith else { return };
                 if !drain(s, &mut host.heard) {
                     host.lilith = None;
+                    host.again = Some(Instant::now() + Duration::from_millis(200));
                 }
                 for line in lines(&mut host.heard) {
                     if let Ok(v) = serde_json::from_str::<Value>(&line) {
