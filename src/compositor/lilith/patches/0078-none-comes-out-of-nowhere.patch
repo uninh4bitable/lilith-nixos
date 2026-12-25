@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 16:20:00 -0400
+Subject: [PATCH] windows: none comes out of nowhere
+
+Now and then a window opened or closed without its transition. With three large ones still on their way the
+next was over the limit of 70,000 characters, and a window with a parent, which is what a dialog is, never
+had one. The limit is now that of a flood, and dialogs are born and devoured like any other window. Menus,
+tooltips and full screen stay as they were.
+
+---
+diff -Nru a/src/lilith.c b/src/lilith.c
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -3114,13 +3114,14 @@
+ windowfx_main(Client *c)
+ {
+ 	if (c->special || c->isfullscreen || client_is_unmanaged(c)
+-			|| client_get_parent(c) || !c->mon || !c->mon->wlr_output->enabled)
++			|| !c->mon || !c->mon->wlr_output->enabled)
+ 		return false;
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c)) {
+ 		struct wlr_xwayland_surface *s = c->surface.xwayland;
+ 		if (s->window_type_len && !wlr_xwayland_surface_has_window_type(s,
+-				WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NORMAL))
++				WLR_XWAYLAND_NET_WM_WINDOW_TYPE_NORMAL)
++				&& !wlr_xwayland_surface_has_window_type(s, WLR_XWAYLAND_NET_WM_WINDOW_TYPE_DIALOG))
+ 			return false;
+ 	}
+ #endif
+diff -Nru a/src/window_glitch.h b/src/window_glitch.h
+--- a/src/window_glitch.h
++++ b/src/window_glitch.h
+@@ -14,9 +14,10 @@
+ /* So long after the last transition, and once more after that, what it freed is given back
+  * (windowfx_sweep). Mesa counts in whole seconds and wants more than one. */
+ #define WINDOWFX_SWEEP 2100
+-/* Characters on their way at once, over all windows. Whatever opens or closes beyond that does so
+- * without a transition: a dozen windows closed together must not cost a dozen times one. */
+-#define WINDOWFX_CROWD 70000
++/* Characters on their way at once, over all windows: about ten of the whole screen. Whatever opens or
++ * closes beyond that does so without a transition. It is there against a flood, not to save: nine such
++ * windows at once still get 48 frames a second, and a window out of nowhere is worse than that. */
++#define WINDOWFX_CROWD 250000
+ 
+ static float
+ windowfx_mix(float a, float b, float k)
