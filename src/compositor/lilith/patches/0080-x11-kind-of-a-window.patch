@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:01:00 -0400
+Subject: [PATCH] x11: a window stays what it was when it mapped
+
+Whether an X11 window is override-redirect was read anew each time, and a client may change that while the
+window is mapped. Mapped as a managed one and unmapped as the other kind, it was never taken out of the lists
+of windows: the next look at them read freed memory. The other way around it was taken out of lists that it
+was never in. Both ended the session. What counts is now what it was when it mapped; a change takes effect
+with the next map, as window managers do it.
+---
+diff --git a/src/client.h b/src/client.h
+index 395df20..1876b60 100644
+--- a/src/client.h
++++ b/src/client.h
+@@ -286,7 +286,7 @@ client_is_unmanaged(Client *c)
+ {
+ #ifdef XWAYLAND
+ 	if (client_is_x11(c))
+-		return c->surface.xwayland->override_redirect;
++		return c->unmanaged;
+ #endif
+ 	return 0;
+ }
+diff --git a/src/lilith.c b/src/lilith.c
+index c44555d..705ef1b 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -173,6 +173,7 @@ typedef struct Client {
+ 	struct wl_listener set_geometry;
+ 	struct Client *owner;
+ 	struct wl_listener owner_destroy;
++	bool unmanaged; /* override-redirect when it was created, and then when it last mapped */
+ #endif
+ 	unsigned int bw;
+ 	unsigned int ibw;
+@@ -3427,6 +3428,10 @@ mapnotify(struct wl_listener *listener, void *data)
+ 	int i, wantfs;
+ 	RegionLaunch *launch;
+ 	c->mapped_serial = region_serial;
++#ifdef XWAYLAND
++	if (client_is_x11(c))
++		c->unmanaged = c->surface.xwayland->override_redirect;
++#endif
+ 
+ 	c->scene = wlr_scene_tree_create(layers[LyrTile]);
+ 	c->content = client_surface(c)->data = wlr_scene_tree_create(c->scene);
+@@ -5622,6 +5627,7 @@ createnotifyx11(struct wl_listener *listener, void *data)
+ 	c = xsurface->data = ecalloc(1, sizeof(*c));
+ 	c->surface.xwayland = xsurface;
+ 	c->type = X11;
++	c->unmanaged = xsurface->override_redirect;
+ 	if (!client_is_unmanaged(c)) {
+ 		c->ibw = innerborderpx;
+ 		c->obw = outerborderpx;
