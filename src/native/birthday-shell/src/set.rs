@@ -119,7 +119,14 @@ pub fn put(app: &mut App, path: &str, value: Value) {
         }
         own = json!({});
     }
-    let place = path.split('.').fold(&mut own, |v, k| &mut v[k]);
+    // Nor over a plain value that stands where a group of settings belongs.
+    let mut place = &mut own;
+    for key in path.split('.') {
+        if !place.is_object() && !place.is_null() {
+            return app.flash("settings.json: EINVAL");
+        }
+        place = &mut place[key];
+    }
     *place = value;
     if let Ok(text) = serde_json::to_string_pretty(&own) {
         let _ = theme::write(&file, text.as_bytes());
