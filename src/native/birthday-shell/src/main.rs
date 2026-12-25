@@ -516,6 +516,9 @@ impl App {
         if self.panel.as_ref().is_some_and(|p| p.mode == Mode::Popup) {
             (self.notes.up, self.notes.until) = (None, None);
         }
+        if self.is(Mode::Menu) {
+            tray::closed(self);
+        }
     }
 
     pub fn toggle(&mut self, mode: Mode) {

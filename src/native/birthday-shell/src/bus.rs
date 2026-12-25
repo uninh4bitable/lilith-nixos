@@ -171,6 +171,12 @@ impl Bus {
         self.send(method(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch").map(|m| m.append1(rule)));
     }
 
+    pub fn unfollow(&self, rule: &str) {
+        self.send(
+            method(DBUS, "/org/freedesktop/DBus", DBUS, "RemoveMatch").map(|m| m.append1(rule)),
+        );
+    }
+
     pub fn own(&self, name: &str) {
         // Queued: whoever has it now hands it over when it leaves.
         self.send(
