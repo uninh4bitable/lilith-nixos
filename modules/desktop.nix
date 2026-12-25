@@ -101,7 +101,8 @@ in
     birthday-reminders = {
       description = "Says which events are due";
       enableDefaultPath = false;
-      serviceConfig = { Type = "oneshot"; ExecStart = "${bin "birthdayctl"} calendar notify"; };
+      # Else the journal says twice a minute that it ran.
+      serviceConfig = { Type = "oneshot"; ExecStart = "${bin "birthdayctl"} calendar notify"; LogLevelMax = "notice"; };
     };
   };
   systemd.user.timers.birthday-reminders = {
