@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:04:00 -0400
+Subject: [PATCH] pointer: another button does not end a drag halfway
+
+A second button during a move, a resize or a pan was taken for a new press: the window or the canvas stopped
+under the hand, without the throw and without going to the output below it, and the client below got half a
+click. The window stayed in the hand as far as the physics knew, a fixed body for all others, until the next
+drag. The button that began it now ends it. Another one pressed meanwhile does nothing, and one that a client
+had before is let go there.
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index d3a964b..253bbc9 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -546,6 +546,7 @@ static void zoom_apply(Monitor *m);
+ static void zoom_update_scene_client(Client *c);
+ static void project_client(Client *c);
+ static void grab_drop(void);
++static bool grab_button(struct wlr_pointer_button_event *event);
+ static void queue_pointer_refresh(void);
+ static void zoom_frame(Monitor *m);
+ static double bezier_ease(const char *spec, double t);
+@@ -677,6 +678,7 @@ static int resize_snap_x_target = 0;
+ static int resize_snap_y_target = 0;
+ static Monitor *cin_mon;
+ static int canvas_panning = 0;
++static uint32_t grab_held; /* the button that a move, a resize or a pan is held with */
+ static double canvas_pan_last_x = 0, canvas_pan_last_y = 0;
+ static float canvas_pan_multiplier = 1.0f;
+ static float canvas_pan_accum_x = 0.0f, canvas_pan_accum_y = 0.0f;
+@@ -1069,6 +1071,11 @@ buttonpress(struct wl_listener *listener, void *data)
+ 		}
+ 	}
+ 
++	if (grab_button(event)) {
++		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && nshielded < LENGTH(shielded))
++			shielded[nshielded++] = event->button;
++		return;
++	}
+ 	/* A click on one of the stored windows brings it, any other sends them back. */
+ 	if (!locked && abyss_orbiting() && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+ 		if (nshielded < LENGTH(shielded))
+@@ -1132,6 +1139,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ 		mods = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
+ 		wlr_seat_pointer_notify_clear_focus(seat);
+ 		if (event->button == BTN_LEFT && CLEANMASK(mods) == MODKEY) {
++			grab_held = event->button;
+ 			moveresize(&(Arg){.ui = CurMove});
+ 			return;
+ 		}
+@@ -1176,6 +1184,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ 						|| seat->pointer_state.button_count || exclusive_focus
+ 						|| grabc || canvas_panning))
+ 					break;
++				grab_held = event->button;
+ 				b->func(&b->arg);
+ 				return;
+ 			}
+@@ -1223,6 +1232,22 @@ buttonpress(struct wl_listener *listener, void *data)
+ 		queue_pointer_refresh();
+ }
+ 
++/* A button while a window or the canvas is in the hand: the one that took it still holds it. One that
++ * a client had before is let go there, and any other is not for anybody. */
++static bool
++grab_button(struct wlr_pointer_button_event *event)
++{
++	bool up = event->state == WL_POINTER_BUTTON_STATE_RELEASED;
++
++	if (locked || (cursor_mode != CurMove && cursor_mode != CurResize) || (up && event->button == grab_held))
++		return false;
++	if (up && pressed.n) {
++		pressed.n--;
++		wlr_seat_pointer_notify_button(seat, event->time_msec, event->button, event->state);
++	}
++	return true;
++}
++
+ /* An unplugged pointer releases nothing: do not wait for its buttons. */
+ static void
+ pointergone(struct wl_listener *listener, void *data)
