@@ -66,7 +66,7 @@ use wayland_client::protocol::{
     wl_shm_pool::WlShmPool,
     wl_surface::{self, WlSurface},
 };
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
     wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
@@ -311,6 +311,15 @@ impl App {
         self.settings["bar"]["autoHide"] == true
     }
 
+    /// The surface has gone, or goes, with all that was on it. The next one starts with nothing told.
+    fn unseat(&mut self) {
+        if self.panel.is_some() {
+            self.leave();
+        }
+        (self.bar, self.panel, self.body, self.home) = (None, None, None, None);
+        (self.mouth, self.raised, self.typed, self.drag) = (None, None, false, None);
+    }
+
     /// The bar, on the monitor that the settings name or else on the first.
     fn raise(&mut self) {
         let want = self.settings["display"]["monitor"].as_str().unwrap_or("");
@@ -323,8 +332,8 @@ impl App {
         if home.is_none() || (self.bar.is_some() && home == self.home) {
             return;
         }
-        (self.panel, self.body, self.home) = (None, None, home);
-        (self.bar, self.mouth, self.raised) = (None, None, None);
+        self.unseat();
+        self.home = home;
         let bar = self.sheet("birthday-bar", (100, body::BAR));
         bar.layer
             .set_exclusive_zone(if self.hides() { 0 } else { BAR });
@@ -1320,7 +1329,10 @@ impl Dispatch<WlRegistry, GlobalListContents> for App {
                 if let Some(i) = app.outputs.iter().position(|o| o.0 == name) {
                     let (.., gone) = app.outputs.remove(i);
                     if app.home.as_ref() == Some(&gone) {
-                        (app.bar, app.panel, app.body, app.home) = (None, None, None, None);
+                        app.unseat();
+                    }
+                    if gone.version() >= 3 {
+                        gone.release();
                     }
                 }
             }
@@ -1427,8 +1439,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for App {
                 }
             }
             // Its monitor went away. `tick` makes another where there is one.
-            zwlr_layer_surface_v1::Event::Closed => {
-                (app.bar, app.panel, app.body, app.home) = (None, None, None, None);
+            zwlr_layer_surface_v1::Event::Closed
+                if app.bar.as_ref().is_some_and(|b| b.layer == *layer) =>
+            {
+                app.unseat();
             }
             _ => {}
         }
