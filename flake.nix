@@ -42,6 +42,8 @@
       # In virtual machines: the desktop from login to lock screen, and install.sh on a minimal one.
       checks.${system} = {
         desktop = import ./tests/desktop.nix { inherit pkgs specialArgs; };
+        panels = import ./tests/panels.nix { inherit pkgs specialArgs; };
+        mechanics = import ./tests/mechanics.nix { inherit pkgs specialArgs; };
         apps = import ./tests/apps.nix { inherit pkgs specialArgs; };
         printer = import ./tests/printer.nix { inherit pkgs specialArgs; };
         install = import ./tests/install.nix { inherit pkgs nixpkgs zen-browser; };

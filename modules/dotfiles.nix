@@ -12,6 +12,8 @@ in
     "d %h/.local/share/birthday/wallpapers 0755 - - -"
     (link ".config/birthday/shell" "config/birthday/shell")
     (seed ".config/birthday/settings.json" "config/birthday/settings.json")
+    (seed ".config/birthday/display.json" "seed/display.json")
+    (seed ".config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml" "seed/thunar.xml")
     (link ".config/lilith/session.sh" "config/lilith/session.sh")
     (link ".config/lilith/startup.sh" "config/lilith/startup.sh")
     (link ".config/ghostty/config.ghostty" "config/ghostty/config.ghostty")

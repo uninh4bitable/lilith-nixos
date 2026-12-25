@@ -1,18 +1,76 @@
 {
-  "appearance": {"theme": "auto"},
-  "realWall": {"enabled": false, "object": "ring", "spin": false, "inverted": false},
-  "wallpaper": {"pauseWhen": "fullscreen", "pauseApps": [], "speed": 1.0, "sound": false, "volume": 50, "fit": "fill", "ascii": true, "tint": false},
-  "bar": {"autoHide": false},
-  "clock": {"show24Hour": true, "showSeconds": false},
-  "calendar": {"weekStart": 0},
-  "animations": {"speed": "normal", "reduceMotion": false},
-  "display": {"monitor": ""},
-  "volume": {"step": 2, "max": 100},
-  "notification": {"sound": "None", "enabled": true, "suppressOnFullscreen": false, "popupTimeout": 5000},
-  "timer": {"sound": "None"},
-  "autoCloseTimer": {"interval": 5000},
-  "screenRecorder": {"systemAudio": true, "microphone": false},
-  "lockScreen": {"showEvents": true},
-  "lockTimer": {"minutes": 10},
-  "idle": {"suspendMinutes": 30, "dpmsMinutes": 0}
+  "animations": {
+    "durationMultiplier": 1.0,
+    "reduceMotion": false,
+    "speed": "normal"
+  },
+  "appearance": {
+    "theme": "rofacale"
+  },
+  "autoCloseTimer": {
+    "interval": 2000
+  },
+  "bar": {
+    "autoHide": true
+  },
+  "calendar": {
+    "weekStart": 1
+  },
+  "clock": {
+    "show24Hour": false,
+    "showSeconds": true
+  },
+  "date": {
+    "format": "ddd M/d"
+  },
+  "display": {
+    "monitor": ""
+  },
+  "idle": {
+    "dpmsMinutes": 0,
+    "suspendMinutes": 30
+  },
+  "launcher": {
+    "terminal": "ghostty",
+    "typeToSearch": true
+  },
+  "lockScreen": {
+    "showEvents": true
+  },
+  "lockTimer": {
+    "minutes": 10
+  },
+  "notification": {
+    "enabled": true,
+    "popupTimeout": 3000,
+    "sound": "None",
+    "suppressOnFullscreen": false
+  },
+  "realWall": {
+    "enabled": true,
+    "inverted": false,
+    "object": "eye",
+    "spin": true
+  },
+  "screenRecorder": {
+    "microphone": false,
+    "systemAudio": false
+  },
+  "timer": {
+    "sound": "None"
+  },
+  "volume": {
+    "max": 100,
+    "step": 2
+  },
+  "wallpaper": {
+    "ascii": false,
+    "fit": "fit",
+    "pauseApps": [],
+    "pauseWhen": "fullscreen",
+    "sound": true,
+    "speed": 1,
+    "tint": true,
+    "volume": 50
+  }
 }

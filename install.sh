@@ -94,7 +94,7 @@ zone=$(ask "Time zone, as in America/New_York" "${zone:-UTC}")
 say "user $(id -un), machine $name, time zone $zone"
 if ((!DRY)); then
   [[ $(ask "Start the installation?" yes) =~ ^[Yy] ]] || { say "nothing was changed"; exit 0; }
-  sudo -n true 2> /dev/null || sudo -v || die "$(id -un) needs sudo (the group wheel)"
+  sudo -n true 2> /dev/null || sudo -v || die "$(id -un) needs sudo: the group wheel and, without a terminal to type the password in, security.sudo.wheelNeedsPassword = false"
   # So that it does not ask again in the middle of the build.
   (while sleep 50; do sudo -n -v 2> /dev/null && kill -0 "$$" 2> /dev/null || exit 0; done) &
   trap 'kill %1 2> /dev/null || true' EXIT

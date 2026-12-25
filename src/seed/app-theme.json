@@ -141,7 +141,7 @@
     "look": "tint",
     "muted": "#b00a25ff",
     "raised": "#1a0104ff",
-    "realWall": false,
+    "realWall": true,
     "secondary": "#c40c2aff",
     "surface": "#120102ff",
     "urgent": "#ff1a38ff"

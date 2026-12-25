@@ -15,6 +15,10 @@ in
   hardware.graphics.enable = true;
   programs.xwayland.enable = true;
   programs.dconf.enable = true;
+  # What programs ask the portal for. The shell sets the rest of the look.
+  programs.dconf.profiles.user.databases = [
+    { settings."org/gnome/desktop/interface".color-scheme = "prefer-dark"; }
+  ];
 
   environment.systemPackages = with pkgs; [
     lilith birthday

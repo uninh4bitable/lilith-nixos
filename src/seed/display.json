@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "nightLight": {
+    "mode": "off",
+    "intensity": 1.0,
+    "start": "19:00",
+    "end": "06:00",
+    "transitionMinutes": 20,
+    "override": "none",
+    "overrideUntil": 0
+  },
+  "profile": "cinema",
+  "custom": {
+    "temperature": 6500.0,
+    "saturation": 1.0,
+    "contrast": 1.0,
+    "gamma": 1.0,
+    "brightness": 1.0
+  },
+  "gameMode": {
+    "pauseShader": false,
+    "gamingProfile": false
+  }
+}

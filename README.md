@@ -33,6 +33,21 @@ It checks the machine, asks for its name and time zone, builds the whole system,
 and tells you to restart. It formats nothing, and the minimal system stays in the menu. To see it first:
 `./install.sh --dry-run`.
 
+### With Claude Code
+
+It cannot type a password, so the minimal `configuration.nix` also gets the line below. This system replaces that file,
+and asks for the password again.
+
+```nix
+security.sudo.wheelNeedsPassword = false;
+```
+
+```bash
+NIXPKGS_ALLOW_UNFREE=1 nix-shell -p claude-code git --run claude
+```
+
+Then give it the address of this repository. `CLAUDE.md` tells it the rest.
+
 On NixOS a script installs no packages one by one: this repository says what the system is, and `nixos-rebuild` makes it so.
 
 ## Every day
@@ -52,6 +67,8 @@ in the shell itself; those files are only seeded.
 
 ```bash
 nix build -L .#checks.x86_64-linux.desktop    # login, keys, panels, lock screen; pictures in result/
+nix build -L .#checks.x86_64-linux.panels     # Real Wall, and what every key opens
+nix build -L .#checks.x86_64-linux.mechanics  # groups, tethers, the black hole, wormholes, undo, canvas
 nix build -L .#checks.x86_64-linux.apps       # Zen, Nuvio, SONE, Discord
 nix build -L .#checks.x86_64-linux.printer
 nix build -L .#checks.x86_64-linux.install    # install.sh on a minimal NixOS, up to the login screen
