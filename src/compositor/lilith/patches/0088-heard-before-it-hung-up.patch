@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:09:00 -0400
+Subject: [PATCH] ipc: hear a request whose sender hung up already
+
+A client that writes a request and closes the socket without waiting for the answer was dropped with its
+request unread whenever both arrived together: `echo zoomfit | socat - UNIX:$LILITH_SOCKET` did something or
+nothing, by chance.
+---
+diff --git a/src/ipc.h b/src/ipc.h
+index d0b2c04..cc7bb84 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -715,7 +715,8 @@ ipc_readable(int fd, uint32_t mask, void *data)
+ 	char *nl;
+ 	ssize_t r;
+ 
+-	if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
++	/* Who asks and hangs up at once is still heard: what was sent before is there to be read. */
++	if ((mask & WL_EVENT_ERROR) || (mask & (WL_EVENT_HANGUP | WL_EVENT_READABLE)) == WL_EVENT_HANGUP) {
+ 		ipc_client_free(cl);
+ 		return 0;
+ 	}
