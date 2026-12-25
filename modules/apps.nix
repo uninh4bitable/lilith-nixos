@@ -15,6 +15,10 @@ in
     pkgs.nuvio
     pkgs.ffmpegthumbnailer
     pkgs.file-roller
+    # Opens the recordings. mpvpaper brings it along anyway, but not to where xdg-open looks.
+    pkgs.mpv
+    # Programs that register what they open call its update-desktop-database.
+    pkgs.desktop-file-utils
   ];
 
   programs.thunar = {
@@ -26,6 +30,6 @@ in
   services.tumbler.enable = true;
 
   xdg.mime.defaultApplications =
-    lib.genAttrs [ "x-scheme-handler/http" "x-scheme-handler/https" "x-scheme-handler/chrome" "text/html" "application/xhtml+xml" ] (_: zenDesktop)
+    lib.genAttrs [ "x-scheme-handler/http" "x-scheme-handler/https" "x-scheme-handler/chrome" "text/html" "application/xhtml+xml" "application/pdf" ] (_: zenDesktop)
     // { "inode/directory" = "thunar.desktop"; };
 }

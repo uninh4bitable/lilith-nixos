@@ -20,6 +20,19 @@ import ./machine.nix {
         for unit in ["birthday", "birthday-idle", "birthday-display"]:
             machine.succeed(as_user(f"systemctl --user is-active {unit}"))
         print(machine.succeed(as_user("systemctl --user --failed --no-pager; systemctl --failed --no-pager")))
+        machine.fail(as_user("systemctl --user --failed --no-legend | grep ."))
+
+    with subtest("the sound runs before everything else"):
+        machine.succeed(as_user("systemctl --user start pipewire wireplumber"))
+        machine.wait_until_succeeds("for t in /proc/$(pgrep -x pipewire)/task/*; do chrt -p ''${t##*/}; done | grep -q SCHED_RR", timeout=20)
+
+    with subtest("files open"):
+        for kind, program in [("video/mp4", "mpv"), ("image/png", "imv"), ("application/pdf", "zen"), ("inode/directory", "thunar")]:
+            machine.succeed(as_user(f"xdg-mime query default {kind} | grep -q ^{program}"))
+
+    with subtest("the reminders do not fill the journal"):
+        machine.succeed(as_user("systemctl --user start birthday-reminders"))
+        machine.fail("journalctl -b --no-pager | grep 'Finished Says which events are due'")
 
     with subtest("no program is missing"):
         for name in "lilithctl birthdayctl birthday-audio birthday-caffeine birthday-parasite mpvpaper matugen magick ffmpeg ffprobe socat wl-copy wl-paste cliphist grim slurp imv notify-send playerctl brightnessctl pavucontrol pactl paplay python3 jq curl gsettings busctl xdg-open pgrep pkill setsid gpu-screen-recorder gamemoded cava nmcli bluetoothctl fcitx5 thunar ghostty zen-browser sone discord nuvio fastfetch starship fzf eza bat ugrep".split():

@@ -75,6 +75,9 @@ ZSH_THEME=""
 # Add wisely, as too many plugins slow down shell startup.
 plugins=(git)
 
+# The completions are of root, in the store: nothing to check at every start.
+ZSH_DISABLE_COMPFIX=true
+
 source $ZSH/oh-my-zsh.sh
 autoload -U colors && colors
 

@@ -4,7 +4,8 @@
 let
   src = pkgs.birthday-config;
   link = to: from: "L+ %h/${to} - - - - ${src}/${from}";
-  seed = to: from: "C %h/${to} 0644 - - - ${src}/${from}";
+  # With an owner: else the copy is to belong to root, as in the store, which a user may not give away.
+  seed = to: from: "C %h/${to} 0644 ${user} users - ${src}/${from}";
 in
 {
   systemd.user.tmpfiles.users.${user}.rules = [

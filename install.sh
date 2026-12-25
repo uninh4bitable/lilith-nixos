@@ -91,7 +91,7 @@ zone=$(readlink /etc/localtime 2> /dev/null | sed -n 's|.*/zoneinfo/||p' || true
 name=$(ask "Name of this machine" "$(< /proc/sys/kernel/hostname)")
 [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || die "'$name' is no host name"
 zone=$(ask "Time zone, as in America/New_York" "${zone:-UTC}")
-[[ $zone =~ ^[A-Za-z0-9_+/-]+$ && -e /etc/zoneinfo/$zone ]] || die "'$zone' is no time zone"
+[[ $zone =~ ^[A-Za-z0-9_+/-]+$ && -f /etc/zoneinfo/$zone ]] || die "'$zone' is no time zone"
 say "user $(id -un), machine $name, time zone $zone"
 if ((!DRY)); then
   [[ $(ask "Start the installation?" yes) =~ ^[Yy] ]] || { say "nothing was changed"; exit 0; }
