@@ -800,6 +800,8 @@ impl App {
         if let (Some(b), Some(due)) = (&self.bar, self.due())
             && b.configured
             && b.ready
+            // `tick` draws nothing then: what is due would stay due, and the loop would never sleep.
+            && !self.host.canvas.locked
         {
             sooner(due);
         }
