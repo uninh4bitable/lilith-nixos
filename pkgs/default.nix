@@ -11,4 +11,5 @@ final: prev: {
   birthday-greeter = final.callPackage ./birthday-greeter.nix { };
   gallant-raster-term = final.callPackage ./gallant.nix { };
   nuvio = final.callPackage ./nuvio.nix { };
+  discord-phoenix = final.callPackage ./discord-phoenix.nix { };
 }

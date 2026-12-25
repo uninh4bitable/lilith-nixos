@@ -31,7 +31,7 @@
 
       packages.${system} = {
         inherit (pkgs) lilith birthday birthday-config birthday-session birthday-cursor birthday-greeter
-          gallant-raster-term nuvio;
+          gallant-raster-term nuvio discord-phoenix;
       };
 
       nixosConfigurations.pc = nixpkgs.lib.nixosSystem {

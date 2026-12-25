@@ -1,4 +1,4 @@
-# Zen, Nuvio, SONE and Discord start in the session.
+# Zen, Nuvio, SONE and both Discords start in the session.
 { pkgs, specialArgs }:
 import ./machine.nix {
   inherit pkgs specialArgs;
@@ -17,6 +17,8 @@ import ./machine.nix {
         ("nuvio", f"{window} | grep -qi nuvio"),
         ("sone", f"{window} | grep -qi sone"),
         ("discord", "journalctl --user -u try-discord | grep -q https://discord.com/app"),
+        # It opens the browser for the login at once, over its own window.
+        ("discord-phoenix", "lilithctl state | grep -q com.discord.libdiscord && journalctl --user -u try-discord-phoenix | grep -q \"first screen (login)\""),
     ], 1):
         with subtest(f"{name} starts"):
             machine.succeed(as_user(f"systemd-run --user --collect --unit=try-{name} {name}"))
@@ -31,5 +33,8 @@ import ./machine.nix {
                 print(machine.execute(as_user(f"journalctl --user -u try-{name} --no-pager | tail -15"))[1])
                 machine.screenshot(f"{number}-{name}")
             machine.execute(as_user(f"systemctl --user stop try-{name}"))
+
+    with subtest("Phoenix found the keyring"):
+        machine.succeed(as_user("journalctl --user -u oo7-daemon | grep -q com.discord.libdiscord"))
   '';
 }
