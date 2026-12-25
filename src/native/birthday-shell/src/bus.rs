@@ -199,16 +199,15 @@ impl Bus {
 
 /// Everything that has arrived.
 pub fn read(app: &mut App) {
-    let mut messages = vec![];
     if let Some(bus) = &app.bus {
         if bus.link.read_write(Some(Duration::ZERO)).is_err() {
             // The session is ending.
             app.bus = None;
             return;
         }
-        messages.extend(std::iter::from_fn(|| bus.link.pop_message()));
     }
-    for m in messages {
+    // To answer one can bring others in, which the socket then does not tell of any more.
+    while let Some(m) = app.bus.as_ref().and_then(|b| b.link.pop_message()) {
         hear(app, &m);
     }
 }
