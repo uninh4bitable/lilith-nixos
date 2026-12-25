@@ -397,6 +397,10 @@ fn find(name: &str, theme_path: &str) -> Option<PathBuf> {
         roots.push(PathBuf::from(theme_path));
     }
     roots.extend([data.join("icons"), "/usr/share/icons".into()]);
+    // What only the user installed is in none of these where every profile has a place of its own.
+    let shared = std::env::var_os("XDG_DATA_DIRS").unwrap_or_default();
+    let shared: Vec<PathBuf> = std::env::split_paths(&shared).collect();
+    roots.extend(shared.iter().map(|d| d.join("icons")));
     for root in &roots {
         for set in &sets {
             for size in sizes {
@@ -417,7 +421,9 @@ fn find(name: &str, theme_path: &str) -> Option<PathBuf> {
             }
         }
     }
-    try_in(Path::new("/usr/share/pixmaps"))
+    std::iter::once(PathBuf::from("/usr/share/pixmaps"))
+        .chain(shared.iter().map(|d| d.join("pixmaps")))
+        .find_map(|d| try_in(&d))
 }
 
 /// The menu has gone: what changes in it is nobody's business any more.
