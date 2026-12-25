@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 17:30:00 -0400
+Subject: [PATCH] windows: the wheel lets a window be born
+
+A window opens where the pointer is, and every step of the wheel counted as a press on it. A press settles an
+opening window at once, so that a click finds it: whoever zoomed the canvas meanwhile saw the window appear out of
+nowhere. The wheel now finds the window, for the zoom or for the client, and the birth goes on. A click settles it as
+before.
+
+What a zoom did to a birth that lived through it (by key or by lilithctl) goes too. Its size was compared at the zoom
+of this frame over that of the last one, so every frame of a zoom looked like a client that had chosen another size,
+and all of it was laid out anew, some 10 ms each time. It keeps the size it began with, also for the picture that is
+taken again when the client draws. And the transitions are stepped after the canvas and the windows have moved, not
+before: they were a frame behind them.
+
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index c40318a..c44555d 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -464,8 +464,10 @@ static bool pointer_points(Monitor *m);
+ static void virtualkeyboard(struct wl_listener *listener, void *data);
+ static void virtualpointer(struct wl_listener *listener, void *data);
+ static Monitor *xytomon(double x, double y);
++/* What asks xytonode(): a pointer that only passes, a button that goes down, or the wheel. */
++enum { PointPasses, PointPresses, PointScrolls };
+ static bool xytonode(double x, double y, struct wlr_surface **psurface,
+-		Client **pc, LayerSurface **pl, double *nx, double *ny, bool press);
++		Client **pc, LayerSurface **pl, double *nx, double *ny, int how);
+ static void canvas_move_window(Client *c, int x, int y);
+ static void snap_edges(Client *c, Monitor *m, int *nx, int *ny);
+ static void resize_magnetically(Client *c, Monitor *m, struct wlr_box *geo);
+@@ -1003,7 +1005,7 @@ axisnotify(struct wl_listener *listener, void *data)
+ 		return;
+ #endif
+ 	click = ClkRoot;
+-	if (xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy, true)) {
++	if (xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy, PointScrolls)) {
+ 		wlr_seat_pointer_notify_clear_focus(seat);
+ 		return;
+ 	}
+@@ -1105,7 +1107,7 @@ buttonpress(struct wl_listener *listener, void *data)
+ #endif
+ 	click = ClkRoot;
+ 	if (xytonode(cursor->x, cursor->y, &surface, &c, &l, &sx, &sy,
+-			event->state == WL_POINTER_BUTTON_STATE_PRESSED)) {
++			event->state == WL_POINTER_BUTTON_STATE_PRESSED ? PointPresses : PointPasses)) {
+ 		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && nshielded < LENGTH(shielded))
+ 			shielded[nshielded++] = event->button;
+ 		wlr_seat_pointer_notify_clear_focus(seat);
+@@ -4269,14 +4271,13 @@ rendermon(struct wl_listener *listener, void *data)
+ 	wlr_output_state_init(&pending);
+ 	wlr_scene_hold(scene);
+ 	pan_anim_step(m);
+-
+-	closeanim_step(m);
+-
+ 	inertia_step(m);
+ 	canvas_inertia_step(m);
+ 	chronos_rest();
+ 
+ 	zoom_frame(m);
++	/* After all that moves the canvas and the windows, or it would be a frame behind them. */
++	closeanim_step(m);
+ 	abyss_frame(m);
+ 	realwall_frame(m);
+ 	tether_frame(m);
+@@ -5397,14 +5398,14 @@ xytomon(double x, double y)
+ 
+ bool
+ xytonode(double x, double y, struct wlr_surface **psurface,
+-		Client **pc, LayerSurface **pl, double *nx, double *ny, bool press)
++		Client **pc, LayerSurface **pl, double *nx, double *ny, int how)
+ {
+ 	struct wlr_scene_node *node, *pnode;
+ 	struct wlr_surface *surface = NULL;
+ 	Client *c = NULL;
+ 	LayerSurface *l = NULL;
+ 	int layer;
+-	bool blocked = false, hole;
++	bool blocked = false, hole, hidden;
+ 
+ 	symbol_hover = NULL;
+ 	hole_hover = NULL;
+@@ -5429,7 +5430,9 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 		}
+ 
+ 		/* A snapshot never accepts client input. An intentional press inside
+-		 * the opening window settles it first, then uses its real hit test.
++		 * the opening window settles it first, then uses its real hit test. The
++		 * wheel finds the window too, but it goes on opening: whoever zooms the
++		 * canvas has the pointer on the window that is just being born.
+ 		 * An overhanging slice or a disappearing window shields the click. */
+ 		if (node->data == &closeanims) {
+ 			CloseAnim *a = node->parent->node.data;
+@@ -5438,12 +5441,17 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 			if (cursor_mode != CurNormal || seat->drag || active_constraint
+ 					|| wlr_seat_pointer_has_grab(seat))
+ 				break;
+-			if (!press || !live || !wlr_box_contains_point(&box, x, y)) {
++			if (how == PointPasses || !live || !wlr_box_contains_point(&box, x, y)) {
+ 				blocked = true;
+ 				break;
+ 			}
+-			openanim_abort(live);
++			if (how == PointPresses)
++				openanim_abort(live);
++			/* Hidden as it is, it is only looked at: nothing of the scene changes. */
++			hidden = !live->scene->node.enabled;
++			live->scene->node.enabled = true;
+ 			node = wlr_scene_node_at(&live->scene->node, x, y, nx, ny);
++			live->scene->node.enabled = !hidden;
+ 			if (!node) {
+ 				blocked = true;
+ 				break;
+diff --git a/src/window_glitch.h b/src/window_glitch.h
+index 00804ac..4bd1578 100644
+--- a/src/window_glitch.h
++++ b/src/window_glitch.h
+@@ -245,12 +245,13 @@ windowfx_ready(void)
+ 	windowfx_leave(was, display);
+ }
+ 
+-/* Draws what the scene shows of a window, without its popups, as large as it is on the output. */
++/* Draws what the scene shows of a window, without its popups, as large as it is on the output, or as it was
++ * there when its transition began: the zoom of since then is that of the whole picture (AscFrame.zoom). */
+ static void
+ windowfx_expose(CloseAnim *a, Client *c, struct wlr_render_pass *pass, struct wlr_scene_node *src,
+ 		double x, double y)
+ {
+-	double s = a->mon->wlr_output->scale;
++	double s = a->mon->wlr_output->scale / (a->zr > 0 ? a->zr : 1);
+ 	struct wlr_box box;
+ 	int w, h;
+ 
+@@ -431,7 +432,7 @@ windowfx_tell(CloseAnim *a)
+ static bool
+ windowfx_layout(CloseAnim *a, Client *c)
+ {
+-	double s = a->mon->wlr_output->scale, z = a->special ? 1 : a->mon->zoom_scale;
++	double s = a->mon->wlr_output->scale, z = a->z0;
+ 	AscWindow o = {
+ 		.x = (int)lround((c->scene->node.x - a->mon->m.x) * s), .y = (int)lround((c->scene->node.y - a->mon->m.y) * s),
+ 		.width = MAX(1, (int)llround(a->w * s)), .height = MAX(1, (int)llround(a->h * s)),
+@@ -645,9 +646,12 @@ windowfx_step(CloseAnim *a, Monitor *m)
+ 
+ 	if (t >= 1.0 || !animations || (c && (c->mon != m || c->isfullscreen)))
+ 		return false;
++	if (!a->special)
++		closeanim_zoom_sync(a, m);
+ 	if (c) {
+-		int w = MAX(1, (int)llround(c->geom.width * (a->special ? 1 : m->zoom_scale / a->zr)));
+-		int h = MAX(1, (int)llround(c->geom.height * (a->special ? 1 : m->zoom_scale / a->zr)));
++		/* At the zoom it began at. That of now would be another size in every frame of a zoom. */
++		int w = MAX(1, (int)llround(c->geom.width * a->z0));
++		int h = MAX(1, (int)llround(c->geom.height * a->z0));
+ 		a->x = c->scene->node.x;
+ 		a->y = c->scene->node.y;
+ 		/* A client may take its first real size only now. */
+@@ -659,8 +663,6 @@ windowfx_step(CloseAnim *a, Monitor *m)
+ 		} else if (a->stale && !windowfx_picture(a, c))
+ 			return false;
+ 	}
+-	if (!a->special)
+-		closeanim_zoom_sync(a, m);
+ 	if (!a->open && !a->bared && a->gone * 1000 > WINDOWFX_SHIELD) {
+ 		a->bared = true;
+ 		queue_pointer_refresh();
