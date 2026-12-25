@@ -134,7 +134,7 @@ fn choices(app: &App, kind: &Kind) -> Vec<String> {
     match kind {
         Pick(all) => all.iter().map(|s| s.to_string()).collect(),
         Screen => std::iter::once(String::new())
-            .chain(app.outputs.iter().map(|o| o.1.clone()))
+            .chain(app.outputs.iter().map(|o| o.name.clone()))
             .collect(),
         Sound(dir) => {
             let dir: PathBuf = theme::xdg("XDG_DATA_HOME", ".local/share")

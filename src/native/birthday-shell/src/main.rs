@@ -199,14 +199,24 @@ pub enum Spot {
     Panel((i32, i32)),
 }
 
+pub struct Monitor {
+    /// In the registry.
+    number: u32,
+    pub name: String,
+    output: WlOutput,
+    size: (i32, i32),
+    /// How long it shows a frame.
+    period: Duration,
+}
+
 pub struct App {
     qh: QueueHandle<App>,
     compositor: WlCompositor,
     shm: WlShm,
     layers: ZwlrLayerShellV1,
     shapes: Option<WpCursorShapeManagerV1>,
-    /// The monitors, by their number in the registry, and the one that the bar is on.
-    pub outputs: Vec<(u32, String, WlOutput)>,
+    /// The monitors, and the one that the bar is on, whose size and period count.
+    pub outputs: Vec<Monitor>,
     home: Option<WlOutput>,
     pub screen: (i32, i32),
     keys: Keys,
@@ -326,14 +336,16 @@ impl App {
         let home = self
             .outputs
             .iter()
-            .find(|o| !want.is_empty() && o.1 == want)
-            .or(self.outputs.first())
-            .map(|o| o.2.clone());
-        if home.is_none() || (self.bar.is_some() && home == self.home) {
+            .find(|o| !want.is_empty() && o.name == want)
+            .or(self.outputs.first());
+        let Some(home) =
+            home.filter(|h| self.bar.is_none() || Some(&h.output) != self.home.as_ref())
+        else {
             return;
-        }
+        };
+        let (home, screen, period) = (home.output.clone(), home.size, home.period);
         self.unseat();
-        self.home = home;
+        (self.home, self.screen, self.period) = (Some(home), screen, period);
         let bar = self.sheet("birthday-bar", (100, body::BAR));
         bar.layer
             .set_exclusive_zone(if self.hides() { 0 } else { BAR });
@@ -360,7 +372,7 @@ impl App {
     /// Has the bar up for something that goes on in its flesh, for so many seconds, even if it was
     /// hidden. None if nobody would see it there.
     fn summon(&mut self, output: &str, long: f32) -> Option<&mut Body> {
-        let here = |o: &(u32, String, WlOutput)| Some(&o.2) == self.home.as_ref() && o.1 == output;
+        let here = |o: &Monitor| Some(&o.output) == self.home.as_ref() && o.name == output;
         if !self.motion()
             || self.panel.is_some()
             || self.host.canvas.covers()
@@ -1303,9 +1315,14 @@ delegate_noop!(App: ignore WpCursorShapeDeviceV1);
 impl App {
     /// Something the compositor has: only the monitors come and go.
     fn met(&mut self, registry: &WlRegistry, number: u32, interface: &str, version: u32) {
-        if interface == "wl_output" && !self.outputs.iter().any(|o| o.0 == number) {
-            let output = registry.bind(number, version.min(4), &self.qh, ());
-            self.outputs.push((number, String::new(), output));
+        if interface == "wl_output" && !self.outputs.iter().any(|o| o.number == number) {
+            self.outputs.push(Monitor {
+                number,
+                name: String::new(),
+                output: registry.bind(number, version.min(4), &self.qh, ()),
+                size: (1920, 1080),
+                period: Duration::from_nanos(16_666_667),
+            });
         }
     }
 }
@@ -1326,8 +1343,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for App {
                 version,
             } => app.met(registry, name, &interface, version),
             wl_registry::Event::GlobalRemove { name } => {
-                if let Some(i) = app.outputs.iter().position(|o| o.0 == name) {
-                    let (.., gone) = app.outputs.remove(i);
+                if let Some(i) = app.outputs.iter().position(|o| o.number == name) {
+                    let gone = app.outputs.remove(i).output;
                     if app.home.as_ref() == Some(&gone) {
                         app.unseat();
                     }
@@ -1362,6 +1379,9 @@ impl Dispatch<WlOutput, ()> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(monitor) = app.outputs.iter_mut().find(|o| o.output == *output) else {
+            return;
+        };
         match event {
             wl_output::Event::Mode {
                 width,
@@ -1369,14 +1389,13 @@ impl Dispatch<WlOutput, ()> for App {
                 refresh,
                 ..
             } => {
-                app.screen = (width, height);
-                app.period = Duration::from_nanos(1_000_000_000_000 / refresh.max(1000) as u64);
-            }
-            wl_output::Event::Name { name } => {
-                if let Some(o) = app.outputs.iter_mut().find(|o| o.2 == *output) {
-                    o.1 = name;
+                monitor.size = (width, height);
+                monitor.period = Duration::from_nanos(1_000_000_000_000 / refresh.max(1000) as u64);
+                if app.home.as_ref() == Some(output) {
+                    (app.screen, app.period) = (monitor.size, monitor.period);
                 }
             }
+            wl_output::Event::Name { name } => monitor.name = name,
             // All is known of it: it may be the one that the settings ask for.
             wl_output::Event::Done if app.bar.is_some() => app.raise(),
             _ => {}
