@@ -21,7 +21,8 @@ pub struct Apps {
     pub list: Vec<Entry>,
     pub genre: usize,
     favourites: HashSet<String>,
-    read: Vec<(PathBuf, Option<SystemTime>)>,
+    /// The directories, where they really are, and when they changed.
+    read: Vec<(PathBuf, Option<PathBuf>, Option<SystemTime>)>,
 }
 
 /// The first that matches: what names a program comes before what half the desktop carries.
@@ -278,16 +279,20 @@ impl Apps {
             .map(str::to_string)
             .collect();
         self.genre = 0;
-        // Reading the entries again only when a directory of them changed.
+        // Reading the entries again only when a directory of them changed. In the Nix store none ever
+        // does and all have the same date: there the link leads to another one.
         let read: Vec<_> = roots()
             .into_iter()
-            .map(|d| (d.clone(), d.metadata().and_then(|m| m.modified()).ok()))
+            .map(|d| {
+                let changed = d.metadata().and_then(|m| m.modified()).ok();
+                (d.clone(), d.canonicalize().ok(), changed)
+            })
             .collect();
         if read == self.read && !self.list.is_empty() {
             return;
         }
         let (mut seen, mut list) = (HashSet::new(), vec![]);
-        for (dir, _) in &read {
+        for (dir, ..) in &read {
             let mut found = vec![];
             walk(dir, "", &mut found);
             for (id, path) in found {
