@@ -13,7 +13,7 @@
     # Few generations: each has a kernel on the EFI partition.
     systemd-boot = { enable = true; configurationLimit = 4; editor = false; };
     efi.canTouchEfiVariables = true;
-    timeout = 3;
+    timeout = 1;
   };
   boot.initrd.availableKernelModules = [ "nvme" "xhci_pci" "usb_storage" "usbhid" "sd_mod" ];
   nixpkgs.hostPlatform = "x86_64-linux";
