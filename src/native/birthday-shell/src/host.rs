@@ -3,6 +3,7 @@
 use crate::App;
 use crate::theme;
 use rustix::fs::inotify;
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -674,6 +675,8 @@ impl Host {
     pub fn stop(&mut self, job: Job) {
         if let Some(i) = self.helpers.iter().position(|h| h.job == job) {
             let mut helper = self.helpers.remove(i);
+            // With what it started itself: `begin` made it the leader of a group.
+            let _ = kill_process_group(Pid::from_child(&helper.child), Signal::KILL);
             let _ = helper.child.kill();
             let _ = helper.child.wait();
         }
