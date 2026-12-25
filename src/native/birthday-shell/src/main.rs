@@ -508,6 +508,10 @@ impl App {
 
     /// The panel has gone, or is going: nothing is kept or followed for it.
     fn leave(&mut self) {
+        if self.host.has(Job::Cover) {
+            // It did not get here, and is wanted again the next time.
+            self.music.covered.clear();
+        }
         for job in [Job::Sound, Job::List, Job::Sight, Job::Cover] {
             self.host.stop(job);
         }
