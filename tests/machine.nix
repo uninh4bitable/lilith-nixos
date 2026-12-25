@@ -1,4 +1,4 @@
-# The desktop as it will be installed, without the hardware of the laptop. Shared by the tests beside it.
+# The desktop as it will be installed, without the hardware of a machine. Shared by the tests beside it.
 { pkgs, specialArgs, name, node ? { }, testScript }:
 let
   inherit (specialArgs) user;

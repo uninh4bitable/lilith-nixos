@@ -14,9 +14,10 @@ install programs one by one, and do not write a configuration of your own.
   runs `sudo nixos-rebuild switch` once. This system asks for the password again.
 - A build that fails: the error names the package; `nix log` shows why. A download that broke off: run it again, what is
   done is kept.
-- `hosts/victus/` is for one laptop (Intel and NVIDIA graphics). On another one, change it before step 3.
-- `hosts/victus/{hardware-configuration,machine}.nix` belong to the machine. They are not in git, so the flake is always
-  named with `path:`, as in `sudo nixos-rebuild boot --flake path:$HOME/Projects/lilith-nixos#victus`.
+- What the hardware needs beyond Mesa, an NVIDIA driver or a printer, goes into `hosts/pc/local/default.nix` before step 3.
+- `hosts/pc/{hardware-configuration,machine}.nix` and `hosts/pc/local/` belong to the machine. They are not in git, so the
+  flake is always named with `path:`, as in `sudo nixos-rebuild boot --flake path:$HOME/Projects/lilith-nixos#pc`.
+- This repository is public: no model, serial number, address or name of a machine in a file that git tracks.
 
 After the restart, in the new session, these say whether all is there:
 
@@ -25,6 +26,5 @@ systemctl --failed; systemctl --user --failed
 lilithctl state | head -n1 | jq .realwall     # on, eye, spinning
 ```
 
-What a virtual machine cannot show, and has to be tried on the laptop: Wi-Fi, Bluetooth, sound, brightness, suspend, an
-external display, the printer, `prime-run`, and that NVIDIA sleeps when nothing uses it
-(`cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status`).
+What a virtual machine cannot show, and has to be tried on the machine: Wi-Fi, Bluetooth, sound, brightness, suspend, an
+external display, and what `hosts/pc/local/` sets up.

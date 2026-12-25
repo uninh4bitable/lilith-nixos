@@ -9,7 +9,7 @@
       package = pkgs.kdePackages.sddm;
       theme = "birthday";
       wayland.enable = true;
-      # On the hybrid GPU Weston takes NVIDIA's EGL and then lights no output: Mesa's only.
+      # Where there are two GPUs Weston may take NVIDIA's EGL and then lights no output: Mesa's only.
       wayland.compositorCommand = lib.concatStringsSep " " [
         "${pkgs.coreutils}/bin/env __EGL_VENDOR_LIBRARY_FILENAMES=/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json"
         "${lib.getExe pkgs.weston} --shell=kiosk"

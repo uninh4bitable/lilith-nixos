@@ -19,13 +19,13 @@ let
   machine = pkgs.writeText "machine.nix" ''{ user = "tool"; hostName = "laptop"; timeZone = "Europe/Madrid"; }'';
   # Evaluated from the same files as in the machine, so that there is nothing left to build in there: it has no network.
   repo = pkgs.runCommand "repo" { } ''
-    cp -r ${../.} $out && chmod -R u+w $out && cp ${hardware} $out/hosts/victus/hardware-configuration.nix
-    cp ${machine} $out/hosts/victus/machine.nix
+    cp -r ${../.} $out && chmod -R u+w $out && cp ${hardware} $out/hosts/pc/hardware-configuration.nix
+    cp ${machine} $out/hosts/pc/machine.nix
   '';
   target = ((import "${repo}/flake.nix").outputs {
     self = { };
     inherit nixpkgs zen-browser;
-  }).nixosConfigurations.victus.config.system.build.toplevel;
+  }).nixosConfigurations.pc.config.system.build.toplevel;
   minimal = (nixpkgs.lib.nixosSystem {
     modules = [
       { nixpkgs.pkgs = pkgs; }

@@ -16,7 +16,7 @@
       system = "x86_64-linux";
       # What install.sh wrote down about the machine it ran on. Not in git.
       machine = { user = "tool"; hostName = "nixos"; timeZone = null; }
-        // nixpkgs.lib.optionalAttrs (builtins.pathExists ./hosts/victus/machine.nix) (import ./hosts/victus/machine.nix);
+        // nixpkgs.lib.optionalAttrs (builtins.pathExists ./hosts/pc/machine.nix) (import ./hosts/pc/machine.nix);
       inherit (machine) user;
       overlay = import ./pkgs;
       pkgs = import nixpkgs {
@@ -34,9 +34,9 @@
           gallant-raster-term nuvio;
       };
 
-      nixosConfigurations.victus = nixpkgs.lib.nixosSystem {
+      nixosConfigurations.pc = nixpkgs.lib.nixosSystem {
         inherit specialArgs;
-        modules = [ { nixpkgs.pkgs = pkgs; } ./modules ./hosts/victus ];
+        modules = [ { nixpkgs.pkgs = pkgs; } ./modules ./hosts/pc ];
       };
 
       # In virtual machines: the desktop from login to lock screen, and install.sh on a minimal one.
@@ -45,7 +45,6 @@
         panels = import ./tests/panels.nix { inherit pkgs specialArgs; };
         mechanics = import ./tests/mechanics.nix { inherit pkgs specialArgs; };
         apps = import ./tests/apps.nix { inherit pkgs specialArgs; };
-        printer = import ./tests/printer.nix { inherit pkgs specialArgs; };
         install = import ./tests/install.nix { inherit pkgs nixpkgs zen-browser; };
       };
     };

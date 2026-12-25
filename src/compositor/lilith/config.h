@@ -59,7 +59,7 @@ palette_apply(void)
  * Fields: { name (NULL = any output), scale, transform, x, y (-1 = automatic),
  *           resx, resy, refresh (custom mode only), mode (index into the output's
  *           mode list; -1 = custom mode), adaptive sync }
- * Mode 0 is the output's preferred mode (1920x1080@144 on the laptop panel);
+ * Mode 0 is the output's preferred mode;
  * adaptive sync off, the Lilith default. */
 static const MonitorRule monrules[] = {
 	/* scripts/lilith/sandbox.sh: headless output at the panel's size, for screenshots. */

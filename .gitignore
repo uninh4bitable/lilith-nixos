@@ -3,3 +3,4 @@ result-*
 *.qcow2
 hosts/*/hardware-configuration.nix
 hosts/*/machine.nix
+hosts/*/local/

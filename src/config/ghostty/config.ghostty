@@ -31,7 +31,7 @@ scrollback-limit-bytes = 10000000
 
 # The guts of Birthday around the text, in two passes: guts.glsl finds them, flesh.glsl prints them. They
 # creep while the terminal draws, and at rest nothing runs. `true` would move the focused window all the
-# time, at some 23 % of the Intel GPU. The second one is named in colors.ghostty: it wears the theme.
+# time, at some 23 % of a small GPU. The second one is named in colors.ghostty: it wears the theme.
 custom-shader = guts.glsl
 custom-shader-animation = false
 

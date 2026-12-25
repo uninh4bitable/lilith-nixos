@@ -11,7 +11,7 @@
 #   ./install.sh --offline   does not look for the network: everything is in the Nix store already
 set -Eeuo pipefail
 
-HOST=victus
+HOST=pc
 REPO=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 DEST=$HOME/Projects/lilith-nixos # where `rebuild` and `upd` look for it
 LOG=${XDG_STATE_HOME:-$HOME/.local/state}/lilith-nixos/install.log
@@ -72,11 +72,12 @@ fi
 
 # ------------------------------------------------------------------
 phase 2 hardware
-pci() { cat "/sys/bus/pci/devices/$1/vendor" 2> /dev/null || true; }
-if [[ $(pci 0000:00:02.0) == 0x8086 && $(pci 0000:01:00.0) == 0x10de ]]; then
-  ok "Intel graphics for the screen, NVIDIA asleep until it is asked for (prime-run)"
+if [[ -f $REPO/hosts/$HOST/local/default.nix ]]; then
+  ok "drivers and devices: as in hosts/$HOST/local"
+elif grep -qs 0x10de /sys/bus/pci/drivers/nouveau/*/vendor /sys/class/drm/card*/device/vendor; then
+  warn "an NVIDIA card: it gets the free driver, unless hosts/$HOST/local/default.nix asks for its own"
 else
-  warn "the graphics are not those of the laptop that hosts/$HOST/default.nix is written for: look at it before you restart"
+  ok "graphics: the drivers of Mesa"
 fi
 if [[ -f /etc/nixos/hardware-configuration.nix ]]; then
   ok "disks: as in /etc/nixos/hardware-configuration.nix"
@@ -99,7 +100,7 @@ if ((!DRY)); then
   (while sleep 50; do sudo -n -v 2> /dev/null && kill -0 "$$" 2> /dev/null || exit 0; done) &
   trap 'kill %1 2> /dev/null || true' EXIT
   if [[ ! $REPO -ef $DEST ]]; then mkdir -p "$HOME/Projects" && cp -a "$REPO" "$DEST"; fi
-  # Of this machine only: neither file is in git.
+  # Of this machine only: neither file is in git, nor is local/ beside them.
   here=$DEST/hosts/$HOST
   if [[ -f /etc/nixos/hardware-configuration.nix ]]; then
     cat /etc/nixos/hardware-configuration.nix > "$here/hardware-configuration.nix"
@@ -113,7 +114,7 @@ ok "the repository stays in ${DEST/#$HOME/\~}"
 
 # ------------------------------------------------------------------
 phase 4 system
-say "what nixpkgs has is downloaded, the rest is compiled here: Lilith, Birthday, the NVIDIA module"
+say "what nixpkgs has is downloaded, the rest is compiled here: Lilith, Birthday"
 offline=()
 if ((OFFLINE)); then offline=(--offline); fi
 run sudo nixos-rebuild boot --install-bootloader "${offline[@]}" --flake "path:$DEST#$HOST"

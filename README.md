@@ -6,8 +6,8 @@ The Lilith compositor and the Birthday shell as a complete NixOS system, and not
 |---|---|
 | `src/` | the source: Lilith's and wlroots' patches, the Rust programs, the config files, the login theme |
 | `pkgs/` | what nixpkgs does not have: Lilith, Birthday, Nuvio, Gallant, the cursor, the login theme |
-| `modules/` | the system: `base` · `desktop` · `dotfiles` · `login` · `apps` · `shell` · `input-method` · `printer` |
-| `hosts/victus/` | this laptop: GPUs, boot loader, disks |
+| `modules/` | the system: `base` · `desktop` · `dotfiles` · `login` · `apps` · `shell` · `input-method` |
+| `hosts/pc/` | the machine: boot loader, and what is not in git, its disks, name, drivers and devices |
 | `tests/` | virtual machines that boot the desktop and run the installer |
 
 ## Install
@@ -50,6 +50,11 @@ Then give it the address of this repository. `CLAUDE.md` tells it the rest.
 
 On NixOS a script installs no packages one by one: this repository says what the system is, and `nixos-rebuild` makes it so.
 
+### Drivers and devices
+
+What only one machine has goes into `hosts/pc/local/default.nix`, a NixOS module that git ignores: the driver of an NVIDIA
+card, a printer, rules for a keyboard. Without it the graphics are Mesa's. Keep a copy of that folder, it is nowhere else.
+
 ## Every day
 
 | | |
@@ -70,7 +75,6 @@ nix build -L .#checks.x86_64-linux.desktop    # login, keys, panels, lock screen
 nix build -L .#checks.x86_64-linux.panels     # Real Wall, and what every key opens
 nix build -L .#checks.x86_64-linux.mechanics  # groups, tethers, the black hole, wormholes, undo, canvas
 nix build -L .#checks.x86_64-linux.apps       # Zen, Nuvio, SONE, Discord
-nix build -L .#checks.x86_64-linux.printer
 nix build -L .#checks.x86_64-linux.install    # install.sh on a minimal NixOS, up to the login screen
 ```
 
