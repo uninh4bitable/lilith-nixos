@@ -20,7 +20,9 @@
   xdg.sounds.enable = false;
 
   boot.kernelPackages = pkgs.linuxPackages_zen;
-  boot.kernelParams = [ "quiet" "loglevel=3" "zswap.enabled=0" ];
+  boot.kernelParams = [ "quiet" "zswap.enabled=0" ];
+  # NixOS adds a loglevel of its own after these, and the last one counts.
+  boot.consoleLogLevel = lib.mkDefault 3;
   zramSwap = { enable = true; algorithm = "zstd"; memoryMax = 4 * 1024 * 1024 * 1024; priority = 100; };
 
   networking.networkmanager.enable = true;
