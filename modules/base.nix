@@ -28,6 +28,8 @@
   networking.networkmanager.enable = true;
   # Nothing waits for the network at boot.
   systemd.services.NetworkManager-wait-online.enable = false;
+  # Nor for NetworkManager to find its devices, which holds back the login screen: that it runs is enough.
+  systemd.services.NetworkManager.serviceConfig.Type = "exec";
   hardware.bluetooth.enable = true;
   hardware.enableRedistributableFirmware = true;
 
