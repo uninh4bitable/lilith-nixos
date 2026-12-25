@@ -718,7 +718,9 @@ impl App {
         }
         self.tell(&sheet);
         sheet.calm = self.motion() && self.body.as_ref().is_some_and(|b| !b.moving());
-        sheet.show(&self.shm, &self.qh, &self.inks, self.repaint);
+        if sheet.show(&self.shm, &self.qh, &self.inks, self.repaint) {
+            self.repaint = false;
+        }
         self.bar = Some(sheet);
         if let Some(file) = wants {
             lists::look(self, &file);
@@ -915,7 +917,6 @@ impl App {
                 self.draw();
             }
         }
-        self.repaint = false;
     }
 
     fn press(&mut self, code: u32) {
