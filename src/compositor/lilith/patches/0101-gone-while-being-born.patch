@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 18:10:00 -0400
+Subject: [PATCH] special: a window that goes while it is being born
+
+The birth of a special window kept its client after the window was unmapped, unless it was the last one. The updater of
+Discord closes right when the main window opens, so the end of its birth revealed a freed scene node and Lilith crashed.
+
+---
+diff --git a/src/special.h b/src/special.h
+index 55d9d6a..9c688ec 100644
+--- a/src/special.h
++++ b/src/special.h
+@@ -481,6 +481,8 @@ special_unmap(Client *c)
+ 	bool last = special.windows.next == &c->link && special.windows.prev == &c->link;
+ 	if (special.glide.client == c)
+ 		special.glide.client = NULL;
++	/* Its birth would end on a window that is gone, when another one keeps the overlay up. */
++	openanim_abort(c);
+ 	if (last) {
+ 		special.pending = special.wanted = false;
+ 		special_display(false);

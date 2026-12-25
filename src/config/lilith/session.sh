@@ -79,6 +79,9 @@ if [[ -z "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" && -r "$mesa_egl" ]] && ! drm_use
   export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa_egl"
 fi
 
+# What Super+D shows above the canvas, by the name of its window, and what starts it.
+export LILITH_SPECIAL="com.discord.libdiscord discord-phoenix"
+
 # Host-only additions (other GPUs, debugging): KEY=value lines, kept out of the repo.
 if [[ -r "$CONF/session.local" ]]; then
   set -a
