@@ -104,6 +104,13 @@ pkgs.testers.runNixOSTest {
             print(new.succeed("systemctl --failed --no-pager; ls /boot/loader/entries"))
             new.fail("systemctl --failed --no-legend | grep .")
             new.screenshot("login")
+        with subtest("a generation that is gone leaves the boot menu"):
+            new.succeed("nix-collect-garbage --delete-old", timeout=300)
+            assert int(new.succeed("ls /boot/loader/entries | grep -c nixos")) > 1
+            new.succeed("systemctl start nix-gc", timeout=300)
+            entries = new.succeed("grep -h ^options /boot/loader/entries/nixos*")
+            print(entries)
+            assert entries.count("init=") == 1 and "${target}" in entries, entries
     finally:
         new.crash()
   '';

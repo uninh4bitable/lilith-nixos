@@ -81,6 +81,6 @@ alias ..='cd ..' ...='cd ../..' ....='cd ../../..'
 # The system is this flake: `upd` moves it to today's packages, `cleanup` drops the generations before this one.
 alias rebuild='nixos-rebuild switch --sudo --flake path:$HOME/Projects/lilith-nixos#pc'
 alias upd='nix flake update --flake ~/Projects/lilith-nixos && rebuild'
-alias cleanup='sudo nix-collect-garbage --delete-old'
+alias cleanup='sudo nix-collect-garbage --delete-old && sudo /nix/var/nix/profiles/system/bin/switch-to-configuration boot'
 
 unfunction has

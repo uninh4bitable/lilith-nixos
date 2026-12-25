@@ -10,6 +10,8 @@
     gc = { automatic = true; dates = "weekly"; options = "--delete-older-than 14d"; };
     channel.enable = false;
   };
+  # A generation that is gone leaves the boot menu too, not only the store.
+  systemd.services.nix-gc.postStart = "/nix/var/nix/profiles/system/bin/switch-to-configuration boot";
 
   # What NixOS adds by itself and nobody here uses.
   environment.defaultPackages = [ ];
