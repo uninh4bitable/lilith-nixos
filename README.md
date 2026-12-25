@@ -6,7 +6,7 @@ The Lilith compositor and the Birthday shell as a complete NixOS system, and not
 |---|---|
 | `src/` | the source: Lilith's and wlroots' patches, the Rust programs, the config files, the login theme |
 | `pkgs/` | what nixpkgs does not have: Lilith, Birthday, Nuvio, Gallant, the cursor, the login theme |
-| `modules/` | the system: `base` · `desktop` · `dotfiles` · `login` · `apps` · `shell` · `input-method` |
+| `modules/` | the system: `base` · `desktop` · `dotfiles` · `login` · `apps` · `shell` · `input-method` · `keyring` |
 | `hosts/pc/` | the machine: boot loader, and what is not in git, its disks, name, drivers and devices |
 | `tests/` | virtual machines that boot the desktop and run the installer |
 
@@ -75,6 +75,7 @@ nix build -L .#checks.x86_64-linux.desktop    # login, keys, panels, lock screen
 nix build -L .#checks.x86_64-linux.panels     # Real Wall, and what every key opens
 nix build -L .#checks.x86_64-linux.mechanics  # groups, tethers, the black hole, wormholes, undo, canvas
 nix build -L .#checks.x86_64-linux.apps       # Zen, Nuvio, SONE, Discord
+nix build -L .#checks.x86_64-linux.keyring    # a secret is kept, and nothing runs before one is asked for
 nix build -L .#checks.x86_64-linux.install    # install.sh on a minimal NixOS, up to the login screen
 ```
 
