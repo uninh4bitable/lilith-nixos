@@ -24,7 +24,6 @@ in
     (link ".config/cava/config_base" "config/cava/config_base")
     (link ".config/cava/shaders" "config/cava/shaders")
     (link ".config/fastfetch/config.jsonc" "config/fastfetch/config.jsonc")
-    (link ".config/fastfetch/fastfetch.png" "config/fastfetch/fastfetch.png")
     (link ".config/gtk-3.0/settings.ini" "config/gtk-3.0/settings.ini")
     (link ".config/gtk-4.0/settings.ini" "config/gtk-4.0/settings.ini")
     (link ".config/qt6ct/qt6ct.conf" "config/qt6ct/qt6ct.conf")

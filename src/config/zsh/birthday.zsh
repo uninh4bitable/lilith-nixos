@@ -83,19 +83,4 @@ alias rebuild='nixos-rebuild switch --sudo --flake path:$HOME/Projects/lilith-ni
 alias upd='nix flake update --flake ~/Projects/lilith-nixos && rebuild'
 alias cleanup='sudo nix-collect-garbage --delete-old'
 
-# fastfetch beside the picture in its folder, in letters.
-if has jp2a && has fastfetch; then
-  fetch() {
-    local -a art info
-    local -i i
-    art=("${(@f)$(jp2a --colors --width=45 ${XDG_CONFIG_HOME:-$HOME/.config}/fastfetch/fastfetch.png 2> /dev/null)}")
-    (( $#art > 1 )) || { command fastfetch; return }
-    info=("${(@f)$(command fastfetch --logo none --pipe false)}")
-    for (( i = 1; i <= $#art || i <= $#info; i++ )); do
-      print -r -- " $art[i]"$'\e[0m\e[50G'"$info[i]"
-    done
-  }
-  alias fastfetch=fetch
-fi
-
 unfunction has

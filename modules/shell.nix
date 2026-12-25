@@ -7,5 +7,5 @@
     enableGlobalCompInit = false;
     promptInit = "";
   };
-  environment.systemPackages = with pkgs; [ starship fzf eza bat ugrep fastfetch jp2a cava git nano unzip ];
+  environment.systemPackages = with pkgs; [ starship fzf eza bat ugrep fastfetch cava git nano unzip ];
 }

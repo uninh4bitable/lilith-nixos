@@ -22,7 +22,7 @@ import ./machine.nix {
         print(machine.succeed(as_user("systemctl --user --failed --no-pager; systemctl --failed --no-pager")))
 
     with subtest("no program is missing"):
-        for name in "lilithctl birthdayctl birthday-audio birthday-caffeine birthday-parasite mpvpaper matugen magick ffmpeg ffprobe socat wl-copy wl-paste cliphist grim slurp imv notify-send playerctl brightnessctl pavucontrol pactl paplay python3 jq curl gsettings busctl xdg-open pgrep pkill setsid gpu-screen-recorder gamemoded cava nmcli bluetoothctl fcitx5 thunar ghostty zen-browser sone discord nuvio fastfetch starship fzf eza bat ugrep jp2a".split():
+        for name in "lilithctl birthdayctl birthday-audio birthday-caffeine birthday-parasite mpvpaper matugen magick ffmpeg ffprobe socat wl-copy wl-paste cliphist grim slurp imv notify-send playerctl brightnessctl pavucontrol pactl paplay python3 jq curl gsettings busctl xdg-open pgrep pkill setsid gpu-screen-recorder gamemoded cava nmcli bluetoothctl fcitx5 thunar ghostty zen-browser sone discord nuvio fastfetch starship fzf eza bat ugrep".split():
             status, _ = machine.execute(as_user(f"command -v {name}"))
             if status != 0:
                 raise Exception(f"{name} is missing")
