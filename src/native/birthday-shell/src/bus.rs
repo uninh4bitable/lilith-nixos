@@ -259,7 +259,8 @@ fn hear(app: &mut App, m: &Message) {
         MessageType::Signal => match member.as_str() {
             "NameOwnerChanged" => {
                 let (name, new) = (
-                    args[0].str().to_string(),
+                    // Anybody can send a signal of this name, also an empty one.
+                    args.first().map_or("", V::str).to_string(),
                     args.get(2).map_or("", V::str).to_string(),
                 );
                 if name.starts_with(music::PREFIX) {
