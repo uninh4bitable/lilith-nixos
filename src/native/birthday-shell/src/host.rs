@@ -287,6 +287,9 @@ impl Host {
         if dirty && let Some(b) = &mut app.bar {
             b.dirty = true;
         }
+        if dirty && !app.motion() && app.is(crate::Mode::Clock) {
+            app.touch_quietly();
+        }
     }
 
     /// Says once when the battery passes each of these on its way down.

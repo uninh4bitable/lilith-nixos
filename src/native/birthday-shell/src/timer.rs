@@ -97,6 +97,10 @@ pub fn tick(app: &mut App) {
                 app.open(Mode::Timer);
             }
         }
+        if !app.motion() && app.is(Mode::Timer) {
+            // Otherwise a panel is written again anyway.
+            app.touch_quietly();
+        }
         app.redraw_bar();
     }
     if let Some((since, again)) = app.timer.rung {
