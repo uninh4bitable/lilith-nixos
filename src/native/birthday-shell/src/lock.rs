@@ -1281,8 +1281,10 @@ impl Dispatch<WlKeyboard, ()> for Lock {
                 lock.stir();
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                // At 0 no key repeats: not for as long as anybody holds one.
+                let delay = if rate == 0 { i32::MAX } else { delay.max(1) };
                 lock.repeat = (
-                    Duration::from_millis(delay.max(1) as u64),
+                    Duration::from_millis(delay as u64),
                     Duration::from_millis(1000 / rate.clamp(1, 200) as u64),
                 );
             }

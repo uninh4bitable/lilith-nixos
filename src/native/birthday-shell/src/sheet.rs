@@ -204,8 +204,15 @@ impl<R: Role> Sheet<R> {
         }
     }
 
-    /// Shows the grid. Nothing is sent when no cell of it changed.
-    pub fn show<D: Hears>(&mut self, shm: &WlShm, qh: &QueueHandle<D>, inks: &Palette, all: bool) {
+    /// Shows the grid. Nothing is sent when no cell of it changed. False if there was no buffer to
+    /// draw it in: then it is still to be done.
+    pub fn show<D: Hears>(
+        &mut self,
+        shm: &WlShm,
+        qh: &QueueHandle<D>,
+        inks: &Palette,
+        all: bool,
+    ) -> bool {
         self.dirty = false;
         let (w, h, (wide, high)) = (self.grid.w, self.grid.h, self.size);
         let first = self.shown.len() != w * h;
@@ -213,14 +220,14 @@ impl<R: Role> Sheet<R> {
             self.shown = vec![Cell::default(); w * h];
         }
         if !first && !all && self.grid.cells == self.shown {
-            return;
+            return true;
         }
         let slot = match self.buffers.iter().position(|b| !b.busy) {
             Some(i) => i,
             None if self.buffers.len() < 3 && self.add(shm, qh).is_ok() => self.buffers.len() - 1,
             None => {
                 self.dirty = true;
-                return;
+                return false;
             }
         };
         let buffer = &mut self.buffers[slot];
@@ -267,6 +274,7 @@ impl<R: Role> Sheet<R> {
             self.ready = false;
         }
         self.surface.commit();
+        true
     }
 }
 

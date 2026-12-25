@@ -57,6 +57,13 @@ pub struct Tray {
     pub owner: String,
     pub menu: Vec<Entry>,
     pub way: Vec<i32>,
+    /// What the bus was asked to tell of that menu.
+    follows: Option<String>,
+}
+
+/// The bus tells when this one leaves.
+fn leaving(to: &str) -> String {
+    format!("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{to}'")
 }
 
 impl Tray {
@@ -138,6 +145,7 @@ fn signal(app: &App, name: &str, id: &str) {
 fn came(app: &mut App, to: &str, path: &str) {
     let id = format!("{to}{path}");
     if !app.tray.items.iter().any(|i| i.id == id) {
+        let known = app.tray.items.iter().any(|i| i.to == to);
         app.tray.items.push(Item {
             id: id.clone(),
             to: to.into(),
@@ -145,10 +153,8 @@ fn came(app: &mut App, to: &str, path: &str) {
             quiet: true,
             ..Default::default()
         });
-        if let Some(bus) = &app.bus {
-            bus.follow(&format!(
-                "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{to}'"
-            ));
+        if let Some(bus) = app.bus.as_ref().filter(|_| !known) {
+            bus.follow(&leaving(to));
         }
         signal(app, "StatusNotifierItemRegistered", &id);
     }
@@ -162,15 +168,20 @@ fn look(app: &mut App, id: &str) {
 }
 
 pub fn gone(app: &mut App, name: &str) {
-    let ids: Vec<String> = app
+    let all: Vec<(String, String)> = app
         .tray
         .items
         .iter()
         .filter(|i| i.to == name || i.id == name)
-        .map(|i| i.id.clone())
+        .map(|i| (i.id.clone(), i.to.clone()))
         .collect();
-    for id in ids {
+    for (id, to) in all {
         app.tray.items.retain(|i| i.id != id);
+        if !app.tray.items.iter().any(|i| i.to == to)
+            && let Some(bus) = &app.bus
+        {
+            bus.unfollow(&leaving(&to));
+        }
         if app.tray.owner == id && app.is(Mode::Menu) {
             app.close();
         }
@@ -386,6 +397,10 @@ fn find(name: &str, theme_path: &str) -> Option<PathBuf> {
         roots.push(PathBuf::from(theme_path));
     }
     roots.extend([data.join("icons"), "/usr/share/icons".into()]);
+    // What only the user installed is in none of these where every profile has a place of its own.
+    let shared = std::env::var_os("XDG_DATA_DIRS").unwrap_or_default();
+    let shared: Vec<PathBuf> = std::env::split_paths(&shared).collect();
+    roots.extend(shared.iter().map(|d| d.join("icons")));
     for root in &roots {
         for set in &sets {
             for size in sizes {
@@ -406,7 +421,16 @@ fn find(name: &str, theme_path: &str) -> Option<PathBuf> {
             }
         }
     }
-    try_in(Path::new("/usr/share/pixmaps"))
+    std::iter::once(PathBuf::from("/usr/share/pixmaps"))
+        .chain(shared.iter().map(|d| d.join("pixmaps")))
+        .find_map(|d| try_in(&d))
+}
+
+/// The menu has gone: what changes in it is nobody's business any more.
+pub fn closed(app: &mut App) {
+    if let (Some(rule), Some(bus)) = (app.tray.follows.take(), &app.bus) {
+        bus.unfollow(&rule);
+    }
 }
 
 pub fn press(app: &mut App, id: &str, second: bool) {
@@ -419,8 +443,11 @@ pub fn press(app: &mut App, id: &str, second: bool) {
             return app.close();
         }
         (app.tray.owner, app.tray.menu, app.tray.way) = (id.into(), vec![], vec![]);
+        closed(app);
         if let Some(bus) = &mut app.bus {
-            bus.follow(&format!("type='signal',sender='{to}',interface='{MENU}'"));
+            let rule = format!("type='signal',sender='{to}',interface='{MENU}'");
+            bus.follow(&rule);
+            app.tray.follows = Some(rule);
             bus.send(method(&to, &menu, MENU, "AboutToShow").map(|m| m.append1(0i32)));
         }
         return fetch(app);

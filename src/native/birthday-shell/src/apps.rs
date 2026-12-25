@@ -21,7 +21,8 @@ pub struct Apps {
     pub list: Vec<Entry>,
     pub genre: usize,
     favourites: HashSet<String>,
-    read: Vec<(PathBuf, Option<SystemTime>)>,
+    /// The directories, where they really are, and when they changed.
+    read: Vec<(PathBuf, Option<PathBuf>, Option<SystemTime>)>,
 }
 
 /// The first that matches: what names a program comes before what half the desktop carries.
@@ -136,6 +137,23 @@ fn command(exec: &str) -> String {
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What a favourite is known by: its command, without the hash and the version of a package in the Nix
+/// store, which are others after every update.
+fn mark(exec: &str) -> String {
+    const STORE: &str = "/nix/store/";
+    let (mut out, mut rest) = (String::new(), exec);
+    while let Some((before, after)) = rest.split_once(STORE) {
+        out.push_str(before);
+        let end = after.find('/').unwrap_or(after.len());
+        let name = after[..end].split_once('-').map_or("", |n| n.1);
+        let digit = |i: usize| name[i + 1..].starts_with(|c: char| c.is_ascii_digit());
+        let version = name.match_indices('-').find(|(i, _)| digit(*i));
+        out.push_str(&name[..version.map_or(name.len(), |v| v.0)]);
+        rest = &after[end..];
+    }
+    out + rest
 }
 
 fn parse(text: &str) -> Option<Entry> {
@@ -275,19 +293,23 @@ impl Apps {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::to_string)
+            .map(mark)
             .collect();
         self.genre = 0;
-        // Reading the entries again only when a directory of them changed.
+        // Reading the entries again only when a directory of them changed. In the Nix store none ever
+        // does and all have the same date: there the link leads to another one.
         let read: Vec<_> = roots()
             .into_iter()
-            .map(|d| (d.clone(), d.metadata().and_then(|m| m.modified()).ok()))
+            .map(|d| {
+                let changed = d.metadata().and_then(|m| m.modified()).ok();
+                (d.clone(), d.canonicalize().ok(), changed)
+            })
             .collect();
         if read == self.read && !self.list.is_empty() {
             return;
         }
         let (mut seen, mut list) = (HashSet::new(), vec![]);
-        for (dir, _) in &read {
+        for (dir, ..) in &read {
             let mut found = vec![];
             walk(dir, "", &mut found);
             for (id, path) in found {
@@ -307,7 +329,7 @@ impl Apps {
     }
 
     pub fn favourite(&self, i: usize) -> bool {
-        self.favourites.contains(&self.list[i].exec)
+        self.favourites.contains(&mark(&self.list[i].exec))
     }
 
     pub fn find(&self, query: &str) -> Vec<usize> {
@@ -329,7 +351,7 @@ impl Apps {
     }
 
     pub fn flip_favourite(&mut self, i: usize) {
-        let exec = self.list[i].exec.clone();
+        let exec = mark(&self.list[i].exec);
         if !self.favourites.remove(&exec) {
             self.favourites.insert(exec);
         }
@@ -351,5 +373,20 @@ impl Apps {
         }
         let quoted = entry.exec.replace('\'', "'\\''");
         host.spawn(&format!("exec ghostty -e sh -c '{quoted}'"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark;
+
+    #[test]
+    fn a_favourite_outlives_an_update() {
+        let hash = "z7mqj5wjpniq48psybi9zrknlxx5bmip";
+        let of = |version: &str| format!("\"/nix/store/{hash}-a-b{version}/bin/.a-wrapped\" --x");
+        assert_eq!(mark(&of("-0.24.0")), "\"a-b/bin/.a-wrapped\" --x");
+        assert_eq!(mark(&of("-0.24.0")), mark(&of("-1.0")));
+        assert_eq!(mark(&mark(&of(""))), mark(&of("-2")));
+        assert_eq!(mark("firefox --new-window"), "firefox --new-window");
     }
 }

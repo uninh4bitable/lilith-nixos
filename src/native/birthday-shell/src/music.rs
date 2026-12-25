@@ -64,7 +64,7 @@ pub struct Music {
     /// The cover, the one thing that is shown as it is: which one, and how many there have been.
     pub cover: Option<Rc<Picture>>,
     pub turn: u8,
-    covered: String,
+    pub covered: String,
 }
 
 /// In cells, which makes it square.

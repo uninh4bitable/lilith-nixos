@@ -278,6 +278,11 @@ def first_damaged_pts(partial):
     return None if cut is None else max(0.0, cut - start)
 
 
+def keep_as_is(partial, final_path):
+    """A recording that can be played but not remuxed, as on a full disk, is kept the way it is."""
+    return publish(final_path, partial) if ffprobe(partial) else None
+
+
 def salvage(partial, final_path):
     """Remux what a killed recording left into a regular MP4. Returns the final path or None."""
     if not os.path.exists(partial) or os.path.getsize(partial) == 0:
@@ -296,14 +301,14 @@ def salvage(partial, final_path):
             timeout=600, text=True)
     except (OSError, subprocess.SubprocessError) as e:
         log("salvage failed to run ffmpeg:", e)
-        return None
+        return keep_as_is(partial, final_path)
     if r.returncode != 0 or ffprobe(tmp) is None:
         log("salvage failed:", r.stderr.strip()[-400:])
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        return None
+        return keep_as_is(partial, final_path)
     saved = publish(final_path, tmp)
     os.unlink(partial)
     return saved
@@ -1018,6 +1023,9 @@ def find_partials(directory):
 
 def cmd_rescue(args):
     if unit_active():
+        return 0
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        # Nothing can be said about them, least of all that they are beyond help.
         return 0
     directory = args.dir or videos_dir()
     for partial in find_partials(directory):

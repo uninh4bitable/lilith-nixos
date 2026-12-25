@@ -92,7 +92,13 @@ pub fn probed(app: &mut App, bytes: &[u8]) {
         );
     }
     if std::mem::take(&mut app.capture.wanted) {
-        start(app);
+        if app.capture.probe["videosDir"].is_string() {
+            start(app);
+        } else {
+            // It would only be asked the same again.
+            app.capture.error = "EIO: screen-recorder.py".into();
+            app.flash("rec: EIO");
+        }
     }
     app.touch_quietly();
 }

@@ -171,6 +171,12 @@ impl Bus {
         self.send(method(DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch").map(|m| m.append1(rule)));
     }
 
+    pub fn unfollow(&self, rule: &str) {
+        self.send(
+            method(DBUS, "/org/freedesktop/DBus", DBUS, "RemoveMatch").map(|m| m.append1(rule)),
+        );
+    }
+
     pub fn own(&self, name: &str) {
         // Queued: whoever has it now hands it over when it leaves.
         self.send(
@@ -199,16 +205,15 @@ impl Bus {
 
 /// Everything that has arrived.
 pub fn read(app: &mut App) {
-    let mut messages = vec![];
     if let Some(bus) = &app.bus {
         if bus.link.read_write(Some(Duration::ZERO)).is_err() {
             // The session is ending.
             app.bus = None;
             return;
         }
-        messages.extend(std::iter::from_fn(|| bus.link.pop_message()));
     }
-    for m in messages {
+    // To answer one can bring others in, which the socket then does not tell of any more.
+    while let Some(m) = app.bus.as_ref().and_then(|b| b.link.pop_message()) {
         hear(app, &m);
     }
 }
@@ -259,7 +264,8 @@ fn hear(app: &mut App, m: &Message) {
         MessageType::Signal => match member.as_str() {
             "NameOwnerChanged" => {
                 let (name, new) = (
-                    args[0].str().to_string(),
+                    // Anybody can send a signal of this name, also an empty one.
+                    args.first().map_or("", V::str).to_string(),
                     args.get(2).map_or("", V::str).to_string(),
                 );
                 if name.starts_with(music::PREFIX) {
