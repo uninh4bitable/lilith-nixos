@@ -1,6 +1,7 @@
 //! What the shell hears from the rest of the machine: the compositor, the processor and memory, the
 //! files it follows and the helpers it runs.
 use crate::App;
+use crate::body::{Cord, Labour, Stem};
 use crate::theme;
 use rustix::fs::inotify;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -510,14 +511,41 @@ impl Host {
                 let (long, size) = (number(&v["seconds"], 0.0), number(&v["size"], 0.0));
                 let side = number(&v["x"], 0.0);
                 let output = v["output"].as_str().unwrap_or_default();
+                let part = |v: &Value| v.as_f64().filter(|n| n.is_finite());
+                let share = |v: &Value| part(v).map(|n| n.clamp(0.0, 1.0) as f32);
+                let stem = |v: &Value| {
+                    let bites = v[4].as_array();
+                    Some(Stem {
+                        x: part(&v[0])? as f32,
+                        r: part(&v[1])? as f32,
+                        from: share(&v[2])?,
+                        to: share(&v[3])?,
+                        bites: bites
+                            .into_iter()
+                            .flatten()
+                            .take(8)
+                            .filter_map(share)
+                            .collect(),
+                    })
+                };
+                let cord = if v["caul"] == true {
+                    Cord::Caul(number(&v["base"], 340.0) as f32)
+                } else if let Some(roots) = v["roots"].as_array() {
+                    Cord::Roots(roots.iter().take(12).filter_map(stem).collect())
+                } else {
+                    Cord::Unknown
+                };
                 // Nobody waits for one that takes longer.
-                return app.labour(
-                    output,
-                    v["opens"] == true,
-                    long.clamp(0.0, 5.0) as f32,
-                    size as f32,
-                    side as f32,
-                );
+                let labour = Labour {
+                    id: v["id"].as_i64(),
+                    opens: v["opens"] == true,
+                    long: long.clamp(0.0, 5.0) as f32,
+                    much: size as f32,
+                    side: side as f32,
+                    beat: part(&v["beat"]).map(|b| b as f32),
+                    cord,
+                };
+                return app.labour(output, labour);
             }
             Some("launch") => return app.expect(v["output"].as_str().unwrap_or_default()),
             Some("state") => {

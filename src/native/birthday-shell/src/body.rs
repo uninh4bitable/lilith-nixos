@@ -225,6 +225,8 @@ struct Strand {
 /// A window comes out of it, or goes into it (compositor/lilith, window_ascii.h): its guts are there
 /// already, and this is what that does to the rest of it.
 struct Throe {
+    /// Which window, if somebody said.
+    id: Option<i64>,
     opens: bool,
     age: f32,
     long: f32,
@@ -234,6 +236,10 @@ struct Throe {
     side: f32,
     /// Which of its cramps is next.
     next: usize,
+    /// It is told when something goes through its guts, and does not have to guess.
+    told: bool,
+    /// When the heart of the guts beat, counted from the beginning.
+    beat: Option<f32>,
 }
 
 /// When it cramps, in parts of the whole, and how hard. What it eats arrives in lumps, the largest
@@ -258,6 +264,146 @@ const FEAST: [(f32, f32); 7] = [
     (0.82, 0.9),
     (0.94, 1.2),
 ];
+
+/// What the compositor says of a window that comes or goes.
+#[derive(Default)]
+pub struct Labour {
+    /// The same one again is the same window, laid out anew.
+    pub id: Option<i64>,
+    pub opens: bool,
+    pub long: f32,
+    pub much: f32,
+    pub side: f32,
+    /// Seconds since the heart of the guts last beat.
+    pub beat: Option<f32>,
+    pub cord: Cord,
+}
+
+/// What a window hangs on it by while it comes or goes.
+#[derive(Default)]
+pub enum Cord {
+    /// Nobody said. It is torn up in its middle.
+    #[default]
+    Unknown,
+    Roots(Vec<Stem>),
+    /// Its own skin, which the compositor draws from its edge upwards, so far to either side.
+    Caul(f32),
+}
+
+/// A gut: where, from the middle of the bar, how thick, from when to when it is out, and when something
+/// in it passes the bar. In parts of the whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stem {
+    pub x: f32,
+    pub r: f32,
+    pub from: f32,
+    pub to: f32,
+    pub bites: Vec<f32>,
+}
+
+/// Where a gut has grown out of it. The flesh there is drawn up around that, and goes over into it.
+struct Root {
+    id: Option<i64>,
+    opens: bool,
+    x: f32,
+    r: f32,
+    /// In seconds, as all of it.
+    from: f32,
+    to: f32,
+    bites: Vec<f32>,
+    age: f32,
+    /// How far it is up, from 0 to 1 and a little more, and how fast.
+    up: (f32, f32),
+    phase: f32,
+}
+
+impl Root {
+    fn out(&self) -> bool {
+        self.age >= self.from && self.age < self.to
+    }
+    /// How high the flesh stands around it, and how far to the side it is still felt.
+    fn high(&self) -> f32 {
+        (10.0 + 0.72 * self.r).min(MOUND)
+    }
+    fn wide(&self) -> f32 {
+        12.0 + 1.45 * self.r
+    }
+    /// How much of it is there at that place, from 0 to 1.
+    fn near(&self, x: f32, wide: f32) -> f32 {
+        self.up.0.clamp(0.0, 1.0) * bump((self.x - x) / (self.wide() * wide))
+    }
+}
+
+/// The skin of it, drawn up and over a window.
+struct Caul {
+    id: Option<i64>,
+    opens: bool,
+    age: f32,
+    long: f32,
+    base: f32,
+    phase: f32,
+    gulped: bool,
+}
+
+impl Caul {
+    /// How high the edge of the bar is drawn up at that place.
+    fn lift(&self, x: f32) -> f32 {
+        let (u, side) = (self.age / self.long, (x / self.base).abs().min(1.0));
+        let edge = smooth(self.base + 8.0, self.base - 62.0, x.abs());
+        let heavy = |wide: f32| bump(x / wide);
+        if self.opens {
+            // It fills. Then the skin goes, and what it hangs on is drawn after it; what is left falls in
+            // from the ends to the middle.
+            let fills =
+                smooth(0.0, 0.16, u) * smooth(0.40, 0.14, u) * 15.0 * heavy(self.base * 0.75);
+            let falls = smooth(0.0, 0.17, u - 0.64 - 0.17 * (1.0 - side));
+            fills
+                + LIP
+                    * smooth(0.09, 0.40, u)
+                    * (1.0 - falls)
+                    * edge
+                    * (0.86 + 0.14 * wave(x * 0.021 + self.phase))
+        } else {
+            let shut = 0.13 * smooth(0.28, 0.35, u) * smooth(0.46, 0.40, u);
+            // The lump that comes down: first the ends are let go of, and at last it is in.
+            let sinks = smooth(0.0, 0.22, u - 0.44 - 0.14 * (1.0 - side));
+            let lump = smooth(0.46, 0.68, u) * smooth(0.93, 0.80, u);
+            LIP * smooth(0.0, 0.26, u)
+                * (1.0 - sinks - shut)
+                * edge
+                * (0.86 + 0.14 * wave(x * 0.021 + self.phase))
+                + 1.05 * LIP * lump * heavy(mix(110.0, 170.0, smooth(0.5, 0.85, u)))
+        }
+    }
+    /// How far its rim is there, from 0 to 1.
+    fn rim(&self, x: f32) -> f32 {
+        let edge = smooth(self.base + 4.0, self.base - 30.0, x.abs());
+        edge * (self.lift(x) / LIP).clamp(0.0, 1.0)
+    }
+}
+
+/// How high the flesh stands around a gut at most, and how high its edge goes with its skin.
+const MOUND: f32 = 46.0;
+const LIP: f32 = 40.0;
+/// More of them than one window has: they may still be on their way in when the next one comes.
+const ROOTS: usize = 36;
+/// So many beats a second the guts have, and where in a turn of its own heart it beats (`draw`).
+const PULSE: f32 = 2.2;
+const BEATS: f32 = 0.12 / 1.25;
+
+/// Something goes through it lengthwise: away from a place, or to it.
+struct Gulp {
+    x: f32,
+    hard: f32,
+    age: f32,
+    /// How long it has been there: one that is to arrive at a moment may begin on its way.
+    seen: f32,
+    comes: bool,
+}
+
+/// How long that takes, and how far it gets.
+const PASSES: f32 = 0.62;
+const WAY: f32 = 330.0;
 
 /// A program is on its way that has no window yet. It carries that: a belly in its middle that grows,
 /// and that is kicked from within.
@@ -313,14 +459,18 @@ pub struct Body {
     strands: Vec<Strand>,
     drips: Vec<Drip>,
     flecks: Vec<Fleck>,
-    throe: Option<Throe>,
+    throes: Vec<Throe>,
     unborn: Option<Unborn>,
+    roots: Vec<Root>,
+    caul: Option<Caul>,
+    gulps: Vec<Gulp>,
     /// How hard the machine works and how full it is, from 0 to 1: that is its pulse, and its bloat.
     works: (f32, f32),
     /// The same, as far as it has come to feel it.
     feels: (f32, f32),
-    /// Where its heart is between two beats.
+    /// Where its heart is between two beats, and how much faster it goes than by itself.
     heart: f32,
+    haste: f32,
     /// The skin is not as fast as what it hangs on: how far out it is at each place, and its speed.
     skin: [(f32, f32); NODES],
     dice: Dice,
@@ -421,11 +571,15 @@ impl Body {
             strands: vec![],
             drips: vec![],
             flecks: vec![],
-            throe: None,
+            throes: vec![],
             unborn: None,
+            roots: vec![],
+            caul: None,
+            gulps: vec![],
             works: (0.0, 0.0),
             feels: (0.0, 0.0),
             heart: 0.0,
+            haste: 0.0,
             skin: [(0.0, 0.0); NODES],
             dice,
             swarm: Swarm::new(),
@@ -477,7 +631,7 @@ impl Body {
         self.past = self.shape;
         self.shape = shape;
         if !shape.bar && self.gone() {
-            self.swarm.well(&mut self.dice);
+            self.swarm.well(&[], &mut self.dice);
         }
         if said.is_some() {
             self.phase = self.dice.between(0.0, TAU);
@@ -554,16 +708,16 @@ impl Body {
     }
 
     /// There is no time to crawl in from the sides.
-    fn rise(&mut self) {
+    fn rise(&mut self, first: &[f32]) {
         if !self.swarm.hides && self.gone() {
-            self.swarm.well(&mut self.dice);
+            self.swarm.well(first, &mut self.dice);
         }
     }
 
     /// A program was started, and its window is still to come.
     pub fn expect(&mut self) {
-        self.rise();
-        if self.throe.is_none() && self.unborn.is_none() {
+        self.rise(&[]);
+        if self.throes.is_empty() && self.unborn.is_none() {
             self.unborn = Some(Unborn {
                 age: 0.0,
                 kick: 0.25,
@@ -571,20 +725,228 @@ impl Body {
         }
     }
 
-    /// A window is on its way out of it, or into it, for so many seconds.
-    pub fn labour(&mut self, opens: bool, long: f32, much: f32, side: f32) {
-        self.rise();
-        if opens {
+    /// A window is on its way out of it, or into it.
+    pub fn labour(&mut self, l: Labour) {
+        if l.opens {
             self.unborn = None;
         }
-        self.throe = Some(Throe {
-            opens,
-            age: 0.0,
-            long: long.max(0.1),
-            much: 0.65 + 0.5 * much.clamp(0.0, 1.0).sqrt(),
-            side: side.clamp(-1.0, 1.0),
-            next: 0,
+        let long = l.long.max(0.1);
+        // Said again, it goes on. But one that turns back begins anew.
+        let same = |t: &Throe| l.id.is_some() && t.id == l.id;
+        let old = self
+            .throes
+            .iter()
+            .position(same)
+            .map(|i| self.throes.remove(i));
+        let old = old.filter(|t| t.opens == l.opens);
+        let age = old.as_ref().map_or(0.0, |t| t.age);
+        let mut told = false;
+        match l.cord {
+            Cord::Unknown => self.rise(&[]),
+            Cord::Roots(stems) => {
+                self.rise(&stems.iter().map(|s| s.x).collect::<Vec<_>>());
+                told = stems.iter().any(|s| !s.bites.is_empty());
+                self.root(l.id, l.opens, stems, long, age);
+            }
+            Cord::Caul(base) => {
+                self.rise(&[]);
+                let most = self.shape.wide() / 2.0;
+                let phase = match &self.caul {
+                    Some(c) if c.id == l.id => c.phase,
+                    _ => self.dice.between(0.0, TAU),
+                };
+                self.caul = Some(Caul {
+                    id: l.id,
+                    opens: l.opens,
+                    age,
+                    long,
+                    base: base.clamp(80.0, most.max(80.0)),
+                    phase,
+                    gulped: age / long >= 0.84,
+                });
+            }
+        }
+        if self.throes.len() >= 8 {
+            self.throes.remove(0);
+        }
+        self.throes.push(Throe {
+            id: l.id,
+            opens: l.opens,
+            age,
+            long,
+            much: 0.65 + 0.5 * l.much.clamp(0.0, 1.0).sqrt(),
+            side: l.side.clamp(-1.0, 1.0),
+            next: old.as_ref().map_or(0, |t| t.next),
+            told,
+            // Of the moment that this is said, not of the beginning.
+            beat: l.beat.map(|b| b - age),
         });
+    }
+
+    /// Guts come out of it there. One that was there already goes on from where it is.
+    fn root(&mut self, id: Option<i64>, opens: bool, stems: Vec<Stem>, long: f32, age: f32) {
+        let half = self.shape.wide() / 2.0;
+        let mut old: Vec<Root> = vec![];
+        if id.is_some() {
+            (old, self.roots) = std::mem::take(&mut self.roots)
+                .into_iter()
+                .partition(|r| r.id == id);
+        }
+        for s in stems {
+            let (x, r) = (s.x.clamp(-half, half), s.r.clamp(4.0, 80.0));
+            let far = |o: &Root| (o.x - x).abs();
+            let near = (0..old.len())
+                .filter(|&i| far(&old[i]) < same_place(old[i].r, r))
+                .min_by(|&a, &b| far(&old[a]).total_cmp(&far(&old[b])));
+            let was = near.map(|i| old.swap_remove(i));
+            let mut bites: Vec<f32> = s.bites.iter().map(|b| b * long).collect();
+            bites.retain(|b| *b > age);
+            bites.sort_by(f32::total_cmp);
+            if self.roots.len() < ROOTS {
+                self.roots.push(Root {
+                    id,
+                    opens,
+                    x,
+                    r,
+                    from: s.from * long,
+                    to: s.to.max(s.from) * long,
+                    bites,
+                    age,
+                    up: was.as_ref().map_or((0.0, 0.0), |w| w.up),
+                    phase: was.map_or_else(|| self.dice.between(0.0, TAU), |w| w.phase),
+                });
+            }
+        }
+        // Those that it does without from now on go in.
+        for mut r in old {
+            r.to = r.to.min(r.age);
+            r.bites.clear();
+            self.roots.push(r);
+        }
+    }
+
+    /// The flesh around them comes and goes with them, and never as fast.
+    fn hold(&mut self, dt: f32) {
+        let mut gulps: Vec<Gulp> = vec![];
+        for r in &mut self.roots {
+            r.age += dt;
+            let out = r.out();
+            // It is thrown up, and it is heavy when it goes: it drops, and swings after that.
+            let (pace, calm) = if out { (17.0, 0.42) } else { (13.0, 0.34) };
+            let was = r.up.0;
+            r.up.1 += ((f32::from(u8::from(out)) - r.up.0) * pace * pace
+                - 2.0 * calm * pace * r.up.1)
+                * dt;
+            r.up.0 = (r.up.0 + r.up.1 * dt).clamp(-0.5, 1.5);
+            let gulp = |hard: f32, age: f32, comes: bool| Gulp {
+                x: r.x,
+                hard,
+                age,
+                seen: 0.0,
+                comes,
+            };
+            // How much of the bar feels one as thick as that.
+            let much = (r.r / 34.0).clamp(0.35, 1.15);
+            if !out && r.age >= r.to && was >= 0.30 && r.up.0 < 0.30 {
+                gulps.push(gulp(0.95 * much, 0.0, false));
+            }
+            // What is to be born gathers under it and is there in time; what is eaten goes on from there.
+            let ahead = if r.opens { PASSES * 0.75 } else { 0.0 };
+            while r.bites.first().is_some_and(|b| r.age >= b - ahead) {
+                let left = (r.bites.remove(0) - r.age).max(0.0);
+                gulps.push(gulp(
+                    0.85 * much,
+                    if r.opens { PASSES - left } else { 0.0 },
+                    r.opens,
+                ));
+            }
+        }
+        self.gulps.retain_mut(|g| {
+            let before = g.age;
+            g.age += dt;
+            g.seen += dt;
+            let lands = if g.comes { PASSES } else { 0.02 };
+            if before < lands && g.age >= lands {
+                // It squeezes through: the flesh there gives, and closes again.
+                for r in self.roots.iter_mut().filter(|r| r.x == g.x) {
+                    r.up.1 += 3.6 * g.hard;
+                }
+                self.stir = self.stir.max(0.22 * g.hard);
+                for (n, s) in self.nodes.iter().zip(&mut self.skin) {
+                    let more = 190.0 * g.hard * bump((n.at.0 - g.x) / 60.0);
+                    s.1 = s.1.max((s.1 + more).min(260.0));
+                }
+            }
+            g.age < PASSES
+        });
+        self.gulps.extend(gulps);
+        self.roots
+            .retain(|r| r.age < r.to || r.up.0.abs() > 0.02 || r.up.1.abs() > 0.3);
+        let Some(c) = &mut self.caul else { return };
+        c.age += dt;
+        let u = c.age / c.long;
+        let now = !c.opens && u >= 0.84 && !c.gulped;
+        c.gulped |= now;
+        if u >= 1.0 {
+            self.caul = None;
+        }
+        if now {
+            self.gulp_at(0.0, 1.7, false);
+        }
+    }
+
+    fn gulp_at(&mut self, x: f32, hard: f32, comes: bool) {
+        self.gulps.push(Gulp {
+            x,
+            hard,
+            age: 0.0,
+            seen: 0.0,
+            comes,
+        });
+    }
+
+    /// Whether anything of a window hangs on it.
+    fn bound(&self) -> bool {
+        !self.roots.is_empty() || self.caul.is_some()
+    }
+
+    /// How far it is drawn up at a place, and how far to the side.
+    fn drawn(&self, x: f32) -> (f32, f32) {
+        let (mut up, mut dent, mut aside) = (0.0f32, 0.0f32, 0.0);
+        for r in &self.roots {
+            let far = (r.x - x) / r.wide();
+            // Two that are close stand in one heap, and not one on the other.
+            up += (r.high() * bump(far) * r.up.0.max(0.0)).powi(3);
+            // What has just gone in leaves a hollow.
+            dent = dent.max((0.35 * r.r + 14.0) * bump(far * 1.3) * -r.up.0);
+            aside += (r.x - x) * 0.20 * bump(far * 0.7) * r.up.0;
+        }
+        // And however many there are, that has an end.
+        let mut up = up.cbrt();
+        up -= (up - MOUND).max(0.0) * 0.8;
+        if let Some(c) = &self.caul {
+            up = up.max(c.lift(x));
+        }
+        (up - dent, aside.clamp(-22.0, 22.0))
+    }
+
+    /// What goes through it just now, at a place: how far that bulges.
+    fn passing(&self, x: f32) -> f32 {
+        let all: f32 = self
+            .gulps
+            .iter()
+            .map(|g| {
+                let t = g.age / PASSES;
+                let way = WAY * if g.comes { 1.0 - t } else { t };
+                // What arrives is largest there; what goes away gets lost.
+                let there =
+                    smooth(0.0, 0.11, g.seen) * if g.comes { 1.0 } else { smooth(1.0, 0.55, t) };
+                let there = there * if g.comes { smooth(1.0, 0.90, t) } else { 1.0 };
+                11.0 * g.hard * there * bump(((x - g.x).abs() - way) / 44.0)
+            })
+            .sum();
+        // Many at the same place are a crowd, not a tower.
+        20.0 * (all / 20.0).tanh()
     }
 
     /// Whether it waits for a window.
@@ -626,24 +988,33 @@ impl Body {
     /// Lives through that.
     fn suffer(&mut self, dt: f32, time: f32) {
         self.carry(dt);
-        let Some(t) = &mut self.throe else { return };
-        t.age += dt;
-        let cramps: &[(f32, f32)] = if t.opens { &BIRTH } else { &FEAST };
-        let (part, opens, side) = (t.age / t.long, t.opens, t.side);
-        let Some(&(_, hard)) = cramps.get(t.next).filter(|c| part >= c.0) else {
-            if part >= 1.0 {
-                self.throe = None;
+        let mut throes = std::mem::take(&mut self.throes);
+        throes.retain_mut(|t| {
+            t.age += dt;
+            let part = t.age / t.long;
+            let cramps: &[(f32, f32)] = if t.opens { &BIRTH } else { &FEAST };
+            if !t.told
+                && let Some(&(_, hard)) = cramps.get(t.next).filter(|c| part >= c.0)
+            {
+                t.next += 1;
+                let last = t.next == cramps.len();
+                self.cramp(hard * t.much, t.opens, t.side, last, time);
             }
-            return;
-        };
-        t.next += 1;
-        let last = t.next == cramps.len();
-        let hard = hard * t.much;
+            part < 1.0
+        });
+        self.throes = throes;
+    }
+
+    fn cramp(&mut self, hard: f32, opens: bool, side: f32, last: bool, time: f32) {
         let half = self.shape.wide() / 2.0;
+        let base = self.caul.as_ref().map(|c| c.base);
         for (n, s) in self.nodes.iter_mut().zip(&mut self.skin) {
             // Its guts come out in the middle: there it is torn up, and the ends are drawn in for it.
             let x = n.at.0 / half;
-            let middle = bump(x * 2.6 - 0.8 * side);
+            let middle = match base {
+                Some(base) => 0.45 * smooth(base, base * 0.6, n.at.0.abs()),
+                None => bump(x * 2.6 - 0.8 * side),
+            };
             if n.out.1 > 0.0 {
                 n.v.1 += 620.0 * hard * middle * n.out.1;
             }
@@ -700,7 +1071,10 @@ impl Body {
         self.coils.clear();
         self.strands.clear();
         self.flecks.clear();
-        (self.throe, self.unborn) = (None, None);
+        (self.unborn, self.caul) = (None, None);
+        self.throes.clear();
+        self.roots.clear();
+        self.gulps.clear();
         self.skin = [(0.0, 0.0); NODES];
         self.swarm.settle();
     }
@@ -715,8 +1089,10 @@ impl Body {
     pub fn moving(&self) -> bool {
         self.age < 0.75
             || self.stir > 0.08
-            || self.throe.is_some()
+            || !self.throes.is_empty()
             || self.unborn.is_some()
+            || self.bound()
+            || !self.gulps.is_empty()
             || self.swarm.moves()
     }
 
@@ -756,6 +1132,9 @@ impl Body {
             (w, h) = (w.max(before.0), h.max(before.1));
             free = WILD;
         }
+        // And what is drawn up more.
+        let up = if self.bound() { MOUND + 44.0 } else { 0.0 };
+        h += (up / CH as f32).ceil() as usize;
         if self.swarm.gone > 0.0 {
             w = w.max(cells(self.swarm.reach()));
         }
@@ -783,11 +1162,26 @@ impl Body {
         let slow = 1.0 - (-dt * 0.9).exp();
         self.feels.0 += (self.works.0 - self.feels.0) * slow;
         self.feels.1 += (self.works.1 - self.feels.1) * slow;
-        // From 48 beats a minute to 150.
-        self.heart = part(self.heart + dt * mix(0.8, 2.5, self.feels.0));
+        // From 48 beats a minute to 150. While guts of it are out it is one heart: it falls in with theirs, and
+        // finds its own pace again afterwards.
+        let own = mix(0.8, 2.5, self.feels.0);
+        let theirs = self
+            .throes
+            .last()
+            .and_then(|t| t.beat.map(|b| (b + t.age) * PULSE + BEATS));
+        let more = theirs.map_or(0.0, |at| {
+            let off = part(at - self.heart + 0.5) - 0.5;
+            (PULSE + 7.0 * off).max(0.4) - own
+        });
+        let soon = if theirs.is_some() { 14.0 } else { 2.0 };
+        self.haste += (more - self.haste) * (dt * soon).min(1.0);
+        self.heart = part(self.heart + dt * (own + self.haste));
         let (mut left, before) = (dt.min(0.1), self.age);
         while left > 0.0 {
             let d = left.min(most);
+            if self.bound() || !self.gulps.is_empty() {
+                self.hold(d);
+            }
             self.push(d, time);
             if moves {
                 self.wobble(d);
@@ -803,7 +1197,8 @@ impl Body {
         }
         self.fly(dt);
         let gone = self.swarm.gone;
-        self.swarm.step(dt, !self.shape.bar || self.throe.is_some());
+        self.swarm
+            .step(dt, !self.shape.bar || !self.throes.is_empty());
         if !self.swarm.hides && gone > KNOT && self.swarm.gone <= KNOT {
             // It runs into itself, and that goes through all of it.
             self.stir = self.stir.max(0.35);
@@ -878,6 +1273,8 @@ impl Body {
         let all = 0.09 * wave(time * 2.4);
         let (near, belly) = (self.near, self.belly());
         let half = self.shape.wide() / 2.0;
+        let drawn: Option<[(f32, f32); NODES]> = (self.shape.bar && self.bound())
+            .then(|| std::array::from_fn(|i| self.drawn(self.nodes[i].goal.0)));
         for (i, n) in self.nodes.iter_mut().enumerate() {
             if self.age >= n.wait {
                 n.goal = n.next;
@@ -894,7 +1291,13 @@ impl Body {
             if belly > 0.0 && n.out.1 > 0.0 {
                 out += self.girth * 3.4 * belly * bump(n.goal.0 / half * 3.0);
             }
-            let to = (n.goal.0 + n.out.0 * out, n.goal.1 + n.out.1 * out);
+            let mut to = (n.goal.0 + n.out.0 * out, n.goal.1 + n.out.1 * out);
+            if let Some(d) = &drawn
+                && n.out.1 > 0.0
+            {
+                to.0 += d[i].1 * n.out.1;
+                to.1 += d[i].0 * n.out.1;
+            }
             // No two places of it are as strong.
             let pace = pace * (1.0 + 0.13 * wave(i as f32 * 2.4));
             let (a, b) = (before[(i + NODES - 1) % NODES], before[(i + 1) % NODES]);
@@ -1002,7 +1405,11 @@ impl Body {
         self.ring.clear();
         let step = RING / NODES;
         let at: [(f32, f32); NODES] = std::array::from_fn(|i| {
-            let (n, s) = (&self.nodes[i], self.skin[i].0);
+            let n = &self.nodes[i];
+            let mut s = self.skin[i].0;
+            if n.out.1 > 0.0 && !self.gulps.is_empty() {
+                s += self.passing(n.at.0) * n.out.1;
+            }
             (n.at.0 + n.out.0 * s, n.at.1 + n.out.1 * s)
         });
         let full = self.full(&at);
@@ -1052,7 +1459,21 @@ impl Body {
         self.swarm.crawl(far(0), far(1), time);
         for p in &mut self.ring {
             let (x, y, full) = self.swarm.at(p[0], p[1]);
-            (p[0], p[1], p[4]) = (x, y, p[4] * full);
+            // Where a window hangs on it, it wells up first, and is not gone before that lets go.
+            let held = self
+                .roots
+                .iter()
+                .map(|r| r.near(p[0], 1.25))
+                .fold(0.0, f32::max);
+            let held = self
+                .caul
+                .as_ref()
+                .map_or(held, |c| held.max(smooth(0.0, 0.5, c.lift(p[0]) / LIP)));
+            (p[0], p[1], p[4]) = (
+                mix(x, p[0], held),
+                mix(y, p[1], held),
+                p[4] * mix(full, 1.0, held),
+            );
         }
         for i in 0..RING {
             let (a, b) = (self.ring[(i + RING - 1) % RING], self.ring[(i + 1) % RING]);
@@ -1165,6 +1586,10 @@ impl Body {
         if cover > 0.02 {
             self.coil(&mut stamp, &mut path, time);
         }
+        if self.bound() {
+            self.stretch(&mut stamp, &mut path, time);
+            self.collar(&mut stamp, &mut path, time);
+        }
         self.feel(&mut stamp, &mut path, time);
         self.slime(&mut stamp, &mut path, time);
         for (n, f) in self.flecks.iter().enumerate() {
@@ -1260,6 +1685,182 @@ impl Body {
             }
             stamp.tube(path, COILS + n as u8, c.kind, true);
         }
+    }
+
+    /// How high the outline is there.
+    fn top(&self, x: f32) -> f32 {
+        let at = x / CW as f32 + self.sides.len() as f32 / 2.0 - 0.5;
+        let last = self.sides.len() as f32 - 1.001;
+        let at = at.clamp(0.0, last.max(0.0));
+        let (a, b) = (
+            self.sides[at as usize].1,
+            self.sides[(at as usize + 1).min(self.sides.len() - 1)].1,
+        );
+        if a < 0.0 || b < 0.0 {
+            a.max(b).max(0.0)
+        } else {
+            mix(a, b, at.fract())
+        }
+    }
+
+    /// Where it is drawn up it is not hollow: under the guts of its edge there is flesh, in cords that are
+    /// drawn out with it.
+    fn stretch(&self, stamp: &mut Stamper, path: &mut Vec<[f32; 4]>, time: f32) {
+        const APART: f32 = 17.0;
+        let flat = self.shape.rest(0.5).1;
+        let many = (self.shape.wide() / 2.0 / APART) as i32;
+        for k in -many..=many {
+            let own = k as f32 * 2.4;
+            let x = k as f32 * APART + 5.0 * wave(own);
+            // None goes straight up: they cross.
+            let slant = 15.0 * wave(own * 1.9 + 0.6);
+            let high = self.top(x);
+            let more = high - flat;
+            if more < 7.0 {
+                continue;
+            }
+            let (low, thin) = (flat - 9.0, (1.0 + more / 60.0).recip());
+            // They run together to where it is pulled.
+            let lean = self.drawn(x).1;
+            let grown = smooth(7.0, 20.0, more);
+            path.clear();
+            for i in 0..=6 {
+                let t = i as f32 / 6.0;
+                path.push([
+                    x + lean * t + slant * (t - 0.5) + 5.0 * wave(t * 3.6 + own * 1.7 + time * 0.9),
+                    mix(low, high - 5.0, t),
+                    self.girth * (1.15 + 0.55 * wave(t * 2.9 + own * 3.1)),
+                    // Thinnest half way, as whatever is drawn out.
+                    (14.0 + 3.0 * wave(own * 1.3))
+                        * grown
+                        * (1.0 - (1.0 - thin) * 0.8 * bump(t * 2.0 - 1.0))
+                        * (1.0 + 0.10 * wave(t * 8.0 - time * 3.4 + own)),
+                ]);
+            }
+            let kind = [0, 1, 0, 3, 0, 1, 2][k.rem_euclid(7) as usize];
+            stamp.tube(path, 16 + k.rem_euclid(24) as u8, kind, false);
+        }
+    }
+
+    /// What goes over from the bar into what grows out of it: a rim that lies around it in front, and
+    /// sinews that run up on it and end there.
+    fn collar(&self, stamp: &mut Stamper, path: &mut Vec<[f32; 4]>, time: f32) {
+        let g = self.girth;
+        for (n, r) in self.roots.iter().enumerate() {
+            let up = r.up.0.clamp(0.0, 1.25);
+            if up < 0.08 {
+                continue;
+            }
+            // Once that has gone there is nothing left for them to hold on to.
+            let holds = if r.out() { up } else { up.powi(4) };
+            let id = 120 + (n as u8 % 16) * 8;
+            let (wide, thick) = (r.r * 1.18 + 5.0, (r.r * 0.27).clamp(5.0, 11.0));
+            // It works: what goes through there is squeezed.
+            let squeeze = 1.0 + 0.05 * wave(time * 6.0 + r.phase);
+            path.clear();
+            for i in 0..=12 {
+                let t = i as f32 / 6.0 - 1.0;
+                let x = r.x + t * wide * squeeze;
+                let y = self.top(x) - r.r * 0.30 * (1.0 - t * t) * up
+                    + 1.6 * wave(t * 5.0 + r.phase + time * 1.7);
+                path.push([
+                    x,
+                    y,
+                    g * (2.1 - 0.9 * t * t),
+                    thick
+                        * up.min(1.0)
+                        * (1.0 - 0.45 * t * t)
+                        * (1.0 + 0.10 * wave(t * 7.0 - time * 3.0 + r.phase)),
+                ]);
+            }
+            stamp.tube(path, id, 1, false);
+            let many = if r.r < 15.0 { 3 } else { 5 };
+            for k in 0..many {
+                let side = (k as f32 + 0.5) / many as f32 * 2.0 - 1.0
+                    + 0.16 * wave(r.phase * 3.0 + k as f32 * 2.1);
+                let from = r.x + side * (r.r * 1.75 + 8.0);
+                let to = r.x + side * r.r * 0.86;
+                let long = (15.0 + 0.62 * r.r.min(46.0))
+                    * (1.0 + 0.34 * wave(k as f32 * 2.7 + r.phase))
+                    * holds;
+                let own = k as f32 * 1.9 + r.phase;
+                self.sinew(
+                    stamp,
+                    path,
+                    id + 1 + k,
+                    [from, to],
+                    long,
+                    (r.r * 0.24).clamp(4.0, 9.0) * up.min(1.0),
+                    own,
+                    time,
+                );
+            }
+        }
+        let Some(c) = &self.caul else { return };
+        // The lip of it, all along, and the skin above it in folds.
+        path.clear();
+        let steps = 40;
+        for i in 0..=steps {
+            let x = (i as f32 / steps as f32 * 2.0 - 1.0) * (c.base + 6.0);
+            let rim = c.rim(x);
+            path.push([
+                x,
+                self.top(x) - 5.0 * rim + 2.2 * wave(x * 0.045 + c.phase + time * 1.4),
+                g * 2.0,
+                (9.5 * rim * (1.0 + 0.16 * wave(x * 0.07 - time * 2.6 + c.phase))).max(0.5),
+            ]);
+        }
+        stamp.tube(path, 120, 1, false);
+        let many = (c.base / 24.0) as usize;
+        for k in 0..many {
+            let side = (k as f32 + 0.5) / many as f32 * 2.0 - 1.0;
+            let own = k as f32 * 2.3 + c.phase;
+            let x = (side + 0.035 * wave(own * 1.7)) * (c.base - 14.0);
+            let rim = c.rim(x);
+            if rim < 0.15 {
+                continue;
+            }
+            let long = (17.0 + 9.0 * wave(own)) * rim;
+            self.sinew(
+                stamp,
+                path,
+                121 + k as u8 % 60,
+                [x + 5.0 * wave(own), x * 0.985],
+                long,
+                (5.6 + 1.4 * wave(own * 3.0)) * rim,
+                own,
+                time,
+            );
+        }
+    }
+
+    /// One of those: up from the bar at one place, and thinner and thinner on to the other.
+    #[allow(clippy::too_many_arguments)]
+    fn sinew(
+        &self,
+        stamp: &mut Stamper,
+        path: &mut Vec<[f32; 4]>,
+        id: u8,
+        x: [f32; 2],
+        long: f32,
+        r: f32,
+        own: f32,
+        time: f32,
+    ) {
+        let (low, high) = (self.top(x[0]) - 11.0, self.top(x[1]) + long);
+        path.clear();
+        for i in 0..=8 {
+            let t = i as f32 / 8.0;
+            // Out of the bar it is flat, then it turns up.
+            let across = smooth(0.0, 1.0, t.sqrt());
+            path.push([
+                mix(x[0], x[1], across) + 2.0 * wave(t * 4.0 + own - time * 1.8) * t,
+                mix(low, high, t * t * 0.55 + t * 0.45),
+                self.girth * mix(1.7, 0.5, t),
+                r * mix(1.0, 0.30, t) * (1.0 + 0.14 * wave(t * 9.0 - time * 4.0 + own)),
+            ]);
+        }
+        stamp.tube(path, id, if own.fract() > 0.72 { 3 } else { 0 }, false);
     }
 
     /// Small ones that feel about while there is nothing to do.
@@ -1863,6 +2464,11 @@ fn part(x: f32) -> f32 {
     x - under(x) as f32
 }
 
+/// How far off a gut may be to be the same one as before.
+fn same_place(a: f32, b: f32) -> f32 {
+    (a.min(b) * 1.5).max(24.0)
+}
+
 /// One swelling around 0.
 fn bump(x: f32) -> f32 {
     if x.abs() < 3.0 { (-x * x).exp() } else { 0.0 }
@@ -1969,12 +2575,13 @@ mod tests {
                     body.swarm.settle();
                     body.hide(false);
                 }
-                body.labour(
+                body.labour(Labour {
                     opens,
-                    if opens { 1.25 } else { 1.3 },
-                    1.0,
-                    seed as f32 - 2.0,
-                );
+                    long: if opens { 1.25 } else { 1.3 },
+                    much: 1.0,
+                    side: seed as f32 - 2.0,
+                    ..Labour::default()
+                });
                 let (mut out, mut most) = (Grid::new(0, 0), 0.0f32);
                 for frame in 0..300 {
                     time += 0.016;
@@ -1994,7 +2601,7 @@ mod tests {
                     most > body.shape.high() + 8.0,
                     "seed {seed}: it did not feel it"
                 );
-                assert!(!body.moving() && body.throe.is_none() && body.flecks.is_empty());
+                assert!(!body.moving() && body.throes.is_empty() && body.flecks.is_empty());
                 let (seen, all) = read(&body, &out, &words);
                 assert_eq!(seen, all);
             }
@@ -2018,7 +2625,13 @@ mod tests {
                 }
                 if Some(frame) == born.map(|b| b + 60) {
                     assert!(body.unborn.is_some());
-                    body.labour(true, 1.25, 0.3, 0.4);
+                    body.labour(Labour {
+                        opens: true,
+                        long: 1.25,
+                        much: 0.3,
+                        side: 0.4,
+                        ..Labour::default()
+                    });
                     assert!(body.unborn.is_none());
                 }
                 body.step(0.016, time);
@@ -2088,6 +2701,218 @@ mod tests {
         whole(run(&mut body, &panel, 1.2));
     }
 
+    fn bar() -> Grid {
+        said("[-1286 1303]  0x43  1%  01:04:30", 104, 4)
+    }
+
+    fn stems(all: &[(f32, f32)]) -> Vec<Stem> {
+        let stem = |(n, &(x, r)): (usize, &(f32, f32))| Stem {
+            x,
+            r,
+            from: 0.02 * n as f32,
+            to: 0.75 - 0.03 * n as f32,
+            bites: vec![0.3, 0.55],
+        };
+        all.iter().enumerate().map(stem).collect()
+    }
+
+    /// Whatever hangs on it: it is drawn up there, all of it is on the sheet, the words can be read, and
+    /// afterwards it is as it was and costs nothing.
+    #[test]
+    fn hangs() {
+        let line = bar();
+        let five = [
+            (-190.0, 40.0),
+            (-90.0, 46.0),
+            (10.0, 42.0),
+            (100.0, 38.0),
+            (195.0, 34.0),
+        ];
+        let most: Vec<_> = (0..12).map(|n| (n as f32 * 9.0 - 50.0, 80.0)).collect();
+        for case in 0..5 {
+            for opens in [true, false] {
+                for seed in 1..3 {
+                    let mut body = Body::new(line.w, seed);
+                    let rest = body.room();
+                    let long = 1.3;
+                    body.labour(Labour {
+                        id: Some(4),
+                        opens,
+                        long,
+                        much: 1.0,
+                        beat: Some(0.2),
+                        cord: match case {
+                            0 => Cord::Roots(stems(&five[..3])),
+                            1 => Cord::Roots(stems(&five)),
+                            2 => Cord::Roots(stems(&most)),
+                            3 => Cord::Roots(vec![]),
+                            _ => Cord::Caul(300.0),
+                        },
+                        ..Labour::default()
+                    });
+                    let mut highest = 0.0f32;
+                    for n in 0..360 {
+                        let time = 3.0 + n as f32 / 60.0;
+                        body.step(1.0 / 60.0, time);
+                        let (w, h) = body.room();
+                        let mut grid = Grid::new(w, h);
+                        body.draw(&mut grid, &line, time);
+                        assert!(body.ring.iter().flatten().all(|v| v.is_finite()));
+                        let up = body.sides.iter().fold(0.0f32, |a, s| a.max(s.1));
+                        highest = highest.max(up);
+                        assert!(up < (h * CH) as f32, "{case} {opens} {n}: {up}");
+                        // Its flesh has an end above, and is not cut off there. (At rest a feeler may be.)
+                        assert!(
+                            !body.bound() || (0..w).all(|x| body.heap.height(x, 0) == 0.0),
+                            "{case} {opens} {n}"
+                        );
+                        let (seen, all) = read(&body, &grid, &line);
+                        assert_eq!(seen, all, "{case} {opens} {n}");
+                    }
+                    assert!(case == 3 || highest > 60.0, "{case} {opens}: {highest}");
+                    assert!(!body.moving() && !body.bound() && body.gulps.is_empty());
+                    assert_eq!(body.room(), rest);
+                }
+            }
+        }
+    }
+
+    /// Two at once are both lived through, and one that is said again goes on from where it is.
+    #[test]
+    fn twice() {
+        let labour = |id, x| Labour {
+            id: Some(id),
+            opens: true,
+            long: 1.25,
+            cord: Cord::Roots(stems(&[(x, 30.0)])),
+            ..Labour::default()
+        };
+        let mut body = Body::new(bar().w, 5);
+        let run = |body: &mut Body, frames: usize| {
+            (0..frames).for_each(|n| body.step(1.0 / 60.0, 3.0 + n as f32 / 60.0));
+        };
+        body.labour(labour(1, -120.0));
+        run(&mut body, 30);
+        body.labour(labour(2, 120.0));
+        assert_eq!((body.throes.len(), body.roots.len()), (2, 2));
+        let (age, up) = (body.throes[0].age, body.roots[0].up);
+        body.labour(labour(1, -110.0));
+        assert_eq!((body.throes.len(), body.roots.len()), (2, 2));
+        let same = body.roots.iter().find(|r| r.id == Some(1)).unwrap();
+        assert_eq!((same.age, same.up, same.x), (age, up, -110.0));
+        // What has passed already does not pass again.
+        assert_eq!(same.bites.len(), 1);
+        run(&mut body, 30);
+        assert_eq!(body.throes.len(), 2);
+        run(&mut body, 240);
+        assert!(!body.moving() && body.roots.is_empty());
+    }
+
+    /// Its heart falls in with that of the guts, and never jumps.
+    #[test]
+    fn one_heart() {
+        let mut body = Body::new(bar().w, 5);
+        body.labour(Labour {
+            long: 3.0,
+            beat: Some(0.3),
+            ..Labour::default()
+        });
+        let mut was = body.heart;
+        for n in 1..=400 {
+            body.step(1.0 / 60.0, 3.0 + n as f32 / 60.0);
+            let went = part(body.heart - was);
+            assert!(went < 0.13, "{n}: {went}");
+            was = body.heart;
+            if (90..175).contains(&n) {
+                let theirs = part((0.3 + n as f32 / 60.0) * PULSE + BEATS);
+                let off = part(body.heart - theirs + 0.5) - 0.5;
+                assert!(off.abs() < 0.06, "{n}: {off}");
+            }
+        }
+        assert!(body.haste.abs() < 0.2, "{}", body.haste);
+    }
+
+    /// A hidden one has flesh under every gut before that can be seen, and the rest takes its time.
+    #[test]
+    fn wells_up_there() {
+        let line = bar();
+        let mut body = Body::new(line.w, 9);
+        body.hide(true);
+        for n in 0..200 {
+            body.step(1.0 / 60.0, n as f32 / 60.0);
+        }
+        body.hide(false);
+        let at = [-150.0, 130.0];
+        body.labour(Labour {
+            opens: true,
+            long: 1.25,
+            cord: Cord::Roots(stems(&at.map(|x| (x, 26.0)))),
+            ..Labour::default()
+        });
+        for n in 1..=14 {
+            let time = 4.0 + n as f32 / 60.0;
+            body.step(1.0 / 60.0, time);
+            let (w, h) = body.room();
+            body.draw(&mut Grid::new(w, h), &line, time);
+        }
+        for x in at {
+            assert!(body.top(x) > 30.0, "{x}: {}", body.top(x));
+        }
+        assert!(body.swarm.gone > 0.3);
+    }
+
+    /// About what the compositor has behind the bar at that part of a transition: only for a look at the seam.
+    fn grown(
+        (u, opens, roots, base): (f32, bool, &[Stem], f32),
+        w: usize,
+        h: usize,
+        time: f32,
+    ) -> Grid {
+        let (mut out, mut heap, mut path) = (Grid::new(w, h), Stamper::default(), vec![]);
+        heap.wipe(w, h);
+        for (n, &Stem { x, r, from, to, .. }) in roots.iter().enumerate() {
+            let up = smooth(from, from + 0.19, u) * smooth(to, to - 0.16, u);
+            let long = (300.0 + 40.0 * wave(n as f32 * 2.0)) * up;
+            if long < r {
+                continue;
+            }
+            path.clear();
+            for i in 0..=20 {
+                let y = i as f32 / 20.0 * (long + r * 1.2);
+                let flare = 1.0 + 0.8 * (-y / (r * 2.6)).exp();
+                let bend = 0.10 * y * wave(y / 210.0 + n as f32 * 1.7 + time);
+                path.push([x + bend, y - r * 1.2, 20.0 + n as f32 * 9.0, r * flare]);
+            }
+            heap.tube(&path, n as u8, (n % 2) as u8, false);
+        }
+        for (i, cell) in out.cells.iter_mut().enumerate() {
+            let (col, row) = (i % w, i / w);
+            let x = (col as f32 + 0.5 - w as f32 / 2.0) * CW as f32;
+            let y = ((h - row) as f32 - 0.5) * CH as f32;
+            if heap.height(col, row) > 0.0 {
+                let p = heap.top(col, row);
+                *cell = skin(p, &p.at(x, y), time, 1.0, 0.0);
+            } else if base > 0.0 {
+                let up = if opens {
+                    smooth(0.10, 0.5, u) * smooth(0.9, 0.62, u)
+                } else {
+                    smooth(0.0, 0.3, u) * smooth(0.85, 0.45, u)
+                };
+                let wide = base * (1.0 - 0.22 * smooth(0.0, 300.0, y));
+                if x.abs() < wide && y < 330.0 * up * (1.0 - (x / wide).powi(4) * 0.5) {
+                    let a = wave(x * 0.07 + 1.4 * wave(y * 0.02 + time));
+                    let light = 0.30 + 0.22 * a + 0.25 * (x / wide).abs().powi(3);
+                    *cell = letter(
+                        if a > 0.93 { 3 } else { 0 },
+                        light,
+                        hash(under(x * 0.1) as u32, under(y * 0.12) as u32),
+                    );
+                }
+            }
+        }
+        out
+    }
+
     /// `FILM=OUT.rgb SCRIPT="0.3 96x10 clench;1.6 close;3 hide" cargo test film`: how it moves, as raw frames
     /// of 1200 by 600 at 60 a second, and what a frame costs. `FILM=none` only looks at that.
     #[test]
@@ -2129,6 +2954,8 @@ mod tests {
         let (mut body, mut words): (Body, Option<Grid>) = (Body::new(width, 77), None);
         body.paper = crate::theme::bright(&inks);
         let (mut spent, mut worst, mut frames) = ([0.0; 2], 0.0f32, [0; 2]);
+        // What the compositor draws behind it: guts as thick as these, or a skin.
+        let mut behind: Option<(f32, bool, f32, Vec<Stem>, f32)> = None;
         for n in 0..(long * 60.0) as usize {
             let time = 5.0 + n as f32 / 60.0;
             while steps.first().is_some_and(|s| s.0 <= time - 5.0) {
@@ -2139,6 +2966,46 @@ mod tests {
                     cells: g.cells.clone(),
                 };
                 let said = copy(words.as_ref().unwrap_or(&line));
+                // "opens 1.25 roots -90,30,0.02,0.8 60,34,0,0.7", "closes 1.3 caul 330", "opens 1.25"
+                if let Some(how) = what.strip_prefix("opens").or(what.strip_prefix("closes")) {
+                    let opens = what.starts_with("opens");
+                    let how: Vec<&str> = how.split_whitespace().collect();
+                    let long: f32 = how[0].parse().unwrap();
+                    let (mut roots, mut base) = (vec![], 0.0);
+                    match how.get(1) {
+                        Some(&"roots") => {
+                            for r in &how[2..] {
+                                let v: Vec<f32> =
+                                    r.split(',').map(|v| v.parse().unwrap()).collect();
+                                roots.push(Stem {
+                                    x: v[0],
+                                    r: v[1],
+                                    from: v[2],
+                                    to: v[3],
+                                    bites: v[4..].to_vec(),
+                                });
+                            }
+                        }
+                        Some(_) => base = how[2].parse().unwrap(),
+                        None => {}
+                    }
+                    let cord = match how.get(1) {
+                        Some(&"roots") => Cord::Roots(roots.clone()),
+                        Some(_) => Cord::Caul(base),
+                        None => Cord::Unknown,
+                    };
+                    body.labour(Labour {
+                        id: Some(1),
+                        opens,
+                        long,
+                        much: 0.4,
+                        side: 0.1,
+                        beat: how.get(1).map(|_| 0.1),
+                        cord,
+                    });
+                    behind = Some((time, opens, long, roots, base));
+                    continue;
+                }
                 if what == "hide" || what == "show" {
                     body.hide(what == "hide");
                     continue;
@@ -2186,6 +3053,31 @@ mod tests {
                 continue;
             }
             let mut picture = vec![back; wide * high];
+            if let Some((since, opens, long, roots, base)) = &behind {
+                let sheet = grown(
+                    ((time - since) / long, *opens, roots, *base),
+                    wide / CW,
+                    high / CH,
+                    time,
+                );
+                let at = (wide - sheet.w * CW) / 2;
+                let mut pixels = vec![0u32; sheet.w * CW * sheet.h * CH];
+                for (i, cell) in sheet.cells.iter().enumerate() {
+                    let place = (i % sheet.w, i / sheet.w);
+                    paint(
+                        &mut pixels,
+                        sheet.w * CW,
+                        place,
+                        *cell,
+                        &inks,
+                        &Picture::default(),
+                    );
+                }
+                for (i, p) in pixels.iter().enumerate().filter(|p| *p.1 != 0) {
+                    let (x, y) = (i % (sheet.w * CW), i / (sheet.w * CW));
+                    picture[(high - sheet.h * CH + y) * wide + at + x] = *p;
+                }
+            }
             let (gw, gh) = (grid.w * CW, grid.h * CH);
             let mut pixels = vec![0u32; gw * gh];
             for (i, cell) in grid.cells.iter().enumerate() {
