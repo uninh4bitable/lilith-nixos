@@ -547,7 +547,7 @@ impl Host {
                 };
                 return app.labour(output, labour);
             }
-            Some("launch") => return app.expect(v["output"].as_str().unwrap_or_default()),
+            Some("launch" | "birth") => return app.expect(v["output"].as_str().unwrap_or_default()),
             Some("state") => {
                 canvas.locked = v["locked"] == true;
                 let none = vec![];
