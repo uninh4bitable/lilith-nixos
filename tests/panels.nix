@@ -32,7 +32,7 @@ import ./machine.nix {
 
     with subtest("what the keys open"):
         for number, (name, key) in enumerate([
-            ("launcher", "meta_l-r"), ("wallpaper", "meta_l-w"), ("music", "meta_l-m"), ("volume", "meta_l-u"),
+            ("launcher", "meta_l-r"), ("wallpaper", "meta_l-w"), ("music", "meta_l-z"), ("volume", "meta_l-u"),
             ("clipboard", "meta_l-v"), ("notifications", "meta_l-t"), ("screenshots", "meta_l-s"), ("wifi", "meta_l-i"),
             ("bluetooth", "meta_l-e"), ("timer", "meta_l-shift-t"), ("calendar", "meta_l-c"), ("settings", "meta_l-comma"),
             ("keys", "meta_l-slash"),

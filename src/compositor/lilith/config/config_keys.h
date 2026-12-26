@@ -7,7 +7,7 @@
  * keymap the user already knows (panels, apps, media keys).
  * Where both claimed a key, the binding of the shell stays and the canvas action moves:
  *   focus by direction  Super+W/A/S/D  ->  Super+H/J/K/L (as in the Hyprland session)
- *   zoom to fit         Super+Z        ->  Super+Shift+Z (Super+Z is the user's SONE toggle)
+ *   zoom to fit         Super+Z        ->  Super+Shift+Z (Super+Z is the music panel)
  *   close window        Super+C        ->  Super+Q (Super+C is the calendar)
  *   terminal            Super+Q        ->  Super+X (Super+Q closes the window)
  * The full table is in docs/LILITH.md.
@@ -38,7 +38,7 @@ static const Key keys[] = {
 	{ MODKEY,                    XKB_KEY_n,           spawnapp,         SHCMD("exec thunar") },  /* Super+N: file manager */
 	{ MODKEY,                    XKB_KEY_d,           special_toggle,   {0} },  /* Super+D: the program of LILITH_SPECIAL above the canvas */
 	{ MODKEY|WLR_MODIFIER_CTRL,  XKB_KEY_d,           special_transfer, {0} },  /* Super+Ctrl+D: that program from there to the canvas */
-	{ MODKEY,                    XKB_KEY_z,           raiseapp,         RAISE("sone", "sone") },  /* Super+Z: SONE (TIDAL) */
+	{ MODKEY,                    XKB_KEY_m,           raiseapp,         RAISE("dev.tidal.Player", "ghostty --class=dev.tidal.Player --title=TIDAL -e tidal-player") },  /* Super+M: TIDAL, in a terminal of its own */
 	{ MODKEY,                    XKB_KEY_t,           raiseapp,         RAISE("dev.tgt.Telegram", "ghostty --class=dev.tgt.Telegram --title=Telegram -e tgt") },  /* Super+T: Telegram, in a terminal of its own */
 	/* Desk windows of the reference session: they live on the canvas like any window. */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_D,           spawn,            SCRIPT("toggle-clock.sh") },  /* Super+Shift+D: block-digit clock */
@@ -52,7 +52,7 @@ static const Key keys[] = {
 	{ MODKEY,                    XKB_KEY_r,           spawn,            PANEL("launcher") },
 	{ MODKEY,                    XKB_KEY_space,       spawn,            PANEL("launcher") },
 	{ MODKEY,                    XKB_KEY_w,           spawnwallpaper,   PANEL("wallpaper") },
-	{ MODKEY,                    XKB_KEY_m,           spawn,            PANEL("music") },
+	{ MODKEY,                    XKB_KEY_z,           spawn,            PANEL("music") },
 	{ MODKEY,                    XKB_KEY_u,           spawn,            PANEL("volume") },
 	{ MODKEY,                    XKB_KEY_v,           spawn,            PANEL("clipboard") },
 	{ MODKEY,                    XKB_KEY_s,           spawn,            PANEL("screenshot-gallery") },

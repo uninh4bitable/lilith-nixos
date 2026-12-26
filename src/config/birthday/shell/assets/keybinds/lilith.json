@@ -1,7 +1,7 @@
 [
   {"id": "panel.launcher", "keys": "SUPER + R / SUPER + SPACE", "desc": "App launcher", "cat": "shell", "fixed": true, "overridden": false},
   {"id": "panel.wallpaper", "keys": "SUPER + W", "desc": "Wallpaper picker (off with Real Wall)", "cat": "shell", "fixed": true, "overridden": false},
-  {"id": "panel.music", "keys": "SUPER + M", "desc": "Music", "cat": "shell", "fixed": true, "overridden": false},
+  {"id": "panel.music", "keys": "SUPER + Z", "desc": "Music", "cat": "shell", "fixed": true, "overridden": false},
   {"id": "panel.volume", "keys": "SUPER + U", "desc": "Volume", "cat": "shell", "fixed": true, "overridden": false},
   {"id": "panel.clipboard", "keys": "SUPER + V", "desc": "Clipboard", "cat": "shell", "fixed": true, "overridden": false},
   {"id": "panel.screenshots", "keys": "SUPER + S", "desc": "Screenshot gallery", "cat": "shell", "fixed": true, "overridden": false},
@@ -42,7 +42,7 @@
   {"id": "app.region", "keys": "RIGHT DRAG ON CANVAS", "desc": "Spawn region for Super + B, X, N, T or Z. Esc cancels", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.browser", "keys": "SUPER + B", "desc": "Browser", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.files", "keys": "SUPER + N", "desc": "File manager", "cat": "apps", "fixed": true, "overridden": false},
-  {"id": "app.sone", "keys": "SUPER + Z", "desc": "SONE (focus or start)", "cat": "apps", "fixed": true, "overridden": false},
+  {"id": "app.tidal", "keys": "SUPER + M", "desc": "TIDAL (focus or start)", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.telegram", "keys": "SUPER + T", "desc": "Telegram (focus or start)", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.clock", "keys": "SUPER + SHIFT + D", "desc": "Desk clock", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.cava", "keys": "SUPER + SHIFT + V", "desc": "Audio visualizer", "cat": "apps", "fixed": true, "overridden": false},

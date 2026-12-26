@@ -1,4 +1,4 @@
-# Zen, Nuvio, SONE and both Discords start in the session.
+# Zen, Nuvio and both Discords start in the session.
 { pkgs, specialArgs }:
 import ./machine.nix {
   inherit pkgs specialArgs;
@@ -15,7 +15,6 @@ import ./machine.nix {
     for number, (name, sign) in enumerate([
         ("zen-browser", f"{window} | grep -qi zen"),
         ("nuvio", f"{window} | grep -qi nuvio"),
-        ("sone", f"{window} | grep -qi sone"),
         ("discord", "journalctl --user -u try-discord | grep -q https://discord.com/app"),
         # It opens the browser for the login at once, over its own window.
         ("discord-phoenix", "lilithctl state | grep -q com.discord.libdiscord && journalctl --user -u try-discord-phoenix | grep -q \"first screen (login)\""),

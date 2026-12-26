@@ -1,4 +1,4 @@
-# The programs of the desktop. Super+X, B, N and Z start the first four.
+# The programs of the desktop. Super+X, B and N start the terminal, the browser and Thunar.
 { lib, pkgs, zen-browser, ... }:
 let
   zen = zen-browser.packages.${pkgs.stdenv.hostPlatform.system}.beta;
@@ -10,7 +10,6 @@ in
     zen
     # The name that the key and the launcher know.
     (pkgs.runCommand "zen-browser" { } "mkdir -p $out/bin && ln -s ${lib.getExe zen} $out/bin/zen-browser")
-    pkgs.sone
     pkgs.discord
     pkgs.discord-phoenix
     pkgs.nuvio

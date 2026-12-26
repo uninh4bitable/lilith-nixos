@@ -74,7 +74,7 @@ in the shell itself; those files are only seeded.
 nix build -L .#checks.x86_64-linux.desktop    # login, keys, panels, lock screen; pictures in result/
 nix build -L .#checks.x86_64-linux.panels     # Real Wall, and what every key opens
 nix build -L .#checks.x86_64-linux.mechanics  # groups, tethers, the black hole, wormholes, undo, canvas
-nix build -L .#checks.x86_64-linux.apps       # Zen, Nuvio, SONE, Discord, Phoenix
+nix build -L .#checks.x86_64-linux.apps       # Zen, Nuvio, Discord, Phoenix
 nix build -L .#checks.x86_64-linux.keyring    # a secret is kept, and nothing runs before one is asked for
 nix build -L .#checks.x86_64-linux.install    # install.sh on a minimal NixOS, up to the login screen
 ```
