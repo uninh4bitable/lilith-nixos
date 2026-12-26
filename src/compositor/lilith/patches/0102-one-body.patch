@@ -1,0 +1,2158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 -0400
+Subject: [PATCH] windowfx: one body with the bar
+
+What carries the windows lay over the bar and did not grow out of it.
+
+- The guts are as fleshy as the bar: folds and pouches of its size instead of plates. They leave it through a throat,
+  widen on its edge, come home at rest, hold a window before they rip it, and make way for those of another window.
+- The transition of the special window is below the bar too, so its words stay readable.
+- The shell is told where each gut leaves the bar, when, and when a lump passes ("roots", "id", "beat" of the event
+  "window"), and that a window is about to come ("birth").
+- The special window has a way of its own (caul.h): the skin of the bar is lifted with the window in it, tears where the
+  pointer is and slides back; going, it climbs the window and swallows it whole. It turns round at any moment. A special
+  window that is quit goes that way as well.
+- A press in a window that is being born reaches the window and no longer ends its birth. With a button held at the end
+  of its hiding the special window does not come back.
+
+---
+diff --git a/src/caul.h b/src/caul.h
+new file mode 100644
+index 0000000..eb3f610
+--- /dev/null
++++ b/src/caul.h
+@@ -0,0 +1,1070 @@
++/* The caul: what the special window (Super+D) is born in, and what takes it back.
++ *
++ * No arms and no pieces here (window_ascii.h has those). The skin of the bar itself is lifted, all along its width, by
++ * the window that comes up under it. Its guts are drawn out into ropes, the ropes into a wet skin, until that is so
++ * thin that the window shows through it, and what is in the window presses through as relief. It tears where the
++ * pointer is, the tear runs up to the rim, its lips roll up and slide off to the sides and down into the bar, and what
++ * still sticks is drawn out into strings.
++ *
++ * Going, the lips of the bar climb the window from below as a snake climbs its prey: the sides first, a side at a time.
++ * They close over it, draw tight, and it goes down whole, foot first, in gulps, and the skin after it.
++ *
++ * All of it is simulated while it is looked at. There are two bodies: the window, a sheet of knots that is stiff and
++ * heavy, and the skin, a finer one that hangs from the bar, lies on the window and is late for everything. What is
++ * scripted is only what the muscles are after (caul_wish). So it can be turned round at any moment (caul_turn): the
++ * muscles want something else, and the bodies go on from where they are.
++ *
++ * The skin is printed as the bar is, with its letters, its light and its tissues, a character of the bar to a pixel of
++ * `meat`. The window keeps its own pixels: it is only bent, shaded and wet, and at both ends it is itself to the pixel.
++ *
++ * Only GL and libc. The blending is that of window_ascii.h: ONE, ONE_MINUS_SRC_ALPHA. */
++#include "window_ascii.h"
++
++enum {
++	CAUL_U = 37, CAUL_V = 29,  /* the knots of the skin, across and from the bar up */
++	CAUL_STALK = 8,            /* so many rows of it are between the bar and the window */
++	CAUL_A = 13, CAUL_B = 9,   /* the knots of the window */
++	CAUL_STRINGS = 26,
++	CAUL_TOOLS = 4,
++};
++
++typedef struct {
++	GLuint flesh, string, window, print;
++	GLint flesh_size, flesh_at, flesh_window, flesh_rest, flesh_seed, flesh_cut, flesh_seconds, flesh_dot, flesh_thin, flesh_home, flesh_beat, flesh_day, flesh_ropes, flesh_spread;
++	GLint string_size, string_least, string_day;
++	GLint window_origin, window_axes, window_at, window_size, window_bent, window_wet, window_seconds, window_blood, window_cell, window_dot;
++	GLint print_origin, print_axes, print_size, print_cell;
++} CaulTools;
++
++/* A string of slime between a place of the skin and one of the window, until it is drawn out too far. */
++typedef struct { int u, v; float on[2], mid[2], speed[2], r, holds, torn; } CaulString;
++
++typedef struct {
++	const CaulTools *tools;
++	GLuint shot, meat, letters, dye, skin, plate, depth;
++	int width, height, out[2], cell[2], meat_size[2], day, opens;
++	float home[2], bar[2], base, dot, rest;    /* rest: how long the skin is, from the bar to the far rim of the window */
++	float now[2];                              /* where the window belongs just now */
++	float share, from, part;                   /* of this way; where on it a turn began; the two together */
++	float at[CAUL_V][CAUL_U][3], pace[CAUL_V][CAUL_U][3];
++	float off[CAUL_B][CAUL_A][3], drift[CAUL_B][CAUL_A][3];  /* the window: how far each knot is from its place */
++	float hem[CAUL_U], hems[CAUL_U];           /* how far up its way the skin is drawn, for each column */
++	float gash, gashes, seed[2], cut, thin, wet, place, spread, beat;
++	CaulString string[CAUL_STRINGS];
++	uint32_t dice, chance;
++	float owed;                                /* strings */
++	double lived;
++} Caul;
++
++/* Shared by the programs: a cubic B-spline through the knots of a sheet, and how it goes on across and along it. */
++#define CAUL_SPLINE \
++"void sheet(highp sampler2D knots,vec2 uv,out vec4 p,out vec4 pu,out vec4 pv){\n" \
++" vec2 n=vec2(textureSize(knots,0))-3.,f=clamp(uv,0.,1.)*n,i=min(floor(f),n-1.),x=f-i,y=1.-x;\n" \
++" vec2 w[4],d[4];w[0]=y*y*y/6.;w[1]=(4.-6.*x*x+3.*x*x*x)/6.;w[3]=x*x*x/6.;w[2]=1.-w[0]-w[1]-w[3];\n" \
++" d[0]=-.5*y*y;d[1]=-2.*x+1.5*x*x;d[3]=.5*x*x;d[2]=-d[0]-d[1]-d[3];p=pu=pv=vec4(0.);\n" \
++" for(int k=0;k<4;k++)for(int l=0;l<4;l++){vec4 q=texelFetch(knots,ivec2(i)+ivec2(l,k),0);\n" \
++"  p+=q*w[l].x*w[k].y;pu+=q*d[l].x*w[k].y;pv+=q*w[l].x*d[k].y;}\n" \
++" pu*=n.x;pv*=n.y;}\n"
++
++#define CAUL_NOISE \
++"uint hash(uint a,uint b){uint h=a*0x9E3779B1u^b*0x85EBCA77u;h^=h>>15;h*=0x2C1B3C6Du;return h^h>>13;}\n" \
++"float dice(vec2 q){ivec2 i=ivec2(floor(q));return float(hash(uint(i.x+4096),uint(i.y+4096))>>8&65535u)/65535.;}\n" \
++"float cloud(vec2 q){vec2 i=floor(q),f=q-i;f*=f*(3.-2.*f);\n" \
++" return mix(mix(dice(i),dice(i+vec2(1.,0.)),f.x),mix(dice(i+vec2(0.,1.)),dice(i+1.),f.x),f.y);}\n"
++
++static const char caul_flesh_vertex[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D skin;uniform vec2 size;out vec2 uv;out float hung;out vec3 at_,across,along;\n"
++CAUL_SPLINE
++"const vec2 FINE=vec2(108.,84.);\n"
++"void main(){\n"
++" uv=vec2(float(gl_VertexID>>1)/FINE.x,float(gl_InstanceID+(gl_VertexID&1))/FINE.y);\n"
++" vec4 p,pu,pv;sheet(skin,uv,p,pu,pv);at_=p.xyz;hung=p.w;across=pu.xyz;along=pv.xyz;\n"
++" gl_Position=vec4(p.xy/size*2.-1.,-clamp(p.z/2400.,-1.,1.),1.);}\n";
++
++static const char caul_flesh_fragment[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D shot;uniform vec2 at,window_,seed;uniform float rest,cut,seconds,dot_,thin,home,beat,ropes,spread;uniform int day;\n"
++"in vec2 uv;in float hung;in vec3 at_,across,along;out vec4 result;\n"
++"const int SETS[108]=int[108](0,0,0,0,0,0,0,0,0, 46,58,46,58,46,58,46,58,46, 45,126,94,45,126,94,45,126,94, 33,34,39,44,33,34,39,44,33,\n"
++" 40,41,60,62,123,125,40,41,60, 43,105,114,118,120,43,105,114,118, 61,63,89,102,74,76,99,49,61, 97,107,110,111,116,117,119,115,122,\n"
++" 67,84,86,37,88,104,112,113,121, 51,80,83,85,50,54,57,65,98, 53,56,71,72,78,81,87,90,53, 35,64,66,48,77,68,82,35,64);\n"
++CAUL_NOISE
++"float tube(float x){float s=fract(x)*2.-1.;return sqrt(max(0.,1.-s*s*.98));}\n"
++"float wide=1.,high=1.;\n"
++/* The ropes that the guts of the bar are drawn out into. They crawl, merge and part. */
++"float lane(vec2 q){return q.x*ropes+.85*sin(q.y*6.3+q.x*5.+seconds*.55)+.40*sin(q.y*15.-q.x*13.-seconds*.8)+.22*sin(q.y*33.+q.x*31.);}\n"
++/* Where it is gathered it lies in rolls: as many as there is room for, two of them becoming one. */
++"float roll(vec2 q,float many){return q.y*many+.42*sin(q.x*17.+many)+.30*sin(q.x*39.-seconds*.9)+.18*sin(q.x*71.+many*2.);}\n"
++"vec2 heap(vec2 q){\n"
++" float r=wide/ropes,g=1.-smoothstep(30.,58.,r/dot_),a=tube(lane(q))*min(r*.5,19.*dot_)*mix(.13,1.,g);\n"
++" float l=clamp(log2(max(high,1.)/(78.*dot_)),0.,5.),i=floor(l),f=smoothstep(.25,.75,l-i),m=3.*exp2(i),press=1.-smoothstep(.22,.72,high/rest);\n"
++" float b=mix(tube(roll(q,m))*high/m,tube(roll(q,m*2.))*high/m*.5,f)*.5*press;b=min(b,20.*dot_);\n"
++" return vec2(max(a,b)+.25*min(a,b),step(a,b));}\n"
++"void main(){\n"
++" wide=length(across);high=length(along);if(wide<1.||high<1.)discard;\n"
++/* How far it is to the torn rim, in pixels: that of the hem, and that of the gash. */
++" float rag=(cloud(vec2(uv.x*46.,3.))-.5)*22.+(cloud(vec2(uv.x*140.,9.))-.5)*9.,loose=smoothstep(.015,.06,1.-hung),hem=(1.-uv.y)*high-(rag+13.)*dot_*loose+(1.-loose)*90.*dot_;\n"
++" float side=abs(uv.x-seed.x-.035*sin(uv.y*21.)-.016*sin(uv.y*57.))*36.,runs=cut*smoothstep(seed.y-.16*cut,seed.y+.02,uv.y);\n"
++" float gash=runs<=0.?1e4:(side-runs*2.45)/36.*wide-(cloud(vec2(uv.y*60.,float(uv.x>seed.x)*7.))+.5*cloud(vec2(uv.y*150.,3.)))*24.*dot_*min(1.,runs*2.);if(runs>0.)gash=max(gash,-1e3);\n"
++" if(hem<0.||gash<0.)discard;\n"
++" float lip=min(hem,gash),R=13.*dot_;\n"
++/* Its shape: the sheet, what it is made of, the roll of its lips. */
++" vec2 e=vec2(2.2*dot_/wide,2.2*dot_/high),h=heap(uv);float d0=h.x,dx=heap(uv+vec2(e.x,0.)).x-d0,dy=heap(uv+vec2(0.,e.y)).x-d0;\n"
++" float area=wide*high/(2.*ropes*15.*dot_*rest),thick=clamp(1./max(area,.05),0.,2.5);\n"
++" vec2 slack=vec2(cloud(uv*vec2(13.,9.)+seconds*.22),cloud(uv*vec2(12.,10.)+7.3-seconds*.19))-.5;\n"
++" vec3 up=normalize(cross(along,across));bool inside=up.z<0.;if(inside)up=-up;\n"
++" vec3 tu=across/wide,tv=along/high;vec3 q=normalize(up-tu*clamp(dx/(2.2*dot_),-1.7,1.7)-tv*clamp(dy/(2.2*dot_),-1.7,1.7)+(tu*slack.x+tv*slack.y)*.55);\n"
++/* What is in the window presses through: its picture as relief. */
++" float over=0.;vec2 in_=(at_.xy-at)/window_;\n"
++" if(home>.01&&in_.x>0.&&in_.y>0.&&in_.x<1.&&in_.y<1.){over=home;vec2 t=vec2(13.*dot_)/window_;const vec3 W=vec3(.35,.5,.15);\n"
++"  float a=dot(textureLod(shot,in_-vec2(t.x,0.),4.2).rgb,W),b=dot(textureLod(shot,in_+vec2(t.x,0.),4.2).rgb,W);\n"
++"  float c=dot(textureLod(shot,in_-vec2(0.,t.y),4.2).rgb,W),d=dot(textureLod(shot,in_+vec2(0.,t.y),4.2).rgb,W);\n"
++"  q=normalize(q-vec3(b-a,d-c,0.)*3.4*home);}\n"
++" if(lip<R*2.){float k=1.-lip/(R*2.),s=k*2.-1.;vec2 away=hem<gash?normalize(along.xy+1e-3):normalize(across.xy+1e-3)*(uv.x>seed.x?-1.:1.);\n"
++"  q=normalize(mix(q,vec3(away*s,sqrt(max(.04,1.-s*s))),.82));}\n"
++" float lit=max(0.,dot(q,vec3(-.38,-.70,.60))),wet=max(0.,dot(q,vec3(-.22,-.44,.87)));\n"
++/* The heart sends its blood up from the bar. */
++" float pulse=exp(-pow((fract(seconds*1.15-uv.y*.55)-.2)/.07,2.))+.6*exp(-pow((fract(seconds*1.15-uv.y*.55)-.38)/.07,2.));\n"
++" float light=.10+.62*lit+.62*pow(wet,24.)+.10*pulse*(.4+beat);if(inside)light*=.55;\n"
++/* Veins: they grow up from the bar into what is thin. */
++" vec2 m=vec2(uv.x*ropes*.62,uv.y*rest/(48.*dot_));m+=1.5*vec2(cloud(m*.5+3.1),cloud(m*.5+8.7));\n"
++" float grown=smoothstep(0.,.18,spread-uv.y+.22*(cloud(uv*9.)-.5)),v1=abs(cloud(m*vec2(.75,.42))-.5),v2=abs(cloud(m*vec2(1.7,1.25)+17.)-.5);\n"
++" float vein=grown*max(1.-v1/.036,.75*(1.-v2/.050)),flat_=smoothstep(1.25,.60,thick);vein*=.35+.65*flat_;\n"
++" uint rope=uint(int(floor(lane(uv)))+64),rolls=uint(int(floor(roll(uv,6.)))+64);uint own=h.y>.5?rolls*7u+1u:rope;\n"
++" uint draw=hash(own,77u)&15u;int kind=draw<9u?0:draw<12u?1:draw<14u?2:0;float patch_=cloud(uv*vec2(9.,7.)+31.);if(flat_>.5&&kind==2)kind=patch_>.62?2:0;if(patch_>.80)kind=1;\n"
++" if(vein>.12){kind=3;light=light*.80+.13*vein*(.6+.8*pulse);}\n"
++/* The rim is raw, and has bled. */
++" float raw=smoothstep(R*2.2,0.,lip);if(raw>.35&&vein<=.12)kind=dice(vec2(uv.x*90.,uv.y*70.))<.25?1:0;light+=.10*raw;\n"
++" float edge=smoothstep(.75,.15,q.z);if(day==1)light*=1.-.45*edge;\n"
++/* How much of what is behind it can be seen. */
++" float film=thick*mix(1.,.62,thin),shut=clamp(film*.95+.12*thin+.55*edge*edge+.38*max(vein,0.)+.9*raw+.16*pulse*flat_-.06,.16,1.);if(film>.8||day==1&&film>.5)shut=1.;\n"
++/* Only the window shines through it. Beside that is the wall, and on a pale one the skin would be milk. */
++" float way=uv.y*hung,off=max(smoothstep(.840,.885,abs(uv.x*2.-1.)),max(smoothstep(.375,.335,way),smoothstep(.885,.930,way)));shut=max(shut,off*.94);\n"
++" uint place=hash(uint(int(floor(uv.x*float(ropes)*4.3))+99)*64u+uint(int(floor(uv.y*rest/(8.*dot_)))&1023),uint(own&255u));\n"
++" int shade=int(clamp((light+(float(place>>16&255u)/255.-.5)*.05)*12.,0.,11.)),glyph=SETS[shade*9+int(place&63u)%9]-33;\n"
++" float says=clamp(film*1.3+(light-.36)*2.2+max(vein,0.)+raw*2.,0.,1.);if(float(place>>8&255u)/255.>says)glyph=-1;\n"
++" result=vec4(float(glyph<0?255:glyph)/255.,float(kind*12+shade)/255.,shut,mix(shut,1.,clamp(.35+says*.65,0.,1.)));\n"
++"}\n";
++
++/* Slime: a thread through three places, thick at its ends and drawn thin between them. It is never thinner than a
++ * character. */
++static const char caul_string_vertex[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D strings;uniform vec2 size,least;out float side,thick,run;out vec2 way;flat out int id;\n"
++"void main(){\n"
++" int s=gl_InstanceID;vec4 a=texelFetch(strings,ivec2(0,s),0),b=texelFetch(strings,ivec2(1,s),0);vec2 c=texelFetch(strings,ivec2(2,s),0).xy;\n"
++" float u=float(gl_VertexID>>1)/24.,v=1.-u;side=float(gl_VertexID&1)*2.-1.;gl_Position=vec4(2.,2.,2.,1.);if(a.z<=0.)return;\n"
++" vec2 m=2.*b.xy-.5*(a.xy+c),q=v*v*a.xy+2.*u*v*m+u*u*c,d=(m-a.xy)*v+(c-m)*u;d=length(d)>1e-3?normalize(d):vec2(0.,1.);\n"
++" float bead=exp(-pow((u-b.w)/.10,2.));thick=max(dot(abs(vec2(-d.y,d.x)),least),a.z*(.30+.9*exp(-u*7.)+.9*exp(-v*7.)+.75*bead));\n"
++" run=u*length(c-a.xy);way=d;id=s;q+=vec2(-d.y,d.x)*side*thick;gl_Position=vec4(q/size*2.-1.,-.9,1.);}\n";
++
++static const char caul_string_fragment[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform int day;in float side,thick,run;in vec2 way;flat in int id;out vec4 result;\n"
++CAUL_NOISE
++"void main(){\n"
++" vec2 n=vec2(-way.y,way.x)*side;vec3 q=vec3(n,sqrt(max(0.,1.-side*side)));\n"
++" float lit=max(0.,dot(q,vec3(-.38,-.70,.60))),wet=max(0.,dot(q,vec3(-.22,-.44,.87))),light=.34+.45*lit+.45*pow(wet,9.);\n"
++" uint place=hash(uint(run/7.),uint(id));vec2 a=abs(way);const int S[4]=int[4](58,111,56,59);int g=int(place)&15,one=g<3?S[g]:a.x>a.y*2.4?(g<9?126:45):a.y>a.x*2.4?(g<9?124:33):way.x*way.y>0.?92:47;\n"
++" int shade=int(clamp(light*12.,0.,11.));result=vec4(float(one-33)/255.,float((id%3==0?2:1)*12+shade)/255.,.12+.5*smoothstep(8.,14.,thick),1.);}\n";
++
++static const char caul_window_vertex[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D plate;uniform vec4 axes;uniform vec2 origin,at,size;uniform float bent;out vec2 p,on;out vec3 across,along;\n"
++CAUL_SPLINE
++"const vec2 FINE=vec2(48.,32.);\n"
++"void main(){\n"
++" vec2 uv=vec2(float(gl_VertexID>>1)/FINE.x,float(gl_InstanceID+(gl_VertexID&1))/FINE.y);p=uv*size;on=at+p;across=vec3(1.,0.,0.);along=vec3(0.,1.,0.);\n"
++" if(bent>0.){vec4 q,qu,qv;sheet(plate,uv,q,qu,qv);on+=q.xy;across+=qu.xyz/size.x;along+=qv.xyz/size.y;}\n"
++" gl_Position=vec4(origin+axes.xy*on.x+axes.zw*on.y,0.,1.);}\n";
++
++static const char caul_window_fragment[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D shot,meat;uniform vec2 size,cell;uniform float bent,wet,seconds,dot_;uniform vec3 blood;in vec2 p,on;in vec3 across,along;out vec4 result;\n"
++CAUL_NOISE
++"float cover(vec2 q){return texture(meat,q/cell/vec2(textureSize(meat,0))).b;}\n"
++"void main(){\n"
++" if(bent<=0.){result=texture(shot,p/size);return;}\n"
++/* Pressed together it lies in pleats, as steep as they have to be for what there is of it. */
++" float sx=length(across.xy),sy=length(along.xy),px=sqrt(max(0.,1./max(sx*sx,.02)-1.)),py=sqrt(max(0.,1./max(sy*sy,.02)-1.));\n"
++" float many=9.4248/size.x*4.,k=p.x*many+1.7*sin(p.y*.006)+.6*sin(p.y*.017),l=p.y*many*1.1+1.4*sin(p.x*.007+2.);\n"
++" vec3 n=normalize(cross(across,along)+vec3(-min(px,2.5)*cos(k),-min(py,2.5)*cos(l),0.));if(n.z<0.)n=-n;\n"
++/* What came off it has left it wet: that runs down, bends what is behind it a little, and shines. */
++" vec2 w=vec2(p.x/(17.*dot_),p.y/(260.*dot_)-seconds*.35);w.x+=.9*sin(w.y*2.1+w.x*.3);float a=cloud(w),b=cloud(w+vec2(.16,0.)),c=cloud(w+vec2(0.,.16));\n"
++" float film=wet*smoothstep(.56,.80,a);vec2 g=vec2(b-a,c-a)*film*5.;vec4 seen=texture(shot,(p+g*2.6*dot_)/size);\n"
++" vec3 m=normalize(n+vec3(-g*1.5,0.)),L=vec3(-.38,-.70,.60);float lit=max(0.,dot(n,L)),shine=pow(max(0.,dot(m,vec3(-.22,-.44,.87))),30.);\n"
++" seen.rgb*=.42+.58*lit/.60;seen.rgb+=film*max(0.,shine-pow(.87,30.))*vec3(.17,.11,.11);\n"
++/* The skin over it takes light from it, and what of that comes through is red; its lips throw a shadow. */
++" float over=cover(on),near=.4*cover(on-vec2(7.,13.)*dot_)+.35*cover(on-vec2(14.,25.)*dot_)+.25*cover(on-vec2(3.,34.)*dot_);\n"
++" seen.rgb*=1.-.55*max(0.,near-over*.8);seen.rgb*=mix(vec3(1.),blood*.9+.12,clamp(over*1.35,0.,1.)*.86);\n"
++" result=vec4(min(seen.rgb,seen.a),seen.a);}\n";
++
++/* As the bar is printed: a character, its ink, and the tissue behind it. */
++static const char caul_print_vertex[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform vec4 axes;uniform vec2 origin,size;out vec2 p;\n"
++"void main(){p=vec2(gl_VertexID&1,gl_VertexID>>1)*size;gl_Position=vec4(origin+axes.xy*p.x+axes.zw*p.y,0.,1.);}\n";
++
++static const char caul_print_fragment[] = "#version 300 es\n"
++"precision highp float;precision highp int;\n"
++"uniform highp sampler2D meat,letters,dye;uniform vec2 cell;in vec2 p;out vec4 result;\n"
++"void main(){\n"
++" ivec2 c=ivec2(p/cell);vec4 m=texelFetch(meat,c,0);if(m.a<=0.)discard;\n"
++" ivec2 d=ivec2((p-vec2(c)*cell)*vec2(6.,9.)/cell);int g=int(m.r*255.+.5),i=int(m.g*255.+.5);\n"
++" float on=g>93?0.:texelFetch(letters,ivec2(d.x,g*9+d.y),0).r;vec4 under=vec4(texelFetch(dye,ivec2(i,1),0).rgb,1.)*m.b;\n"
++" result=on>.5?vec4(texelFetch(dye,ivec2(i,0),0).rgb,1.)*m.a+under*(1.-m.a):under;}\n";
++
++/* Makes one of the programs, if it is not there. False if the driver does not take it. */
++static int
++caul_tool(CaulTools *t, int which)
++{
++	static const char *const vertex[] = {caul_flesh_vertex, caul_string_vertex, caul_window_vertex, caul_print_vertex};
++	static const char *const fragment[] = {caul_flesh_fragment, caul_string_fragment, caul_window_fragment, caul_print_fragment};
++	static const char *const units[][3] = {{"skin", "shot"}, {"strings"}, {"plate", "shot", "meat"}, {"meat", "letters", "dye"}};
++	GLuint *const programs[] = {&t->flesh, &t->string, &t->window, &t->print}, *program = programs[which];
++	int i;
++
++	if (*program)
++		return 1;
++	if (!(*program = asc_link(&vertex[which], 1, fragment[which])))
++		return 0;
++	glUseProgram(*program);
++	for (i = 0; i < 3 && units[which][i]; i++)
++		glUniform1i(glGetUniformLocation(*program, units[which][i]), i);
++	glUseProgram(0);
++#define U(field, name) t->field = glGetUniformLocation(*program, name)
++	if (which == 0) {
++		U(flesh_size, "size"); U(flesh_at, "at"); U(flesh_window, "window_"); U(flesh_rest, "rest"); U(flesh_seed, "seed");
++		U(flesh_cut, "cut"); U(flesh_seconds, "seconds"); U(flesh_dot, "dot_"); U(flesh_thin, "thin"); U(flesh_home, "home");
++		U(flesh_beat, "beat"); U(flesh_day, "day"); U(flesh_ropes, "ropes"); U(flesh_spread, "spread");
++	} else if (which == 1) {
++		U(string_size, "size"); U(string_least, "least"); U(string_day, "day");
++	} else if (which == 2) {
++		U(window_origin, "origin"); U(window_axes, "axes"); U(window_at, "at"); U(window_size, "size"); U(window_bent, "bent");
++		U(window_wet, "wet"); U(window_seconds, "seconds"); U(window_blood, "blood"); U(window_cell, "cell"); U(window_dot, "dot_");
++	} else {
++		U(print_origin, "origin"); U(print_axes, "axes"); U(print_size, "size"); U(print_cell, "cell");
++	}
++#undef U
++	return 1;
++}
++
++static void
++caul_drop(CaulTools *t)
++{
++	glDeleteProgram(t->flesh);
++	glDeleteProgram(t->string);
++	glDeleteProgram(t->window);
++	glDeleteProgram(t->print);
++	memset(t, 0, sizeof(*t));
++}
++
++/* Leaves nothing behind. */
++static void
++caul_free(Caul *c)
++{
++	const GLuint texture[] = {c->shot, c->meat, c->letters, c->dye, c->skin, c->plate};
++
++	glDeleteTextures(6, texture);
++	glDeleteRenderbuffers(1, &c->depth);
++	memset(c, 0, sizeof(*c));
++}
++
++static float
++caul_dice(Caul *c, float lo, float hi)
++{
++	return lo + (hi - lo) * asc_roll(c->dice++, c->chance);
++}
++
++static float
++caul_mix(float a, float b, float v)
++{
++	return a + (b - a) * v;
++}
++
++/* How much of the window is up, for a row of it (0 its head, 1 its foot), and a column (-1 to 1). Its head comes first,
++ * and the middle of that, where it is pushed. It goes foot first, in gulps, and the middle is drawn in before the rims. */
++static float
++caul_risen(int opens, float part, float row, float x)
++{
++	const float late = (opens ? 0.055f : 0.028f) * x * x;
++	float r;
++
++	if (opens)
++		return asc_smooth(0.015f + 0.15f * row + late, 0.42f + 0.13f * row + late, part);
++	r = asc_clamp((part - 0.335f - 0.12f * (1 - row) - late) / 0.45f, 0, 1);
++	r = r * (0.35f + 1.05f * r - 0.40f * r * r);
++	return 1 - asc_clamp(r + 0.034f * sinf(r * 18.85f) * (1 - r), 0, 1);
++}
++
++/* How far up its way the skin is to be, for a column of it (-1 to 1). */
++static float
++caul_climbs(const Caul *c, int opens, float part, float u)
++{
++	const float side = fabsf(u);
++
++	if (opens) {
++		/* Off it first where it is torn, and last at the rims. */
++		const float late = 0.05f * asc_smooth(0, 1.1f, fabsf(u - (2 * c->seed[0] - 1)));
++		const float down = asc_smooth(0.595f + late, 0.835f + late, part);
++		return 1 - down;
++	} else {
++		const float early = 0.055f * (1 - side * side), h = asc_smooth(-0.05f + early, 0.225f + early, part);
++		/* A jaw at a time. */
++		return asc_clamp(h + 0.17f * h * (1 - h) * sinf(part * 66 + (u < 0 ? 0 : 3.1416f)) * asc_smooth(0.1f, 0.5f, side), 0, 1);
++	}
++}
++
++/* What the muscles are after at a moment of the way. */
++typedef struct { float rise[CAUL_B][CAUL_A], gash, cut, thin, wet, mound, squeeze, ring, spread; } CaulWish;
++
++static void
++caul_wish(const Caul *c, float part, CaulWish *w)
++{
++	int i, k;
++
++	for (k = 0; k < CAUL_B; k++)
++		for (i = 0; i < CAUL_A; i++)
++			w->rise[k][i] = caul_risen(c->opens, part, (float)k / (CAUL_B - 1), 2.0f * (float)i / (CAUL_A - 1) - 1);
++	w->ring = -1;
++	w->squeeze = 0;
++	if (c->opens) {
++		w->mound = asc_smooth(-0.05f, 0.075f, part) * (1 - asc_smooth(0.30f, 0.55f, part)) * 1.25f + 0.5f * asc_smooth(0.60f, 0.72f, part) * (1 - asc_smooth(0.86f, 0.97f, part));
++		w->cut = asc_smooth(0.565f, 0.66f, part);
++		w->gash = asc_smooth(0.58f, 0.85f, part);
++		w->thin = asc_smooth(0.26f, 0.54f, part);
++		w->wet = asc_smooth(0.30f, 0.50f, part) * (1 - asc_smooth(0.74f, 0.95f, part));
++		w->spread = 1.25f * asc_smooth(0.14f, 0.60f, part);
++	} else {
++		w->mound = asc_smooth(0, 0.10f, part) * (1 - asc_smooth(0.88f, 0.97f, part));
++		w->cut = w->gash = 0;
++		w->thin = 0.80f * asc_smooth(0.24f, 0.40f, part) * (1 - asc_smooth(0.52f, 0.72f, part));
++		w->wet = asc_smooth(0.13f, 0.32f, part);
++		w->squeeze = asc_smooth(0.27f, 0.40f, part);
++		w->ring = part > 0.38f ? (part - 0.38f) / 0.135f : -1;
++		w->spread = 1.25f * asc_smooth(0.10f, 0.40f, part);
++	}
++}
++
++/* Where a place of the window is now, between its knots, on the output. x, y: -1 to 1, and 0 at its head to 1. */
++static void
++caul_on(const Caul *c, float x, float y, float to[3])
++{
++	const float fx = asc_clamp((x + 1) / 2, 0, 1) * (CAUL_A - 1), fy = asc_clamp(y, 0, 1) * (CAUL_B - 1);
++	const int i = fx >= CAUL_A - 2 ? CAUL_A - 2 : (int)fx, j = fy >= CAUL_B - 2 ? CAUL_B - 2 : (int)fy;
++	const float u = fx - (float)i, v = fy - (float)j;
++	int k;
++
++	for (k = 0; k < 3; k++)
++		to[k] = (c->off[j][i][k] * (1 - u) + c->off[j][i + 1][k] * u) * (1 - v) + (c->off[j + 1][i][k] * (1 - u) + c->off[j + 1][i + 1][k] * u) * v;
++	to[0] += c->now[0] + fx / (CAUL_A - 1) * (float)c->width;
++	to[1] += c->now[1] + fy / (CAUL_B - 1) * (float)c->height;
++}
++
++/* How fast it goes there. */
++static void
++caul_goes(const Caul *c, float x, float y, float to[3])
++{
++	const float fx = asc_clamp((x + 1) / 2, 0, 1) * (CAUL_A - 1), fy = asc_clamp(y, 0, 1) * (CAUL_B - 1);
++	const int i = fx >= CAUL_A - 2 ? CAUL_A - 2 : (int)fx, j = fy >= CAUL_B - 2 ? CAUL_B - 2 : (int)fy;
++	const float u = fx - (float)i, v = fy - (float)j;
++	int k;
++
++	for (k = 0; k < 3; k++)
++		to[k] = (c->drift[j][i][k] * (1 - u) + c->drift[j][i + 1][k] * u) * (1 - v) + (c->drift[j + 1][i][k] * (1 - u) + c->drift[j + 1][i + 1][k] * u) * v;
++}
++
++/* Where the skin would lie if it had no weight: `way` up from the bar (0), over the foot of the window and its face to
++ * behind its head (1). u: -1 to 1, and there it goes around the rims. soft: how free it hangs there. along: how fast what it lies
++ * on goes, which takes it along. */
++static void
++caul_lies(const Caul *c, float u, float way, float mound, float to[3], float *soft, float along[3])
++{
++	const float rim = (float)(CAUL_U - 3) / (CAUL_U - 1), rows = CAUL_V - 1 - CAUL_STALK, stalk = (float)CAUL_STALK / (CAUL_V - 1);
++	const float x = asc_clamp(u / rim, -1, 1), beyond = asc_clamp((fabsf(u) - rim) / (1 - rim), 0, 1) * (u < 0 ? -1.0f : 1.0f);
++	const float r = way <= stalk ? 0 : (way - stalk) / (1 - stalk) * rows, m = 17 * c->dot, lift = 24 * c->dot;
++	const float row = 1 - asc_clamp((r - 1) / (rows - 2), 0, 1), under = 1 - asc_min(1, r), behind = asc_max(0, r - rows + 1);
++	const float foot[2] = {c->bar[0] + u * c->base, c->bar[1] + 16 * c->dot};
++	int i;
++
++	caul_on(c, x, row, to);
++	caul_goes(c, x, row, along);
++	to[0] += beyond * m;
++	to[1] += under * m;
++	if (behind > 0) {
++		/* Off its head, whichever way that looks there. */
++		float a[3], b[3], far;
++		caul_on(c, x - 0.12f, 0, a);
++		caul_on(c, x + 0.12f, 0, b);
++		far = asc_max(1e-3f, asc_far(b[0] - a[0], b[1] - a[1]));
++		to[0] += behind * m * 1.25f * (b[1] - a[1]) / far;
++		to[1] -= behind * m * 1.25f * (b[0] - a[0]) / far;
++	}
++	/* It lies on the face and falls off to the wall behind it. */
++	to[2] += lift * (1 - 1.7f * asc_max(fabsf(beyond), asc_max(under, behind)));
++	*soft = 0;
++	if (way < stalk) {
++		/* From the bar to the foot of the window it hangs free, and is drawn in by its own tension. */
++		const float k = way / stalk, e = k * k * (3 - 2 * k), sag = 4 * k * (1 - k);
++		to[0] = caul_mix(foot[0], to[0], e * 0.72f + 0.28f * k) - u * sag * 0.10f * c->base;
++		to[1] = caul_mix(foot[1], to[1], k);
++		to[2] = to[2] * k + 20 * c->dot * sag;
++		*soft = sag;
++		for (i = 0; i < 3; i++)
++			along[i] *= k;
++	}
++	/* No seam of it is straight. */
++	{
++		const float t = (float)c->lived, rag = asc_max(asc_max(under, behind), fabsf(beyond)) * asc_smooth(stalk, stalk * 1.4f, way);
++		to[1] += rag * c->dot * (9 * sinf(u * 11 + c->seed[0] * 40) + 6 * sinf(u * 23 + c->seed[1] * 70) + 4 * sinf(u * 17 - t * 4));
++		to[0] += rag * c->dot * (7 * sinf(way * 13 + c->seed[1] * 40) + 4 * sinf(way * 19 + t * 3.7f));
++	}
++	/* What pushes from below lifts the bar. */
++	if (mound > 0) {
++		const float high = foot[1] - (78 * mound * (1 - u * u * u * u) + 16) * c->dot * asc_min(1, way * 2.4f);
++		if (to[1] > high) {
++			to[2] = caul_mix(to[2], 22 * c->dot * (1 - way), 0.6f);
++			to[1] = high;
++			along[1] = 0;
++		}
++	}
++	/* What is in the bar is not wider than the bar. */
++	if (way < stalk) {
++		const float in = (1 - way / stalk * way / stalk) * asc_smooth(c->bar[1] - 190 * c->dot, c->bar[1] - 20 * c->dot, to[1]), most = c->base * (1 - 0.06f * in);
++		const float over = fabsf(to[0] - c->bar[0]) - most;
++		if (over > 0 && in > 0)
++			to[0] -= over * in * (to[0] < c->bar[0] ? -1.0f : 1.0f);
++	}
++}
++
++/* Prepares a window for its way. The caller puts its picture into `shot`, and then calls caul_developed(). base: half
++ * the width of the bar, in pixels of the output. The tools have to outlive it. */
++static int
++caul_new(Caul *c, CaulTools *tools, const AscWindow *o, float base, uint32_t seed)
++{
++	uint8_t dots[ASC_LETTERS * ASC_PRINT_H][ASC_PRINT_W];
++	int i, k;
++
++	memset(c, 0, sizeof(*c));
++	if (o->width < 1 || o->height < 1 || o->width > 16000 || o->height > 16000 || o->out[0] < 1 || o->out[1] < 1)
++		return 0;
++	for (i = 0; i < CAUL_TOOLS; i++)
++		if (!caul_tool(tools, i))
++			return 0;
++	c->tools = tools;
++	c->width = o->width;
++	c->height = o->height;
++	c->opens = o->opens;
++	c->dot = (float)o->dot;
++	c->base = asc_max(base, 60 * c->dot);
++	c->chance = seed;
++	for (i = 0; i < 2; i++) {
++		c->out[i] = o->out[i];
++		c->bar[i] = (float)o->bar[i];
++	}
++	c->home[0] = c->now[0] = (float)o->x;
++	c->home[1] = c->now[1] = (float)o->y;
++	c->cell[0] = ASC_PRINT_W * o->dot;
++	c->cell[1] = ASC_PRINT_H * o->dot;
++	c->meat_size[0] = o->out[0] / c->cell[0] + 1;
++	c->meat_size[1] = o->out[1] / c->cell[1] + 1;
++	c->rest = asc_max(320 * c->dot, asc_max(c->bar[1] - (float)o->y, (float)o->height));
++	{
++		/* It tears where the pointer is, if that is on the window, and not at its rim. */
++		const float x = (float)(o->pointer[0] - o->x) / (float)o->width, y = (float)(o->pointer[1] - o->y) / (float)o->height;
++		const int on = o->points && x >= 0 && x <= 1 && y >= 0 && y <= 1;
++		const float stalk = (float)CAUL_STALK / (CAUL_V - 1);
++		c->seed[0] = on ? asc_clamp(x, 0.14f, 0.86f) : caul_dice(c, 0.34f, 0.66f);
++		c->seed[1] = stalk + (1 - stalk) * (1 - (on ? asc_clamp(y, 0.15f, 0.85f) : caul_dice(c, 0.35f, 0.6f)));
++	}
++	for (i = 0; i < CAUL_U; i++)
++		c->hem[i] = c->opens ? 1 : 0;
++	if (c->opens) {
++		for (k = 0; k < CAUL_B; k++)
++			for (i = 0; i < CAUL_A; i++) {
++				c->off[k][i][0] = c->bar[0] + (2.0f * (float)i / (CAUL_A - 1) - 1) * 0.5f * c->base - c->now[0] - (float)i / (CAUL_A - 1) * (float)c->width;
++				c->off[k][i][1] = c->bar[1] + (90 + 40 * (float)k / (CAUL_B - 1)) * c->dot - c->now[1] - (float)k / (CAUL_B - 1) * (float)c->height;
++			}
++	} else
++		c->place = 1;
++	for (k = 0; k < CAUL_V; k++)
++		for (i = 0; i < CAUL_U; i++) {
++			float soft, along[3];
++			caul_lies(c, 2.0f * (float)i / (CAUL_U - 1) - 1, (float)k / (CAUL_V - 1) * c->hem[i], 0, c->at[k][i], &soft, along);
++		}
++	for (i = 0; i < ASC_LETTERS * ASC_PRINT_H; i++)
++		for (k = 0; k < ASC_PRINT_W; k++)
++			dots[i][k] = asc_print[i / ASC_PRINT_H][i % ASC_PRINT_H] >> (ASC_PRINT_W - 1 - k) & 1 ? 255 : 0;
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++	c->letters = asc_texture(GL_NEAREST);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, ASC_PRINT_W, ASC_LETTERS * ASC_PRINT_H, 0, GL_RED, GL_UNSIGNED_BYTE, dots);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++	c->dye = asc_texture(GL_NEAREST);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ASC_KINDS * ASC_SHADES, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++	c->meat = asc_texture(GL_LINEAR);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->meat_size[0], c->meat_size[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++	glGenRenderbuffers(1, &c->depth);
++	glBindRenderbuffer(GL_RENDERBUFFER, c->depth);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, c->meat_size[0], c->meat_size[1]);
++	glBindRenderbuffer(GL_RENDERBUFFER, 0);
++	/* The strings are in the lines above the knots. */
++	c->skin = asc_texture(GL_NEAREST);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, CAUL_U + 2, CAUL_V + 2, 0, GL_RGBA, GL_FLOAT, NULL);
++	c->plate = asc_texture(GL_NEAREST);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, CAUL_A + 2, CAUL_B + 2, 0, GL_RGBA, GL_FLOAT, NULL);
++	c->shot = asc_texture(GL_LINEAR_MIPMAP_LINEAR);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c->width, c->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	return glGetError() == GL_NO_ERROR;
++}
++
++/* The colours are those of the bar: the ground, the text and the red of the theme, as for asc_dye(). */
++static void
++caul_dye(Caul *c, const float ground[3], const float pale[3], const float red[3])
++{
++	static Ascii as;  /* for its two fields; it is large */
++
++	as.dye = c->dye;
++	asc_dye(&as, ground, pale, red);
++	c->day = as.day;
++	as.dye = 0;
++}
++
++/* The picture is there. */
++static void
++caul_developed(Caul *c)
++{
++	glBindTexture(GL_TEXTURE_2D, c->shot);
++	glGenerateMipmap(GL_TEXTURE_2D);
++	glBindTexture(GL_TEXTURE_2D, 0);
++}
++
++/* The window took another size, or another picture was laid out: `c` is new, and goes on from where `from` is. */
++static void
++caul_carry(Caul *c, const Caul *from)
++{
++	int i, k, l;
++
++	memcpy(c->at, from->at, sizeof(c->at));
++	memcpy(c->pace, from->pace, sizeof(c->pace));
++	memcpy(c->drift, from->drift, sizeof(c->drift));
++	memcpy(c->hem, from->hem, sizeof(c->hem));
++	memcpy(c->hems, from->hems, sizeof(c->hems));
++	memcpy(c->string, from->string, sizeof(c->string));
++	memcpy(c->seed, from->seed, sizeof(c->seed));
++	memcpy(c->now, from->now, sizeof(c->now));
++	/* Its knots stay where they are on the output, but not beside a place that is no more. */
++	for (k = 0; k < CAUL_B; k++)
++		for (i = 0; i < CAUL_A; i++)
++			for (l = 0; l < 3; l++) {
++				const float grown = l == 0 ? (float)i / (CAUL_A - 1) * (float)(c->width - from->width) : l == 1 ? (float)k / (CAUL_B - 1) * (float)(c->height - from->height) : 0;
++				c->off[k][i][l] = from->off[k][i][l] - grown;
++			}
++	c->opens = from->opens;
++	c->share = from->share;
++	c->from = from->from;
++	c->part = from->part;
++	c->gash = from->gash;
++	c->gashes = from->gashes;
++	c->cut = from->cut;
++	c->thin = from->thin;
++	c->wet = from->wet;
++	c->place = from->place;
++	c->spread = from->spread;
++	c->beat = from->beat;
++	c->dice = from->dice;
++	c->owed = from->owed;
++	c->lived = from->lived;
++}
++
++/* Turns it round where it is. Says how much of the other way is behind it already: the caller begins that way with a
++ * share of 0 again, and takes so much less time for it. */
++static float
++caul_turn(Caul *c, int opens)
++{
++	float up = 0, skin = 0, best = 1e9f, at = 0;
++	int i, k;
++
++	if (!opens == !c->opens)
++		return c->from;
++	for (i = 0; i < CAUL_B; i++)
++		up += 1 + (c->off[i][CAUL_A / 2][1] - 0) / asc_min(-1, c->now[1] + (float)i / (CAUL_B - 1) * (float)c->height - c->bar[1] - (90 + 40 * (float)i / (CAUL_B - 1)) * c->dot);
++	up = asc_clamp(up / CAUL_B, 0, 1);
++	for (i = 0; i < CAUL_U; i++)
++		skin += c->hem[i] / CAUL_U;
++	/* The moment of the other way that is most like this one: by how far the window is up, or else by the skin. */
++	for (k = 0; k <= 200; k++) {
++		const float part = (float)k / 200;
++		float risen = 0, climbs = 0, far;
++		for (i = 0; i < CAUL_B; i++)
++			risen += caul_risen(opens, part, (float)i / (CAUL_B - 1), 0) / CAUL_B;
++		for (i = 0; i < 9; i++)
++			climbs += caul_climbs(c, opens, part, (float)(i - 4) / 4) / 9;
++		far = fabsf(risen - up) * 2 + fabsf(climbs - skin);
++		if (far < best) {
++			best = far;
++			at = part;
++		}
++	}
++	c->opens = opens;
++	/* Never 0: that would be a window that nothing has touched yet. */
++	c->from = asc_clamp(at, 0.002f, 0.9f);
++	c->share = 0;
++	c->part = c->from;
++	return c->from;
++}
++
++/* The window for so many seconds: heavy and stiff, and one body, so that a pull at one place goes through all of it. */
++static void
++caul_heave(Caul *c, const CaulWish *w, float dt)
++{
++	const float half = (float)c->width / 2, middle = c->now[0] + half, settle = c->opens ? 95 * asc_smooth(0.80f, 0.97f, c->part) : 0;
++	const float narrow = asc_min(1, 0.62f * c->base / half), t = (float)c->lived;
++	float lag[CAUL_B][CAUL_A][3];
++	int i, k, l;
++
++	for (k = 0; k < CAUL_B; k++) {
++		const float row = (float)k / (CAUL_B - 1), y = c->now[1] + row * (float)c->height, in = c->bar[1] + (90 + 40 * row) * c->dot;
++		for (i = 0; i < CAUL_A; i++) {
++			const float x = 2.0f * (float)i / (CAUL_A - 1) - 1, r = w->rise[k][i], at = in + (y - in) * r;
++			/* It is as wide as the skin lets it be there; and the gulps go down it. */
++			const float ring = w->ring < 0 ? 0 : asc_bump((at - (c->now[1] + fmodf(w->ring, 1) * (c->bar[1] - c->now[1]))) / (0.16f * (c->bar[1] - c->now[1])));
++			const float wide = caul_mix(narrow, 1, asc_smooth(0.10f, 0.92f, r)) * (1 - 0.055f * w->squeeze * (1 - 0.3f * sinf(t * 11))) * (1 - 0.13f * ring);
++			const float centre = caul_mix(c->bar[0], middle, asc_smooth(0, 0.85f, r));
++			const float to[3] = {centre + x * half * wide, at + 14 * c->dot * w->squeeze * sinf(x * 2.4f + t * 9) * (row - 0.5f) * 2,
++				(1 - r) * 30 * c->dot * (1 - x * x) + w->squeeze * 12 * c->dot * (1 - x * x)};
++			lag[k][i][0] = to[0] - (middle + x * half) - c->off[k][i][0];
++			lag[k][i][1] = to[1] - y - c->off[k][i][1];
++			lag[k][i][2] = to[2] - c->off[k][i][2];
++		}
++	}
++	for (k = 0; k < CAUL_B; k++)
++		for (i = 0; i < CAUL_A; i++)
++			for (l = 0; l < 3; l++) {
++				const float own = lag[k][i][l], next = lag[k ? k - 1 : k][i][l] + lag[k < CAUL_B - 1 ? k + 1 : k][i][l]
++						+ lag[k][i ? i - 1 : i][l] + lag[k][i < CAUL_A - 1 ? i + 1 : i][l] - 4 * own;
++				float *v = &c->drift[k][i][l], *p = &c->off[k][i][l];
++				*v += (260 * own - 420 * next - (15 + settle) * *v) * dt;
++				*v = asc_clamp(*v, -9000 * c->dot, 9000 * c->dot);
++				*p += *v * dt;
++				if (settle > 0)
++					*p *= 1 - asc_min(0.9f, 0.28f * settle * dt);
++			}
++}
++
++/* The skin for so many seconds: it hangs, clings, is stretched, and is late. */
++static void
++caul_hang(Caul *c, const CaulWish *w, const AscHand *h, float dt)
++{
++	const float t = (float)c->lived, reach = 120 * c->dot, tight = c->opens ? 0 : w->squeeze;
++	static const float push[2] = {-1, 1};
++	float lag[CAUL_V][CAUL_U][3], takes[CAUL_V][CAUL_U][3];
++	int i, k, l;
++
++	for (i = 0; i < CAUL_U; i++) {
++		const float u = 2.0f * (float)i / (CAUL_U - 1) - 1, want = caul_climbs(c, c->opens, c->part, u);
++		const float left = i ? c->hem[i - 1] : c->hem[i], right = i < CAUL_U - 1 ? c->hem[i + 1] : c->hem[i];
++		c->hems[i] += (800 * (want - c->hem[i]) + 700 * (left + right - 2 * c->hem[i]) - 42 * c->hems[i]) * dt;
++	}
++	for (i = 0; i < CAUL_U; i++)
++		c->hem[i] = asc_clamp(c->hem[i] + c->hems[i] * dt, 0, 1);
++	for (k = 0; k < CAUL_V; k++)
++		for (i = 0; i < CAUL_U; i++) {
++			const float v = (float)k / (CAUL_V - 1), *p = c->at[k][i];
++			float u = 2.0f * (float)i / (CAUL_U - 1) - 1, to[3], soft, *with = takes[k][i];
++			if (c->gash > 0 && v > c->seed[1] - 0.25f) {
++				/* What is torn is drawn aside, on the window, to its rims. */
++				const float s = 2 * c->seed[0] - 1, side = push[u > s], room = side - s;
++				const float much = c->gash * 0.94f * asc_smooth(c->seed[1] - 0.22f, c->seed[1] + 0.10f, v);
++				u = u + (side - u) * much * asc_smooth(0, 0.05f, asc_max(0.03f, (u - s) / room));
++			}
++			caul_lies(c, u, v * c->hem[i], w->mound, to, &soft, with);
++			/* Its weight, and what moves in it. */
++			to[1] += soft * 10 * c->dot;
++			to[2] += 7 * c->dot * sinf(v * 11 - t * 7 + u * 3) + 5 * c->dot * sinf(u * 9 + t * 5.3f + v * 4);
++			to[2] -= 9 * c->dot * tight;
++			for (l = 0; l < 3; l++)
++				lag[k][i][l] = to[l] - p[l];
++		}
++	for (k = 0; k < CAUL_V; k++)
++		for (i = 0; i < CAUL_U; i++) {
++			float *p = c->at[k][i], *v = c->pace[k][i], f[3];
++			const float *own = lag[k][i], *down = lag[k ? k - 1 : k][i], *up = lag[k < CAUL_V - 1 ? k + 1 : k][i];
++			const float *left = lag[k][i ? i - 1 : i], *right = lag[k][i < CAUL_U - 1 ? i + 1 : i];
++			const float hold = k ? 300 : 2600, slow = k ? 17 : 70;
++			for (l = 0; l < 3; l++)
++				f[l] = hold * own[l] - 1500 * (down[l] + up[l] + left[l] + right[l] - 4 * own[l]) * (k ? 1 : 0) - slow * (v[l] - 0.85f * takes[k][i][l]);
++			if (h->here) {
++				/* The hand presses into it and takes it along. */
++				const float dx = p[0] - h->at[0], dy = p[1] - h->at[1], near = asc_bump(asc_far(dx, dy) / reach);
++				f[0] += near * 6 * (h->speed[0] - v[0]);
++				f[1] += near * 6 * (h->speed[1] - v[1]);
++				f[2] -= near * 5200 * c->dot;
++			}
++			for (l = 0; l < 3; l++) {
++				v[l] = asc_clamp(v[l] + f[l] * dt, -9000 * c->dot, 9000 * c->dot);
++				p[l] += v[l] * dt;
++			}
++			/* What goes around the rim of the window is held by it, and cannot be left behind by more than a little. */
++			if (k > CAUL_STALK && c->gash < 0.02f && (k == CAUL_V - 1 ? c->hem[i] > 0.96f : i == 0 || i == CAUL_U - 1)) {
++				const float dx = own[0] - v[0] * dt, dy = own[1] - v[1] * dt, far = asc_far(dx, dy);
++				/* The nearer, the softer. */
++				const float most = far - asc_min((c->opens ? 14 : 9) * c->dot, (c->opens ? 0.25f : 0.14f) * asc_max(0, far - (c->opens ? 4 : 8) * c->dot)) * (k == CAUL_V - 1 ? asc_smooth(0.96f, 1, c->hem[i]) : 1);
++				if (far > most) {
++					p[0] += dx * (1 - most / far);
++					p[1] += dy * (1 - most / far);
++				}
++			}
++		}
++	/* The window is in it: where it is closed, no corner of that comes out. */
++	for (k = CAUL_STALK + 1; k < CAUL_V; k++)
++		for (i = 0; i < 2; i++) {
++			const int at = i ? CAUL_U - 1 : 0;
++			const float r = (float)k * c->hem[at] - CAUL_STALK;
++			float edge[3], over;
++			if (r < 0)
++				continue;
++			caul_on(c, i ? 1 : -1, 1 - asc_clamp((r - 1) / (CAUL_V - 3 - CAUL_STALK), 0, 1), edge);
++			over = (edge[0] - c->at[k][at][0]) * push[i] + 9 * c->dot;
++			if (over > 0 && c->gash < 0.02f)
++				c->at[k][at][0] += push[i] * asc_min(0.5f * over, 9 * c->dot);
++		}
++	for (i = 0; i < CAUL_U && c->gash < 0.02f; i++) {
++		float edge[3], over;
++		if (c->hem[i] < 0.985f)
++			continue;
++		caul_on(c, asc_clamp((2.0f * (float)i / (CAUL_U - 1) - 1) * 1.06f, -1, 1), 0, edge);
++		over = c->at[CAUL_V - 1][i][1] - edge[1] + 9 * c->dot;
++		if (over > 0)
++			c->at[CAUL_V - 1][i][1] -= asc_min(0.2f * over, 9 * c->dot);
++	}
++}
++
++/* Slime for so many seconds. Where a lip slides over the window, some of it sticks and is drawn out. */
++static void
++caul_stick(Caul *c, float dt)
++{
++	const float s = c->opens ? asc_smooth(0.59f, 0.64f, c->part) * (1 - asc_smooth(0.82f, 0.88f, c->part)) : 0.5f * asc_smooth(0.05f, 0.09f, c->part) * (1 - asc_smooth(0.20f, 0.26f, c->part));
++	const float ends = c->opens ? 1 - asc_smooth(0.85f, 0.93f, c->part) : 1 - asc_smooth(0.30f, 0.38f, c->part);
++	int i, l;
++
++	c->owed = asc_min(3, c->owed + 75 * s * dt);
++	for (i = 0; i < CAUL_STRINGS; i++) {
++		CaulString *q = &c->string[i];
++		float on[3], len, stuck[2];
++		const float *lip;
++		if (q->r <= 0) {
++			float x, y;
++			if (c->owed < 1)
++				continue;
++			c->owed -= 1;
++			*q = (CaulString){.u = (int)caul_dice(c, 1, CAUL_U - 1.01f), .v = CAUL_V - 1};
++			if (c->opens && caul_dice(c, 0, 1) < 0.6f) {
++				/* At a lip of the gash. */
++				q->u = (int)asc_clamp(c->seed[0] * (CAUL_U - 1) + (caul_dice(c, 0, 1) < 0.5f ? -2.4f : 3.4f), 1, CAUL_U - 2);
++				q->v = (int)caul_dice(c, asc_min(c->seed[1] * (CAUL_V - 1), CAUL_V - 4), CAUL_V - 1.01f);
++			}
++			lip = c->at[q->v][q->u];
++			x = (lip[0] - c->now[0]) / (float)c->width;
++			y = (lip[1] - c->now[1]) / (float)c->height;
++			if (x < 0.02f || x > 0.98f || y < 0.02f || y > 0.97f || c->place < 0.7f)
++				continue;
++			q->on[0] = x * 2 - 1;
++			q->on[1] = y;
++			q->mid[0] = lip[0];
++			q->mid[1] = lip[1];
++			q->r = caul_dice(c, 3.5f, 8) * sqrtf(c->dot);
++			q->holds = caul_dice(c, 110, 420) * c->dot;
++		}
++		lip = c->at[q->v][q->u];
++		caul_on(c, q->on[0], q->on[1], on);
++		stuck[0] = on[0];
++		stuck[1] = on[1];
++		len = asc_far(lip[0] - stuck[0], lip[1] - stuck[1]);
++		if (q->torn <= 0 && (len > q->holds || ends < 0.4f))
++			q->torn = 1e-3f;
++		if (q->torn > 0 && (q->torn += dt) > 0.11f) {
++			q->r = 0;
++			continue;
++		}
++		for (l = 0; l < 2; l++) {
++			q->speed[l] += (210 * ((lip[l] + stuck[l]) / 2 - q->mid[l]) - 8 * q->speed[l] + (l ? 9500 * c->dot : 0)) * dt;
++			q->mid[l] += asc_clamp(q->speed[l], -5000, 5000) * dt;
++		}
++	}
++}
++
++/* A frame in the life of it, so many seconds long. share: how much of this way is over then, 0 to 1. */
++static void
++caul_stir(Caul *c, const AscHand *h, double share, double seconds)
++{
++	const float was = c->share, is = asc_clamp((float)share, 0, 1), life = (float)fmin(seconds, 0.05);
++	const int steps = (int)ceilf(life * 125);
++	int s, i;
++
++	for (i = 0; i < 2; i++)
++		c->now[i] = h->now[i];
++	for (s = 1; s <= steps; s++) {
++		const float dt = life / (float)steps, f = is < was ? 1 : (float)s / (float)steps;
++		CaulWish w;
++		float up = 0, beats;
++		c->lived += dt;
++		c->part = c->from + (1 - c->from) * (was + (is - was) * f);
++		caul_wish(c, c->part, &w);
++		c->gashes += (300 * (w.gash - c->gash) - 24 * c->gashes) * dt;
++		c->gash = asc_max(0, c->gash + c->gashes * dt);
++		c->cut += (w.cut - c->cut) * asc_min(1, 14 * dt);
++		c->thin += (w.thin - c->thin) * asc_min(1, 16 * dt);
++		c->wet += (w.wet - c->wet) * asc_min(1, 14 * dt);
++		c->spread += (w.spread - c->spread) * asc_min(1, 12 * dt);
++		beats = fmodf((float)c->lived * 1.15f, 1);
++		c->beat = asc_bump((beats - 0.10f) / 0.05f) + 0.7f * asc_bump((beats - 0.27f) / 0.06f);
++		caul_heave(c, &w, dt);
++		caul_hang(c, &w, h, dt);
++		caul_stick(c, dt);
++		for (i = 0; i < CAUL_B; i++)
++			up = asc_max(up, asc_far(c->off[i][0][0], c->off[i][0][1]) + asc_far(c->off[i][CAUL_A - 1][0], c->off[i][CAUL_A - 1][1]));
++		up = 1 - asc_smooth(40 * c->dot, 340 * c->dot, up);
++		c->place += (up - c->place) * asc_min(1, 14 * dt);
++	}
++	c->share = is;
++	c->part = c->from + (1 - c->from) * is;
++}
++
++/* Whether the window is itself, or there is nothing. */
++static int
++caul_ends(const Caul *c)
++{
++	if (c->opens)
++		return c->share >= 1 ? 1 : c->share <= 0 && c->from <= 0 ? -1 : 0;
++	return c->share >= 1 ? -1 : c->share <= 0 && c->from <= 0 ? 1 : 0;
++}
++
++/* The box around everything that a frame can show, in pixels of the output. */
++static void
++caul_reach(const Caul *c, float box[4])
++{
++	const int ends = caul_ends(c);
++	int i, k, l;
++
++	box[0] = box[2] = c->now[0];
++	box[1] = box[3] = c->now[1];
++	if (ends > 0) {
++		box[2] += (float)c->width;
++		box[3] += (float)c->height;
++		return;
++	}
++	if (ends < 0) {
++		box[2] = box[0];
++		return;
++	}
++	box[0] = box[1] = 1e9f;
++	box[2] = box[3] = -1e9f;
++	for (k = 0; k < CAUL_B; k++)
++		for (i = 0; i < CAUL_A; i++) {
++			const float q[2] = {c->now[0] + (float)i / (CAUL_A - 1) * (float)c->width + c->off[k][i][0], c->now[1] + (float)k / (CAUL_B - 1) * (float)c->height + c->off[k][i][1]};
++			asc_hold(box, q);
++		}
++	for (k = 0; k < CAUL_V; k++)
++		for (i = 0; i < CAUL_U; i++)
++			asc_hold(box, c->at[k][i]);
++	for (i = 0; i < CAUL_STRINGS; i++)
++		if (c->string[i].r > 0) {
++			const float *lip = c->at[c->string[i].v][c->string[i].u];
++			float on[3];
++			caul_on(c, c->string[i].on[0], c->string[i].on[1], on);
++			/* The thread goes through the middle, so its bow lies beyond it. */
++			for (l = 0; l < 2; l++)
++				on[l] = 2 * c->string[i].mid[l] - 0.5f * (on[l] + lip[l]);
++			asc_hold(box, on);
++		}
++	/* A curve through the knots keeps between them; and a character that it touches is drawn whole. */
++	for (l = 0; l < 4; l++)
++		box[l] += (l < 2 ? -1.0f : 1.0f) * (float)(c->cell[l % 2] * 2 + 14 * (int)c->dot);
++}
++
++/* Writes a sheet of knots into its texture, with a rim that goes on as it ends. */
++static void
++caul_knots(GLuint texture, const float *knots, int wide, int high, const float *hem)
++{
++	float to[(CAUL_V + 2) * (CAUL_U + 2)][4];
++	const int line = wide + 2;
++	int i, k, l;
++
++	for (k = 0; k < high; k++) {
++		float (*row)[4] = to + (k + 1) * line;
++		for (i = 0; i < wide; i++) {
++			memcpy(row[i + 1], knots + (k * wide + i) * 3, 3 * sizeof(float));
++			row[i + 1][3] = hem ? hem[i] : 0;
++		}
++		for (l = 0; l < 4; l++) {
++			row[0][l] = 2 * row[1][l] - row[2][l];
++			row[wide + 1][l] = 2 * row[wide][l] - row[wide - 1][l];
++		}
++	}
++	for (i = 0; i < line; i++)
++		for (l = 0; l < 4; l++) {
++			to[i][l] = 2 * to[line + i][l] - to[2 * line + i][l];
++			to[(high + 1) * line + i][l] = 2 * to[high * line + i][l] - to[(high - 1) * line + i][l];
++		}
++	glBindTexture(GL_TEXTURE_2D, texture);
++	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, line, high + 2, GL_RGBA, GL_FLOAT, to);
++}
++
++/* The skin as it is in this frame, a character of the bar to a pixel. */
++static void
++caul_grow(Caul *c)
++{
++	const CaulTools *t = c->tools;
++	const float size[2] = {(float)(c->meat_size[0] * c->cell[0]), (float)(c->meat_size[1] * c->cell[1])};
++	float strings[CAUL_STRINGS][3][4] = {{{0}}};
++	GLint old, view[4];
++	GLuint into, threads = 0;
++	int i, l, many = 0;
++
++	for (i = 0; i < CAUL_STRINGS; i++) {
++		const CaulString *q = &c->string[i];
++		const float *lip = c->at[q->v][q->u];
++		float on[3], r;
++		if (q->r <= 0)
++			continue;
++		caul_on(c, q->on[0], q->on[1], on);
++		r = q->r * asc_clamp(1.25f - 0.6f * asc_far(lip[0] - on[0], lip[1] - on[1]) / q->holds, 0.4f, 1);
++		if (q->torn > 0) {
++			/* Both ends shrink back; the longer one is seen. */
++			const float back = asc_min(1, q->torn / 0.11f);
++			for (l = 0; l < 2; l++) {
++				strings[many][0][l] = lip[l];
++				strings[many][2][l] = caul_mix(q->mid[l], lip[l], back);
++				strings[many][1][l] = (strings[many][0][l] + strings[many][2][l]) / 2;
++			}
++			r *= 1 - 0.6f * back;
++		} else
++			for (l = 0; l < 2; l++) {
++				strings[many][0][l] = lip[l];
++				strings[many][1][l] = q->mid[l];
++				strings[many][2][l] = on[l];
++			}
++		strings[many][0][2] = r;
++		strings[many][1][3] = 0.35f + 0.5f * asc_roll((uint32_t)i, c->chance);
++		many++;
++	}
++	caul_knots(c->plate, &c->off[0][0][0], CAUL_A, CAUL_B, NULL);
++	caul_knots(c->skin, &c->at[0][0][0], CAUL_U, CAUL_V, c->hem);
++	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old);
++	glGetIntegerv(GL_VIEWPORT, view);
++	glGenFramebuffers(1, &into);
++	glBindFramebuffer(GL_FRAMEBUFFER, into);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, c->meat, 0);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, c->depth);
++	glViewport(0, 0, c->meat_size[0], c->meat_size[1]);
++	glDisable(GL_BLEND);
++	glDisable(GL_SCISSOR_TEST);
++	glEnable(GL_DEPTH_TEST);
++	glDepthMask(GL_TRUE);
++	glDepthFunc(GL_LEQUAL);
++	glClearDepthf(1);
++	glClearColor(0, 0, 0, 0);
++	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++	glUseProgram(t->flesh);
++	glUniform2f(t->flesh_size, size[0], size[1]);
++	glUniform2f(t->flesh_at, c->now[0], c->now[1]);
++	glUniform2f(t->flesh_window, (float)c->width, (float)c->height);
++	glUniform1f(t->flesh_rest, c->rest);
++	glUniform2f(t->flesh_seed, c->seed[0], c->seed[1]);
++	glUniform1f(t->flesh_cut, c->cut < 0.02f ? 0 : c->cut);
++	glUniform1f(t->flesh_seconds, (float)c->lived);
++	glUniform1f(t->flesh_dot, c->dot);
++	glUniform1f(t->flesh_thin, c->thin);
++	glUniform1f(t->flesh_home, c->place);
++	glUniform1f(t->flesh_beat, c->beat);
++	glUniform1i(t->flesh_day, c->day);
++	glUniform1f(t->flesh_ropes, floorf(asc_max(2 * c->base, 860 * c->dot) / (30 * c->dot)));
++	glUniform1f(t->flesh_spread, c->spread);
++	glActiveTexture(GL_TEXTURE1);
++	glBindTexture(GL_TEXTURE_2D, c->shot);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, c->skin);
++	glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 2 * 109, 84);
++	if (many) {
++		threads = asc_texture(GL_NEAREST);
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 3, many, 0, GL_RGBA, GL_FLOAT, strings);
++		glUseProgram(t->string);
++		glUniform2f(t->string_size, size[0], size[1]);
++		glUniform2f(t->string_least, 0.56f * (float)c->cell[0], 0.56f * (float)c->cell[1]);
++		glUniform1i(t->string_day, c->day);
++		glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 2 * 25, many);
++	}
++	glDisable(GL_DEPTH_TEST);
++	glUseProgram(0);
++	glActiveTexture(GL_TEXTURE1);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glDeleteTextures(1, &threads);
++	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)old);
++	glDeleteFramebuffers(1, &into);
++	glViewport(view[0], view[1], view[2], view[3]);
++}
++
++/* Draws the frame: the window, and the skin over it. Of `f` only the inks count: where and when it all is, caul_stir()
++ * was told. What is bound as framebuffer, the viewport and the scissor box are used as they are. */
++static void
++caul_draw(Caul *c, const AscFrame *f, const AscPlace *v)
++{
++	const CaulTools *t = c->tools;
++	const float w = 2.0f / (float)v->width, h = 2.0f / (float)v->height;
++	const float axes[4] = {(float)v->right[0] * w, (float)v->right[1] * h, (float)v->down[0] * w, (float)v->down[1] * h};
++	const float origin[2] = {(float)v->origin[0] * w - 1, (float)v->origin[1] * h - 1};
++	const int ends = caul_ends(c);
++	const GLboolean cuts = glIsEnabled(GL_SCISSOR_TEST);
++
++	if (ends < 0)
++		return;
++	if (!ends) {
++		caul_grow(c);
++		if (cuts)
++			glEnable(GL_SCISSOR_TEST);
++	}
++	glEnable(GL_BLEND);
++	glUseProgram(t->window);
++	glUniform2fv(t->window_origin, 1, origin);
++	glUniform4fv(t->window_axes, 1, axes);
++	glUniform2f(t->window_at, c->now[0], c->now[1]);
++	glUniform2f(t->window_size, (float)c->width, (float)c->height);
++	glUniform1f(t->window_bent, ends ? 0 : 1);
++	glUniform1f(t->window_wet, c->wet);
++	glUniform1f(t->window_seconds, (float)c->lived);
++	glUniform3fv(t->window_blood, 1, f->ink[2]);
++	glUniform2f(t->window_cell, (float)c->cell[0], (float)c->cell[1]);
++	glUniform1f(t->window_dot, c->dot);
++	glActiveTexture(GL_TEXTURE2);
++	glBindTexture(GL_TEXTURE_2D, c->meat);
++	glActiveTexture(GL_TEXTURE1);
++	glBindTexture(GL_TEXTURE_2D, c->shot);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, c->plate);
++	glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 2 * 49, 32);
++	if (!ends) {
++		glUseProgram(t->print);
++		glUniform2fv(t->print_origin, 1, origin);
++		glUniform4fv(t->print_axes, 1, axes);
++		glUniform2f(t->print_size, (float)(c->meat_size[0] * c->cell[0]), (float)(c->meat_size[1] * c->cell[1]));
++		glUniform2f(t->print_cell, (float)c->cell[0], (float)c->cell[1]);
++		glActiveTexture(GL_TEXTURE2);
++		glBindTexture(GL_TEXTURE_2D, c->dye);
++		glActiveTexture(GL_TEXTURE1);
++		glBindTexture(GL_TEXTURE_2D, c->letters);
++		glActiveTexture(GL_TEXTURE0);
++		glBindTexture(GL_TEXTURE_2D, c->meat);
++		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++	}
++	glActiveTexture(GL_TEXTURE2);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glActiveTexture(GL_TEXTURE1);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glActiveTexture(GL_TEXTURE0);
++	glBindTexture(GL_TEXTURE_2D, 0);
++	glUseProgram(0);
++}
+diff --git a/src/ipc.h b/src/ipc.h
+index 499dc20..1a3e681 100644
+--- a/src/ipc.h
++++ b/src/ipc.h
+@@ -279,6 +279,18 @@ ipc_launch(Monitor *m)
+ 	ipc_broadcast(b);
+ }
+ 
++/* The window itself is about to come, called or not. */
++static void
++ipc_birth(Monitor *m)
++{
++	IpcBuf b = {0};
++
++	ipc_buf_printf(&b, "{\"event\":\"birth\",\"output\":");
++	ipc_buf_str(&b, m->wlr_output->name);
++	ipc_buf_printf(&b, "}\n");
++	ipc_broadcast(b);
++}
++
+ static void
+ ipc_flush_state(void *data)
+ {
+diff --git a/src/lilith.c b/src/lilith.c
+index 2fa4c4e..01dedb4 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -461,6 +461,7 @@ static void updatetitle(struct wl_listener *listener, void *data);
+ static void urgent(struct wl_listener *listener, void *data);
+ static void windowfx_cleanup(void);
+ static void windowfx_warm(void);
++static void windowfx_expect(Monitor *m);
+ static int windowfx_programs(void);
+ static bool pointer_points(Monitor *m);
+ static void virtualkeyboard(struct wl_listener *listener, void *data);
+@@ -1565,6 +1566,8 @@ commitnotify(struct wl_listener *listener, void *data)
+ 			client_set_scale(client_surface(c), selmon->wlr_output->scale);
+ 		if (c->mon) {
+ 			client_set_scale(client_surface(c), c->mon->wlr_output->scale);
++			/* The bar is up and swelling before the guts are out of it. */
++			windowfx_expect(c->mon);
+ 		}
+ 		setmon(c, NULL);
+ 
+@@ -2194,6 +2197,16 @@ canvas_accepts_input(struct wlr_scene_buffer *buf, double *sx, double *sy)
+ 	return wlr_surface_point_accepts_input(ss->surface, *sx, *sy);
+ }
+ 
++/* Whether it belongs to a window that is only hidden because it is still opening. It is where it will be, and a
++ * button that went down in it stays with it. */
++static bool
++surface_opening(struct wlr_surface *surface)
++{
++	Client *c = NULL;
++
++	return toplevel_from_wlr_surface(surface, &c, NULL) >= 0 && c && c->opening;
++}
++
+ /* Implicit grabs, confinement and warp hints need the same inverse even
+  * when the cursor has left the buffer or another surface covers it. */
+ static int
+@@ -2209,7 +2222,7 @@ surface_map(struct wlr_surface *surface, double *ox, double *oy, double *kx, dou
+ 	b = wl_container_of(listener, b, commit);
+ 	buf = b->buffer;
+ 	if (!buf->dst_width || !buf->dst_height || wlr_box_empty(&b->src)
+-			|| !wlr_scene_node_coords(&buf->node, &x, &y))
++			|| (!wlr_scene_node_coords(&buf->node, &x, &y) && !surface_opening(surface)))
+ 		return 0;
+ 	*kx = (double)b->src.width / b->dst.width;
+ 	*ky = (double)b->src.height / b->dst.height;
+@@ -2505,8 +2518,12 @@ focusclient(Client *c, int lift)
+ 
+ 	if (special.shown && c && !special_member(c))
+ 		c = special_top();
+-	if (c && lift)
++	if (c && lift) {
+ 		wlr_scene_node_raise_to_top(&c->scene->node);
++		/* What is seen of it while it opens comes along. */
++		if (c->open_tree && c->open_tree->node.parent == c->scene->node.parent)
++			wlr_scene_node_place_above(&c->open_tree->node, &c->scene->node);
++	}
+ 
+ 	if (c && client_surface(c) == old)
+ 		return;
+@@ -3083,7 +3100,7 @@ lilith_monotonic_ms(void)
+ 	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+ }
+ 
+-#include "window_ascii.h"
++#include "caul.h"
+ 
+ /* A window on its way in or out, made of characters (window_glitch.h). */
+ typedef struct {
+@@ -3098,12 +3115,14 @@ typedef struct {
+ 	double z0, zr; /* the zoom it began at, and that of now against it */
+ 	int special; /* special show/hide: output space, ends in special_fx_closed */
+ 	Ascii ascii;
++	Caul caul;                  /* instead of it, for the special window */
+ 	struct wlr_buffer *picture; /* kept while the client can still change it */
+ 	struct wlr_box reach;       /* what the last frame may have touched, in pixels of the buffer */
+ 	bool stale, bared;          /* the client drew; the shield is down */
+ 	uint32_t seed;
+ 	uint64_t start_ns;
+ 	double world_x, world_y, interrupted;
++	unsigned int told;                   /* the name the shell knows it by */
+ 	double time, gone, age, aged; /* how far it is lost, 0 to 1; seconds of this half, of both, and of the first */
+ 	struct { bool seen; double age, at[2]; int x, y; } felt; /* the pointer and the window in the last frame */
+ 	struct wl_listener frames;
+@@ -3340,6 +3359,20 @@ specialfx_state(void)
+ 	return st;
+ }
+ 
++/* The picture of a special window that is below the bar, and so not in the layer of that window. */
++static struct wlr_scene_node *
++specialfx_at(double x, double y, double *nx, double *ny)
++{
++	struct wlr_scene_node *node;
++	CloseAnim *a;
++
++	wl_list_for_each(a, &closeanims, link)
++		if (a->special && a->tree->node.parent != layers[LyrSpecial]
++				&& (node = wlr_scene_node_at(&a->tree->node, x, y, nx, ny)))
++			return node;
++	return NULL;
++}
++
+ static bool
+ specialfx_spawn(Client *c, bool open)
+ {
+@@ -3353,7 +3386,8 @@ specialfx_spawn(Client *c, bool open)
+ 		return false;
+ 	if (!(a = closeanim_new(c, open, true)))
+ 		return false;
+-	wlr_scene_node_place_above(&a->tree->node, &c->scene->node);
++	if (a->tree->node.parent == c->scene->node.parent)
++		wlr_scene_node_place_above(&a->tree->node, &c->scene->node);
+ 	wlr_scene_node_set_enabled(&c->scene->node, 0);
+ 	return true;
+ }
+@@ -3373,6 +3407,34 @@ specialfx_interrupt(void)
+ 	return any;
+ }
+ 
++/* And a show pressed while it is on its way out: it comes up again from where it is. */
++static bool
++specialfx_return(void)
++{
++	CloseAnim *a, *only = NULL;
++	int all = 0;
++
++	wl_list_for_each(a, &closeanims, link)
++		if (a->special) {
++			only = a;
++			all++;
++		}
++	return all == 1 && special.root && special.root->special && windowfx_return(only, special.root);
++}
++
++/* It was quit, and not hidden. Its overlay is gone already: this one belongs to the canvas, as any window that dies. */
++static void
++specialfx_quit(Client *c)
++{
++	CloseAnim *a;
++
++	if (!animateclose || closeduration <= 0 || !c->mon || c->mon->asleep || !c->mon->wlr_output->enabled || !c->scene
++			|| c->isfullscreen || client_is_unmanaged(c) || !(a = closeanim_new(c, false, true)))
++		return;
++	a->special = 0;
++	a->z0 = c->mon->zoom_scale;
++}
++
+ /* Drop every special snapshot and give the real windows back. */
+ static void
+ specialfx_abort(void)
+@@ -3885,7 +3947,7 @@ moveresize(const Arg *arg)
+ 
+ 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
+ 		return;
+-	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL, false);
++	xytonode(cursor->x, cursor->y, NULL, &grabc, NULL, NULL, NULL, PointPresses);
+ 	if (!grabc && arg->ui == CurMove)
+ 		grabc = symbol_hover;
+ 	/* No grab: a window left in grabc would count as held, a fixed body in the physics. */
+@@ -5505,7 +5567,8 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 			break;
+ 		if (locked && layer != LyrBlock)
+ 			continue;
+-		if (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, nx, ny)))
++		if (!(node = wlr_scene_node_at(&layers[layer]->node, x, y, nx, ny))
++				&& !(layer == LyrSpecial && (node = specialfx_at(x, y, nx, ny))))
+ 			continue;
+ 
+ 		if (layer == LyrFloat && ((symbol_hover = nexus_symbol_at(node, &hole)) || hole)) {
+@@ -5516,24 +5579,22 @@ xytonode(double x, double y, struct wlr_surface **psurface,
+ 			return false;
+ 		}
+ 
+-		/* A snapshot never accepts client input. An intentional press inside
+-		 * the opening window settles it first, then uses its real hit test. The
+-		 * wheel finds the window too, but it goes on opening: whoever zooms the
+-		 * canvas has the pointer on the window that is just being born.
++		/* A snapshot never accepts client input. A button or the wheel inside the
++		 * opening window finds the real one below it, also while a button is held,
++		 * and it goes on opening: a click has its effect at once, and does not cut
++		 * short what is being born.
+ 		 * An overhanging slice or a disappearing window shields the click. */
+ 		if (node->data == &closeanims) {
+ 			CloseAnim *a = node->parent->node.data;
+ 			Client *live = a->client;
+ 			struct wlr_box box = {a->x, a->y, (int)llround(a->w * a->zr), (int)llround(a->h * a->zr)};
+-			if (cursor_mode != CurNormal || seat->drag || active_constraint
+-					|| wlr_seat_pointer_has_grab(seat))
++			if ((cursor_mode != CurNormal && (cursor_mode != CurPressed || how == PointPasses))
++					|| seat->drag || active_constraint || wlr_seat_pointer_has_grab(seat))
+ 				break;
+ 			if (how == PointPasses || !live || !wlr_box_contains_point(&box, x, y)) {
+ 				blocked = true;
+ 				break;
+ 			}
+-			if (how == PointPresses)
+-				openanim_abort(live);
+ 			/* Hidden as it is, it is only looked at: nothing of the scene changes. */
+ 			hidden = !live->scene->node.enabled;
+ 			live->scene->node.enabled = true;
+diff --git a/src/special.h b/src/special.h
+index 94bebef..ebabf62 100644
+--- a/src/special.h
++++ b/src/special.h
+@@ -244,6 +244,8 @@ static int specialfx_state(void);
+ static bool specialfx_spawn(Client *c, bool open);
+ static void specialfx_abort(void);
+ static bool specialfx_interrupt(void);
++static bool specialfx_return(void);
++static void specialfx_quit(Client *c);
+ 
+ static void special_display(bool show);
+ 
+@@ -257,16 +259,14 @@ specialfx_play(bool open)
+ 	return any;
+ }
+ 
+-/* The last closing snapshot is gone: finish the hide it was covering. */
++/* The last closing snapshot is gone: finish the hide it was covering. With a button held that waits for the
++ * release (special_sync), and until then the windows stay as they are: eaten. */
+ static void
+ special_fx_closed(void)
+ {
+-	Client *c;
+ 	if (!special.shown || special.wanted || specialfx_state())
+ 		return;
+ 	if (special_busy()) {
+-		wl_list_for_each(c, &special.windows, link)
+-			wlr_scene_node_set_enabled(&c->scene->node, true);
+ 		special.pending = true;
+ 		return;
+ 	}
+@@ -369,6 +369,15 @@ special_recall(void)
+ 		fullscreen_restack(m);
+ }
+ 
++/* Whether they were eaten already, and only the hide itself is still to come. */
++static bool
++special_eaten(void)
++{
++	Client *top = special_top();
++
++	return special.shown && top && !top->scene->node.enabled && !specialfx_state();
++}
++
+ /* Finish a queued toggle only after the last release / real grab end.
+  * The idle used for ordinary pointer repair coalesces nested grab ends. */
+ static void
+@@ -381,13 +390,13 @@ special_sync(void)
+ 		special_recall();
+ 	if (special.shown) {
+ 		if (special.wanted) {
+-			if (specialfx_state() == 2) {
++			if ((specialfx_state() == 2 && !specialfx_return()) || special_eaten()) {
+ 				specialfx_abort();
+ 				specialfx_play(true);
+ 			}
+ 			return;
+ 		}
+-		if (specialfx_state() == 2 || specialfx_interrupt() || specialfx_play(false))
++		if (!special_eaten() && (specialfx_state() == 2 || specialfx_interrupt() || specialfx_play(false)))
+ 			return;
+ 	}
+ 	special_display(special.wanted);
+@@ -464,7 +473,7 @@ special_map(Client *c)
+ static void
+ special_unmap(Client *c)
+ {
+-	bool last = special.windows.next == &c->link && special.windows.prev == &c->link;
++	bool last = special.windows.next == &c->link && special.windows.prev == &c->link, shown = special.shown;
+ 	if (special.glide.client == c)
+ 		special.glide.client = NULL;
+ 	/* Its birth would end on a window that is gone, when another one keeps the overlay up. */
+@@ -473,6 +482,8 @@ special_unmap(Client *c)
+ 		special.pending = special.wanted = false;
+ 		special_display(false);
+ 	}
++	if (shown && c->scene->node.enabled)
++		specialfx_quit(c);
+ #ifdef XWAYLAND
+ 	special_forget_x(c);
+ #endif
+diff --git a/src/window_ascii.h b/src/window_ascii.h
+index 0021e37..550e7f8 100644
+--- a/src/window_ascii.h
++++ b/src/window_ascii.h
+@@ -57,6 +57,7 @@ enum {
+ 	ASC_DROPS = 56,    /* of slime */
+ 	ASC_SKIN_W = 48, ASC_SKIN_H = 27,  /* the knots of the skin over the whole output */
+ 	ASC_SHADES = 12, ASC_KINDS = 4,  /* of the flesh of the bar */
++	ASC_THROAT = 17,   /* the thickest that the bar opens for as it is */
+ 	ASC_PRINT_W = 6, ASC_PRINT_H = 9,  /* and a character of it */
+ };
+ 
+@@ -79,7 +80,7 @@ typedef struct { float middle[2], from[2], size[2], leaves, born; int gut; } Asc
+  * when it goes back, what goes through it when, and which tissue it is. Thin ones feel about, those that
+  * eat have a mouth, and the rest are the heap that wells up over the bar. */
+ enum { AscFeels, AscEats, AscHeaps };
+-typedef struct { float root[2], goal[2], bow[2][2], r, comes, goes, phase, bite[ASC_BITES]; int bites, kind, does; } AscGut;
++typedef struct { float root[2], goal[2], bow[2][2], r, comes, takes, goes, phase, bite[ASC_BITES]; int bites, kind, does; } AscGut;
+ 
+ enum { AscPlain, AscRim, AscCrack, AscSinew, AscUnder };
+ 
+@@ -108,18 +109,18 @@ typedef struct {
+ enum { ASC_TOOLS = 3 };
+ typedef struct {
+ 	GLuint program, reader, tissue;
+-	GLint opens, axes, origin, at, zoom, gone, seconds, ink, layer, spread, size, cell, from, hit, radius, dot, output, bar, span, mouths, lips;
++	GLint opens, axes, origin, at, zoom, gone, seconds, ink, layer, spread, size, cell, from, hit, radius, strikes, dot, output, bar, span, mouths, lips;
+ 	GLint reader_size, reader_cell, reader_from;
+ 	GLint tissue_gone, tissue_seconds, tissue_size, tissue_speed, tissue_guts, tissue_least, tissue_day;
+ } AscTools;
+ 
+-typedef struct {
++typedef struct Ascii {
+ 	const AscTools *tools;
+ 	GLuint program, cells, sheet, shapes, shot, mark, table, flow, ropes, meat, print, dye, skin, slime, depth;
+ 	int day;                             /* whether the flesh is on a light ground */
+ 	int opens;                           /* whether it is born: then its motion is that of asc_birth() */
+ 	int count, under, width, height, cell[2], from[2], columns, rows, pieces;
+-	float hit[2], radius;                /* where it is struck; the size of it all */
++	float hit[2], radius, strikes;       /* where it is struck, the size of it all, and when: not before a gut is there */
+ 	float box[ASC_TIMES][4];             /* what has been touched until then */
+ 	AscPiece piece[ASC_PIECES];
+ 	AscGut gut[ASC_GUTS];
+@@ -218,14 +219,15 @@ typedef struct {
+ 
+ /* What moves it in a frame: the pointer, how fast that is, how far the window itself was moved, and
+  * its place and zoom. In pixels of the output. */
+-typedef struct { int here; float at[2], speed[2], moved[2], now[3]; } AscHand;
++struct Ascii;
++typedef struct { int here; float at[2], speed[2], moved[2], now[3]; const struct Ascii *other[3]; } AscHand;
+ 
+ /* In parts: a compiler need not take a longer string than 4095. */
+ static const char *const asc_vertex[] = {"#version 300 es\n"
+ "precision highp float;precision highp int;precision highp sampler3D;\n"
+ "layout(location=0) in ivec4 place;layout(location=1) in uvec4 what;\n"
+ "layout(location=2) in vec4 when;layout(location=3) in uvec4 more;\n"
+-"uniform vec4 axes;uniform vec2 origin,at,cell,from,hit;uniform float zoom,gone,seconds,radius,opens;uniform int layer;\n"
++"uniform vec4 axes;uniform vec2 origin,at,cell,from,hit;uniform float zoom,gone,seconds,radius,opens,strikes;uniform int layer;\n"
+ "uniform vec3 ink[6];uniform vec4 spread,bar,mouths[12],lips[12];uniform float span;uniform vec2 output_;uniform highp sampler2D mark,table,skin;uniform sampler3D flow;\n"
+ "out vec2 p;flat out int glyph;flat out vec4 colour;flat out vec4 ground;\n"
+ /* real: 1 the window's own pixels, 0 a letter, 2 the guts. */
+@@ -248,13 +250,13 @@ static const char *const asc_vertex[] = {"#version 300 es\n"
+ /* A bad signal: for a moment a row stands whole characters aside. */
+ "float tear(uint row,uint piece){\n"
+ " uint tick=uint(seconds*22.),band=row/uint(1.+3.*chance(tick,3u));\n"
+-" float bad=.24*smoothstep(.0,.04,gone)*(1.-smoothstep(.16,.36,gone))+.05*smoothstep(.0,.05,gone)*(1.-smoothstep(.7,.9,gone)),a=(gone-.47)/.05,b=(gone-.33)/.03;\n"
++" float bad=.24*smoothstep(strikes-.03,strikes+.02,gone)*(1.-smoothstep(.20,.38,gone))+.05*smoothstep(strikes-.03,strikes+.02,gone)*(1.-smoothstep(.7,.9,gone)),a=(gone-.47)/.05,b=(gone-.33)/.03;\n"
+ /* Born, it comes through badly when the pieces meet, and once more when its heart starts. */
+ " if(opens>.5)bad=.26*exp(-a*a)+.16*exp(-b*b)+.05*smoothstep(.22,.40,gone)*(1.-smoothstep(.7,.9,gone));\n"
+ " if(chance(band+tick*131u+piece*7u,5u)>=bad)return 0.;\n"
+ " return floor(chance(band+tick*77u,9u)*11.)-5.;}\n",
+ /* The heart: two beats that run through the flesh from where it was struck. asc_beat(). */
+-"float beat(vec2 q){float r=distance(q,hit)/radius*.075,t=mix(gone,1.-gone,opens),a=(t-mix(.030,.500,opens)-r)/.020,b=(t-mix(.135,.640,opens)-r)/.026;\n"
++"float beat(vec2 q){float r=distance(q,hit)/radius*.075,t=mix(gone,1.-gone,opens),a=(t-mix(strikes,.500,opens)-r)/.020,b=(t-mix(strikes+.095,.640,opens)-r)/.026;\n"
+ " return smoothstep(0.,.02,gone)*(exp(-a*a)+.8*exp(-b*b));}\n"
+ /* Where the skin takes a place just now. */
+ "vec2 stirred(vec2 q){vec2 n=vec2(textureSize(skin,0));return textureLod(skin,(q/output_*(n-1.)+.5)/n,0.).xy;}\n"
+@@ -351,6 +353,7 @@ static const char *const asc_vertex[] = {"#version 300 es\n"
+ "  if(kind==4&&ch<.35)glyph=code(pinch>.5?64:pinch>-.1?79:111);\n"
+ "  if(nth<.5)glyph=code(64);\n"
+ "  hue=mix(hue,ramp(.40+.26*pinch+.5*exp(-nth*.9)+.12*ch+.35*exp(-(goal-s)/(cell.x*7.))),smoothstep(0.,.2,w)*(kind==4||own<0?1.:.55));\n"
++"  float into=clamp(s/goal,0.,1.);hue*=mix(1.,.50+.22*pinch,into*into);\n"
+ "  ground=vec4(mix(ink[0],ink[1],.22+.18*pinch),.82);\n"
+ " }else q=held(q,int(of.y));\n"
+ " colour=vec4(hue,1.);\n"
+@@ -421,9 +424,11 @@ static const char asc_gut[] = "#version 300 es\n"
+ /* It swallows: rings that shut one after the other and push down what is in there. */
+ "  float eats=abs(a.w-1.)<.5?1.:0.,ring=.5+.5*sin((along-gone*speed)/(r*1.15)+a.y),gulp=eats*smoothstep(.22,.34,gone)*(1.-smoothstep(.88,.95,gone));\n"
+ "  float root=len-along,open_=eats*gapes*smoothstep(3.2*r,.4*r,along);\n"
+-"  wide=r*o.w*(1.+min(lump,1.3)*.85+.8*exp(-root/(r*2.6))+.55*open_+gulp*(.34*ring*ring*ring-.10))*mix(1.,.22+.78*smoothstep(0.,len*.7,along),thin)\n"
++"  float lip_=r*(a.w>1.5?1.6:1.2)+least.y*9.,rises=max(0.,(a.w>1.5?min(root,along):root)-lip_),throat=mix(c.z,1.,smoothstep(0.,4.*r,rises));\n"
++/* What goes through it there has to squeeze through. */
++"  wide=r*o.w*throat*(1.+min(lump,1.3)*mix(.45,.85,throat)+.62*exp(-rises/(r*c.z*2.2))+.55*open_+gulp*(.34*ring*ring*ring-.10))*mix(1.,.22+.78*smoothstep(0.,len*.7,along),thin)\n"
+ "   *(1.+.07*sin(along/r*1.1+seconds*26.+a.y));\n"
+-"  wide*=smoothstep(0.,.05,gone)*(1.-smoothstep(.95,.985,gone));\n"
++"  wide*=smoothstep(0.,.05,gone)*(1.-smoothstep(.966,.985,gone));\n"
+ "  way=d;gut=ivec3(gl_InstanceID,int(a.z),int(a.w));}\n"
+ /* A little more than it is, for its shadow. */
+ " side*=1.+halo/max(wide,2.);q+=vec2(-d.y,d.x)*side*wide;gl_Position=vec4(q/size*2.-1.,0.,1.);}\n";
+@@ -445,11 +450,19 @@ static const char asc_skin[] = "#version 300 es\n"
+  * only half as dark, or it would be an outline. */
+ " if(side*side>1.){if(day==2||dot(nor*sign(side),vec2(.48,.88))<.15)discard;gl_FragDepth=.5-(high-r*.6)/2400.;result=vec4(1.,float(gut.y*12)/255.,day==1?.5:1.,1.);return;}\n"
+ " if(day==1)discard;\n"
+-" float flow=seconds*(60.+20.*float(id%4u))*(id%2u==0u?1.:-1.),run=along-over-flow*.35;\n"
+-" float coarse=smoothstep(6.,26.,r),bulge=fract(run/(r*1.5+10.))*2.-1.,lean=bulge*bulge*bulge*mix(.55,.95,coarse);\n"
+-" float flat_=sqrt(max(0.,1.-dot(face,face)));gl_FragDepth=.5-(high+r*flat_)/2400.;vec3 q=normalize(vec3(face+way*lean,flat_)+vec3(0.,0.,1e-3));\n"
++" float flow=seconds*(60.+20.*float(id%4u))*(id%2u==0u?1.:-1.),run=along-over-flow*.22;\n"
++" float coarse=smoothstep(6.,26.,r),flat_=sqrt(max(0.,1.-dot(face,face)));\n"
++/* A thin one is a row of bulges. A thick one is drawn together by three bands that wind along it, and between them it
++ * bulges out in pouches, none beside another one, as large as the folds of the bar and not as large as the gut. */
++" float pouch=smoothstep(13.,25.,r),bent=run+r*.34*flat_*sin(own*3.+along*.004)+pouch*5.*sin(run*.043+own);\n"
++" float bands=(asin(clamp(side,-1.,1.))+own*2.+.55*sin(run*.011+own)+.35*seconds*(id%2u==0u?1.:-1.))*.72,band=floor(bands),across=fract(bands)*2.-1.;\n"
++" float fold=mix(r*1.5+10.,min(r*1.5+10.,46.+.42*r)*(1.+.18*sin(band*2.4+own)),pouch),bulge=fract(bent/fold+pouch*band*.5)*2.-1.;\n"
++" float lean=bulge*bulge*bulge*mix(.55,.95,coarse),tilt=pouch*across*across*across*.55*flat_;\n"
++" gl_FragDepth=.5-(high+r*flat_)/2400.;vec3 q=normalize(vec3(face+way*lean+nor*tilt,flat_+.12*pouch)+vec3(0.,0.,1e-3));\n"
++" float crease=pouch*(.34*exp(-(1.-abs(bulge))*9.)+.20*exp(-(1.-abs(across))*10.));\n"
+ " float lit=max(0.,dot(q,vec3(-.38,-.70,.60))),wet=max(0.,dot(q,vec3(-.22,-.44,.87)));\n"
+ " float light=mix(.13,.10,coarse)+.62*lit+mix(.26*pow(wet,8.),.62*pow(wet,26.),coarse);\n"
++" light*=1.-crease;\n"
+ " light=light*(gut.z<1?.8:gut.z==2?.9:1.)+(gut.z==3?.10+.5*pow(wet,9.):0.)+.10*exp(-pow((fract(seconds*2.2)-.2)/.1,2.));\n"
+ " float vein=.55*sin(run*.043+own),slow=sin(run*.019+own*2.3);\n"
+ " float near=min(abs(side-vein),abs(side-vein-.8*max(slow,0.))),patch_=slow+(vein+.4)*side;int kind=gut.y;\n"
+@@ -565,24 +578,33 @@ asc_bump(float v)
+ /* The heart: two beats that run through the flesh from where it was struck, or from where it is born once it is
+  * whole. t: how much of the transition is over; late: how much later it gets here. beat() of the shader. */
+ static inline float
+-asc_beat(float late, float t, int opens)
++asc_beat(float late, float t, int opens, float strikes)
+ {
+-	const float one = (t - (opens ? 0.500f : 0.030f) - late) / 0.020f, two = (t - (opens ? 0.640f : 0.135f) - late) / 0.026f;
++	const float one = (t - (opens ? 0.500f : strikes) - late) / 0.020f, two = (t - (opens ? 0.640f : strikes + 0.095f) - late) / 0.026f;
+ 
+ 	if (one * one > 9 && two * two > 9)
+ 		return 0;
+ 	return asc_smooth(0, 0.02f, t) * (asc_bump(one) + 0.8f * asc_bump(two));
+ }
+ 
++/* How thick a gut is where it comes out of the bar. The bar has only so much flesh to open: a thick one is squeezed
++ * out of it and swells once it is through. */
++static float
++asc_root(const Ascii *a, const AscGut *g)
++{
++	return asc_min(g->r, ASC_THROAT * a->dot + 0.22f * asc_max(0, g->r - ASC_THROAT * a->dot));
++}
++
+ /* How far a gut is out of the bar. It shoots up, holds on and swallows, and hauls what it has got back
+  * with it, in jerks. */
+ static float
+ asc_out(const AscGut *g, float t)
+ {
+-	float back = asc_clamp((t - g->goes) / (0.955f - g->goes), 0, 1);
++	float back = asc_clamp((t - g->goes) / (0.965f - g->goes), 0, 1);
+ 
+-	back = back * back * (2.2f - 1.2f * back);
+-	return asc_smooth(g->comes, g->comes + 0.19f, t) * (1 - asc_clamp(back + 0.028f * sinf(back * 22) * (1 - back), 0, 1));
++	/* It ends at rest: what weighs that much is let down, it does not run into the ground. */
++	back = back * back * (3 - 2 * back);
++	return asc_smooth(g->comes, g->comes + g->takes, t) * (1 - asc_clamp(back + 0.028f * sinf(back * 22) * (1 - back), 0, 1));
+ }
+ 
+ /* The motion of the guts: ropes that are pushed out of the bar along a bow and squirm on it. Every knot
+@@ -598,7 +620,7 @@ asc_wind(Ascii *a, float *rope)
+ 	for (g = 0; g < a->guts; g++) {
+ 		const AscGut *gut = &a->gut[g];
+ 		const float dx = gut->goal[0] - gut->root[0], dy = gut->goal[1] - gut->root[1], far = asc_far(dx, dy) + 1;
+-		const float *p1 = gut->bow[0], *p2 = gut->bow[1], wide = gut->does == AscHeaps ? 0.10f * far : asc_min(56, far * 0.12f) * (gut->does == AscEats ? 1 : 1.5f);
++		const float *p1 = gut->bow[0], *p2 = gut->bow[1], wide = gut->does == AscHeaps ? 0.10f * far : (far < 470 ? asc_min(56, far * 0.12f) : 56 * sqrtf(far / 470)) * (gut->does == AscEats ? 1 : 1.5f);
+ 		float q[K][2], v[K][2] = {{0}}, swell[K];
+ 		for (k = 0; k < K; k++) {
+ 			swell[k] = sinf(3.1416f * asc_min(1, (float)k / (K - 1) * 1.15f));
+@@ -926,7 +948,7 @@ asc_simulate(Ascii *a, uint32_t seed, float *rope, float *flow, AscBond *bond, i
+ 				for (i = 0; i < NN && many[piece] < NN; i++) {
+ 					const float hx = home[piece * NN + i][0], hy = home[piece * NN + i][1];
+ 					const float dx = pq[i][0] - mouth[0], dy = pq[i][1] - mouth[1], d2 = dx * dx + dy * dy + soft;
+-					const float bx = hx - a->hit[0], by = hy - a->hit[1], blow = 62 * R * asc_beat(m->late[i], t, 0) / m->struck[i];
++					const float bx = hx - a->hit[0], by = hy - a->hit[1], blow = 62 * R * asc_beat(m->late[i], t, 0, a->strikes) / m->struck[i];
+ 					float g = -suck / (d2 * sqrtf(d2)) - haul, way = m->way[i] - t * m->beats, sway;
+ 					if (!in[i] && open_ && d2 < gut->r * gut->r * 1.7f + soft) {
+ 						in[i] = 1;
+@@ -992,7 +1014,7 @@ asc_birth(Ascii *a, uint32_t seed, float *rope, float *flow, AscBond *bond, int
+ 				before += far[j] > far[piece] || (far[j] == far[piece] && j < piece);
+ 				all++;
+ 			}
+-		p->born = 0.15f + gut->comes + asc_min(0.065f, 0.20f / (float)all) * ((float)before + 0.5f * asc_roll(seed * 31u + (uint32_t)piece, 25));
++		p->born = 0.15f + gut->comes + 0.8f * (gut->takes - 0.19f) + asc_min(0.065f, 0.20f / (float)all) * ((float)before + 0.5f * asc_roll(seed * 31u + (uint32_t)piece, 25));
+ 		lands[piece] = p->born + 0.25f;
+ 		p->leaves = 1 - lands[piece];
+ 		if (gut->bites < ASC_BITES)
+@@ -1054,7 +1076,7 @@ asc_birth(Ascii *a, uint32_t seed, float *rope, float *flow, AscBond *bond, int
+ 				}
+ 				for (i = 0; i < NN && age >= 0; i++) {
+ 					const float *to = home[piece * NN + i];
+-					const float bx = to[0] - a->hit[0], by = to[1] - a->hit[1], blow = 62 * R * asc_beat(m->late[i], u, 1) / m->struck[i];
++					const float bx = to[0] - a->hit[0], by = to[1] - a->hit[1], blow = 62 * R * asc_beat(m->late[i], u, 1, 0) / m->struck[i];
+ 					const float grip = holds > 0 ? near[piece * NN + i] : 0;
+ 					const float way = m->way[i] - u * m->beats, sway = fights > 0 ? throws * sinf(way) : 0;
+ 					ease[i] = fights > 0 ? 1 - 0.30f * fights * sinf(way + 1.6f) : 1;
+@@ -1171,6 +1193,9 @@ asc_reaches(Ascii *a, const AscWindow *o, uint32_t seed)
+ 	/* As thick as the window is big, and as the way to it is long: a gut, not a thread. */
+ 	const float dot = (float)o->dot, way = asc_far(bx - w / 2, by - h / 2) / dot;
+ 	const float r = asc_max(asc_clamp(a->radius * 0.080f, 13, 40), asc_min(24, way * 0.021f)) * sqrtf(dot);
++	/* It parts on the side where the window is, as far as it has flesh there. */
++	const float leans = asc_clamp((w / 2 - bx) * 0.32f, -215 * dot, 215 * dot);
++	const int first_ = (int)(asc_roll(9, seed) * 4);
+ 	int g, i;
+ 
+ 	a->guts = eat + 7;
+@@ -1180,9 +1205,13 @@ asc_reaches(Ascii *a, const AscWindow *o, uint32_t seed)
+ 		const float side = asc_roll(s, 46) - 0.5f, lean = asc_roll(s, 49) - 0.5f;
+ 		*t = (AscGut){.does = g < 4 ? AscHeaps : g < 4 + eat ? AscEats : AscFeels, .kind = (int)(asc_roll(s, 41) * 2.4f), .phase = 6.2832f * asc_roll(s, 42)};
+ 		if (t->does == AscHeaps) {
+-			const float along = ((float)g - 1.5f) * 95 * dot, far = (110 + 130 * asc_roll(s, 44)) * dot * (g % 2 ? -1 : 1), high = (125 + 95 * asc_roll(s, 45)) * dot;
+-			t->r = r * (0.70f + 0.35f * asc_roll(s, 43));
+-			t->root[0] = bx + along + side * 40 * dot;
++			/* A loop, a low coil that lies along the bar, a belly that only swells out of it, and a loop again. */
++			static const float shape[4][3] = {{110, 130, 125}, {230, 120, 52}, {44, 40, 92}, {70, 190, 150}};
++			const int is = (g + first_) % 4;
++			const float along = ((float)g - 1.5f) * 95 * dot + leans * 0.6f, high = shape[is][2] * (1 + 0.6f * asc_roll(s, 45)) * dot;
++			const float far = (shape[is][0] + shape[is][1] * asc_roll(s, 44)) * dot * (along + side * 120 * dot > leans * 0.6f ? -1 : 1);
++			t->r = r * (is == 2 ? 0.95f : is == 1 ? 0.62f : 0.70f) * (1 + 0.4f * asc_roll(s, 43));
++			t->root[0] = bx + along + side * 90 * dot;
+ 			t->root[1] = t->goal[1] = by + t->r * 1.6f;
+ 			t->goal[0] = t->root[0] + far;
+ 			t->bow[0][0] = t->root[0] - far * 0.25f;
+@@ -1190,7 +1219,8 @@ asc_reaches(Ascii *a, const AscWindow *o, uint32_t seed)
+ 			t->bow[0][1] = by - high;
+ 			t->bow[1][1] = by - high * (0.7f + 0.5f * asc_roll(s, 47));
+ 			t->comes = 0.03f * asc_roll(s, 48);
+-			t->goes = 0.78f + 0.05f * asc_roll(s, 50);
++			t->takes = 0.15f + 0.09f * asc_roll(s, 51);
++			t->goes = 0.76f + 0.07f * asc_roll(s, 50);
+ 		} else {
+ 			const int n = g - 4;
+ 			if (t->does == AscEats) {
+@@ -1202,7 +1232,7 @@ asc_reaches(Ascii *a, const AscWindow *o, uint32_t seed)
+ 				t->goal[0] = w * (1.7f * asc_roll(s, 44) - 0.35f);
+ 				t->goal[1] = h * (1.2f * asc_roll(s, 45) - 0.15f);
+ 			}
+-			t->root[0] = bx + (t->goal[0] - w / 2) * 0.10f + side * 190 * dot;
++			t->root[0] = bx + asc_clamp((t->goal[0] - w / 2) * 0.10f + side * 190 * dot + leans, -225 * dot, 225 * dot);
+ 			t->root[1] = by + t->r * 1.2f;
+ 			/* No way is a straight one: out to a side, and from the other to where it wants. */
+ 			for (i = 0; i < 2; i++) {
+@@ -1235,10 +1265,17 @@ asc_reaches(Ascii *a, const AscWindow *o, uint32_t seed)
+ 		t->bow[1][1] += dy * 0.74f;
+ 		if (g == i) {
+ 			t->r *= 1.15f;
+-			t->comes = o->opens ? 0 : 0.02f;
++			t->comes = 0;
+ 			t->goes = o->opens ? 0.76f : 0.66f;
+ 		}
+ 	}
++	/* A long way takes longer. */
++	for (g = 4; g < a->guts; g++) {
++		AscGut *t = &a->gut[g];
++		t->takes = 0.155f + 0.075f * asc_min(1, asc_far(t->goal[0] - t->root[0], t->goal[1] - t->root[1]) / (1000 * dot));
++	}
++	/* Nothing breaks before the first of them is there. */
++	a->strikes = a->gut[i].comes + 0.82f * a->gut[i].takes + 0.015f;
+ 	/* From mouth to bar in a sixth of the time. */
+ 	a->speed = 6 * asc_far(bx - w / 2, by - h / 2) + 6 * r;
+ }
+@@ -1452,7 +1489,7 @@ asc_layout(Ascii *a, const AscWindow *o, uint32_t seed, float **path, float **ro
+ 			}
+ 		}
+ 		had[p->gut]++;
+-		p->leaves = 0.13f + 0.10f * asc_min(1, least / a->radius) + 0.04f * asc_roll(seed * 31u + (uint32_t)j, 25);
++		p->leaves = a->strikes + 0.03f + 0.10f * asc_min(1, least / a->radius) + 0.04f * asc_roll(seed * 31u + (uint32_t)j, 25);
+ 	}
+ 	flow = malloc((size_t)(ASC_TIMES * ASC_WIDE * ASC_WIDE * n) * 2 * sizeof(*flow));
+ 	rope = malloc((size_t)(ASC_TIMES * ASC_GUTS * (ASC_ROPE + 3)) * 2 * sizeof(*rope));
+@@ -1506,7 +1543,7 @@ asc_layout(Ascii *a, const AscWindow *o, uint32_t seed, float **path, float **ro
+ 		if (a->opens)
+ 			loose = asc_min(p->leaves + 0.03f + 0.06f * noise + 0.05f * asc_roll((uint32_t)i, seed ^ 81u), 0.80f);
+ 		u->loose = asc_byte(loose);
+-		q->cracks = asc_byte(0.010f + 0.09f * away / span);
++		q->cracks = asc_byte(a->strikes - 0.005f + 0.075f * away / span);
+ 		loose = away / span;
+ 		loose = 0.50f + 0.06f * loose + 0.16f * in + 0.20f * noise;
+ 		if (a->opens) {
+@@ -1679,7 +1716,7 @@ asc_tool(AscTools *t, int which)
+ 	if (which == 0) {
+ 		U(axes, "axes"); U(origin, "origin"); U(at, "at"); U(zoom, "zoom"); U(gone, "gone");
+ 		U(seconds, "seconds"); U(ink, "ink"); U(layer, "layer"); U(spread, "spread"); U(size, "size");
+-		U(cell, "cell"); U(from, "from"); U(hit, "hit"); U(radius, "radius"); U(dot, "dot_"); U(output, "output_");
++		U(cell, "cell"); U(from, "from"); U(hit, "hit"); U(radius, "radius"); U(strikes, "strikes"); U(dot, "dot_"); U(output, "output_");
+ 		U(opens, "opens"); U(bar, "bar"); U(span, "span"); U(mouths, "mouths"); U(lips, "lips");
+ 	} else if (which == 1) {
+ 		U(reader_size, "size"); U(reader_cell, "cell"); U(reader_from, "from");
+@@ -1756,7 +1793,7 @@ asc_new(Ascii *a, AscTools *tools, const AscWindow *o, const AscFont *font, uint
+ 	}
+ 	for (i = 0; i < a->guts; i++) {
+ 		const AscGut *g = &a->gut[i];
+-		const float row[3][4] = {{g->r, g->phase, (float)g->kind, (float)g->does}, {g->bite[0], g->bite[1], g->bite[2], g->bite[3]}, {g->bite[4], g->bite[5]}};
++		const float row[3][4] = {{g->r, g->phase, (float)g->kind, (float)g->does}, {g->bite[0], g->bite[1], g->bite[2], g->bite[3]}, {g->bite[4], g->bite[5], asc_root(a, g) / g->r}};
+ 		memcpy(table[i][2], row, sizeof(row));
+ 	}
+ 	for (i = 0; i < ASC_LETTERS * ASC_PRINT_H; i++)
+@@ -2184,6 +2221,28 @@ asc_writhe(Ascii *a, const AscHand *h, float gone, float dt, float *out)
+ 				}
+ 			}
+ 	}
++	/* Those of the windows that come or go at the same time are pushed aside too, half by each side. */
++	for (j = 0; j < 3; j++) {
++		const Ascii *b = h->other[j];
++		int m;
++		if (!b || !b->grown)
++			continue;
++		for (g = 0; g < a->guts; g++)
++			for (k = 3; k < K && out[g] > 3 * a->gut[g].r; k++) {
++				float *p = a->knot[g][k];
++				if (p[0] < b->live[0] || p[0] > b->live[2] || p[1] < b->live[1] || p[1] > b->live[3])
++					continue;
++				for (m = 0; m < b->guts; m++)
++					for (l = 3; l < K; l++) {
++						const float *q = b->knot[m][l], room = 0.80f * (a->gut[g].r + b->gut[m].r), dx = q[0] - p[0], dy = q[1] - p[1];
++						float far;
++						if (fabsf(dx) >= room || fabsf(dy) >= room || (far = asc_far(dx, dy) + 1e-3f) >= room)
++							continue;
++						p[0] -= 0.18f * (room - far) / far * dx;
++						p[1] -= 0.18f * (room - far) / far * dy;
++					}
++			}
++	}
+ 	for (g = 0; g < a->guts; g++)
+ 		for (k = 0; k < K; k++) {
+ 			/* As much flesh as before: drawn out it is thin. */
+@@ -2562,6 +2621,7 @@ asc_draw(Ascii *a, const AscFrame *f, const AscPlace *v)
+ 	glUniform2f(t->from, (float)a->from[0], (float)a->from[1]);
+ 	glUniform2f(t->hit, a->hit[0], a->hit[1]);
+ 	glUniform1f(t->radius, a->radius);
++	glUniform1f(t->strikes, a->strikes);
+ 	glUniform1f(t->opens, (float)a->opens);
+ 	glUniform2f(t->dot, (float)a->print_cell[0], (float)a->print_cell[1]);
+ 	glUniform2f(t->output, (float)a->out[0], (float)a->out[1]);
+diff --git a/src/window_glitch.h b/src/window_glitch.h
+index 4bd1578..f669b4e 100644
+--- a/src/window_glitch.h
++++ b/src/window_glitch.h
+@@ -18,6 +18,8 @@
+  * closes beyond that does so without a transition. It is there against a flood, not to save: nine such
+  * windows at once still get 48 frames a second, and a window out of nowhere is worse than that. */
+ #define WINDOWFX_CROWD 250000
++/* How high the bar of the shell is with its flesh, and a little more. */
++#define WINDOWFX_BAR 72
+ 
+ static float
+ windowfx_mix(float a, float b, float k)
+@@ -94,6 +96,7 @@ static struct wl_event_source *windowfx_sweeper;
+ static int windowfx_sweeps;
+ /* The programs, for all windows on their way: made just before the first one, let go after the last. */
+ static AscTools windowfx_tools;
++static CaulTools windowfx_caul;
+ static struct wl_event_source *windowfx_warmer;
+ 
+ /* Textures of less than a megabyte share blocks, and Mesa only looks which blocks are empty when it needs another:
+@@ -131,8 +134,9 @@ windowfx_sweep(void *data)
+ 
+ 	if (!wl_list_empty(&closeanims))
+ 		return 0;
+-	if (windowfx_programs() && windowfx_enter(&was, &display)) {
++	if ((windowfx_programs() || windowfx_caul.flesh) && windowfx_enter(&was, &display)) {
+ 		asc_drop(&windowfx_tools);
++		caul_drop(&windowfx_caul);
+ 		windowfx_leave(was, display);
+ 	}
+ 	wl_list_for_each(m, &mons, link) {
+@@ -207,6 +211,14 @@ windowfx_warm(void)
+ 		wl_event_source_timer_update(windowfx_warmer, 1);
+ }
+ 
++/* A window is about to be born there. */
++static void
++windowfx_expect(Monitor *m)
++{
++	if (animations && animateopen && openduration > 0 && windowfx_programs())
++		ipc_birth(m);
++}
++
+ static void
+ windowfx_free(CloseAnim *a)
+ {
+@@ -216,8 +228,11 @@ windowfx_free(CloseAnim *a)
+ 	if (a->picture)
+ 		wlr_buffer_drop(a->picture);
+ 	a->picture = NULL;
+-	if (a->ascii.program && windowfx_enter(&was, &display)) {
+-		asc_free(&a->ascii);
++	if ((a->ascii.program || a->caul.tools) && windowfx_enter(&was, &display)) {
++		if (a->ascii.program)
++			asc_free(&a->ascii);
++		if (a->caul.tools)
++			caul_free(&a->caul);
+ 		windowfx_leave(was, display);
+ 		if (windowfx_sweeper) {
+ 			windowfx_sweeps = 2;
+@@ -239,7 +254,10 @@ windowfx_ready(void)
+ 		return;
+ 	for (i = 0; i < ASC_TOOLS; i++)
+ 		asc_tool(&windowfx_tools, i);
++	for (i = 0; i < CAUL_TOOLS; i++)
++		caul_tool(&windowfx_caul, i);
+ 	asc_drop(&windowfx_tools);
++	caul_drop(&windowfx_caul);
+ 	windowfx_sweeper = wl_event_loop_add_timer(event_loop, windowfx_sweep, NULL);
+ 	windowfx_warmer = wl_event_loop_add_timer(event_loop, windowfx_warming, NULL);
+ 	windowfx_leave(was, display);
+@@ -313,7 +331,7 @@ static bool
+ windowfx_picture(CloseAnim *a, Client *c)
+ {
+ 	struct wlr_swapchain *chain = a->mon->wlr_output->swapchain;
+-	int w = a->ascii.width, h = a->ascii.height;
++	int w = a->caul.tools ? a->caul.width : a->ascii.width, h = a->caul.tools ? a->caul.height : a->ascii.height;
+ 	struct wlr_drm_format format;
+ 	struct wlr_render_pass *pass;
+ 	EGLContext was;
+@@ -342,9 +360,12 @@ windowfx_picture(CloseAnim *a, Client *c)
+ 		return false;
+ 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &old);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+-	glBindTexture(GL_TEXTURE_2D, a->ascii.shot);
++	glBindTexture(GL_TEXTURE_2D, a->caul.tools ? a->caul.shot : a->ascii.shot);
+ 	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+-	asc_developed(&a->ascii);
++	if (a->caul.tools)
++		caul_developed(&a->caul);
++	else
++		asc_developed(&a->ascii);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)old);
+ 	windowfx_leave(was, display);
+ 	a->stale = false;
+@@ -372,9 +393,8 @@ windowfx_womb(Monitor *m, int ow, int oh, int at[2])
+ /* The flesh is that of the bar, in the inks that the bar has now (ink() in its theme.rs): those of the
+  * wall. Without Real Wall a light theme is printed in its text, on its own ground. */
+ static void
+-windowfx_dye(Ascii *a)
++windowfx_blood(float c[3][4])
+ {
+-	float c[3][4];
+ 	bool paper;
+ 	RwInk ink;
+ 	uint32_t from[3];
+@@ -393,9 +413,48 @@ windowfx_dye(Ascii *a)
+ 	if (realwall.on && asc_shine(c[0]) > 0.18f)
+ 		palette_set(c[2], rw_ink(palette[PalForeground], palette[PalAccent], palette[PalMuted],
+ 				palette[PalBackground], 0, false).blood << 8 | 0xff);
++}
++
++static void
++windowfx_dye(Ascii *a)
++{
++	float c[3][4];
++
++	windowfx_blood(c);
+ 	asc_dye(a, c[0], c[1], c[2]);
+ }
+ 
++/* From the middle of the bar to where its flesh begins to round off. What it asks for has room beside that. */
++static double
++windowfx_base(Monitor *m)
++{
++	LayerSurface *l;
++	size_t i;
++
++	for (i = 0; i < LENGTH(m->layers); i++)
++		wl_list_for_each(l, &m->layers[i], link)
++			if (l->mapped && !strcmp(l->layer_surface->namespace, "birthday-bar"))
++				return MAX(120, MIN(360, (int)l->layer_surface->current.desired_width / 2.0 - 90));
++	return 300;
++}
++
++/* The special window comes up in the skin of the bar and goes down in it (caul.h), one at a time. What belongs to it,
++ * a dialog or the small window that a program starts with, is carried like any other. */
++static bool
++windowfx_cauled(const CloseAnim *a, const Client *c)
++{
++	const CloseAnim *b;
++
++	if (a->caul.tools)
++		return true;
++	if (!a->special || client_get_parent(c) || a->w < 480 || a->h < 360)
++		return false;
++	wl_list_for_each(b, &closeanims, link)
++		if (b != a && b->mon == a->mon && b->caul.tools)
++			return false;
++	return true;
++}
++
+ /* Where the pointer is on the output, in pixels of it. False if it is not there, or a game has it. */
+ static bool
+ windowfx_pointer(Monitor *m, double at[2])
+@@ -407,20 +466,75 @@ windowfx_pointer(Monitor *m, double at[2])
+ 	return true;
+ }
+ 
++/* Where its guts come out of the bar: how far from the middle of it, how thick they are, and from when to when, in
++ * shares of what is left of the transition. There the flesh of the bar parts and closes around them. */
++static void
++windowfx_roots(const CloseAnim *a, IpcBuf *b)
++{
++	const Ascii *s = &a->ascii;
++	const double scale = a->mon->wlr_output->scale, left = MAX(0.01, 1 - a->interrupted);
++	float way;
++	int g, i, n;
++
++	ipc_buf_printf(b, ",\"roots\":[");
++	for (g = 0; g < s->guts; g++) {
++		const AscGut *t = &s->gut[g];
++		/* It lets go at `goes` and has shrunk to nothing at 0.965 (asc_out). */
++		double from = t->comes, to = t->goes + 0.85 * (0.965 - t->goes);
++		if (s->opens && !a->open) {
++			const double turned = 1 - from;
++			from = 1 - to;
++			to = turned;
++		}
++		if (!a->open) {
++			from = (from - a->interrupted) / left;
++			to = (to - a->interrupted) / left;
++		}
++		ipc_buf_printf(b, "%s[%.1f,%.1f,%.3f,%.3f,[", g ? "," : "", ((double)s->on[0] + (double)t->root[0] - (double)s->bar[0]) / scale,
++				(double)asc_root(s, t) / scale, MAX(0, MIN(1, from)), MAX(0, MIN(1, to)));
++		/* When what it swallows or brings up passes the edge of the bar. */
++		way = asc_far(t->goal[0] - t->root[0], t->goal[1] - t->root[1]) / s->speed;
++		for (i = n = 0; i < t->bites; i++) {
++			const double at = (double)(t->bite[i] + way);
++			const double when = a->open ? 1 - at : (at - a->interrupted) / left;
++			if (t->bite[i] <= 1 && when > 0 && when < 1)
++				ipc_buf_printf(b, "%s%.3f", n++ ? "," : "", when);
++		}
++		ipc_buf_printf(b, "]]");
++	}
++	ipc_buf_printf(b, "]");
++}
++
+ /* Tells the bar that it is about to give birth, or to eat, how large that is, how long it takes, and
+  * where it is: from -1 at the left edge to 1 at the right one. */
+ static void
+ windowfx_tell(CloseAnim *a)
+ {
++	static unsigned int last;
+ 	Monitor *m = a->mon;
+ 	IpcBuf b = {0};
++	const bool again = a->told && a->start_ns && a->gone > 0;
++	const double beat = a->age * 2.2 - 0.2;
+ 
++	if (!again)
++		a->told = ++last;
+ 	ipc_buf_printf(&b, "{\"event\":\"window\",\"output\":");
+ 	ipc_buf_str(&b, m->wlr_output->name);
+-	ipc_buf_printf(&b, ",\"opens\":%s,\"seconds\":%.3f,\"size\":%.3f,\"x\":%.3f}\n", a->open ? "true" : "false", a->dur,
++	ipc_buf_printf(&b, ",\"opens\":%s,\"seconds\":%.3f,\"size\":%.3f,\"x\":%.3f", a->open ? "true" : "false", a->dur,
+ 			MIN(1, (double)a->w * a->h / MAX(1, m->m.width * m->m.height)),
+ 			MAX(-1, MIN(1, 2 * (a->x + a->w * a->zr / 2 - m->m.x) / MAX(1, m->m.width) - 1)));
++	/* `from`: how much of the way is behind it already, as it was turned round. */
++	if (a->caul.tools)
++		ipc_buf_printf(&b, ",\"caul\":true,\"base\":%.1f,\"from\":%.3f,\"id\":%u}\n",
++				(double)a->caul.base / m->wlr_output->scale, (double)a->caul.from, a->told);
++	else {
++		windowfx_roots(a, &b);
++		/* asc_skin(): so the bar's heart can keep time with theirs. */
++		ipc_buf_printf(&b, ",\"id\":%u,\"beat\":%.3f}\n", a->told, (beat - floor(beat)) / 2.2);
++	}
+ 	ipc_broadcast(b);
++	if (again)
++		return;
+ 	/* The eye behind it feels it too, unless it has a black hole to mind. Being eaten is worse than being born. */
+ 	if (m->rw && !m->abyss) {
+ 		rw_wink(m->rw->wall, a->open ? 0.30 : 0.50);
+@@ -446,13 +560,19 @@ windowfx_layout(CloseAnim *a, Client *c)
+ 	EGLContext was;
+ 	EGLDisplay display;
+ 	Ascii *before = a->ascii.program ? malloc(sizeof(*before)) : NULL;
++	Caul *skin = a->caul.tools ? malloc(sizeof(*skin)) : NULL;
++	const bool cauled = windowfx_cauled(a, c);
++	float dye[3][4];
+ 	bool ok;
+ 
+ 	if (before)
+ 		*before = a->ascii;
++	if (skin)
++		*skin = a->caul;
+ 	windowfx_free(a);
+ 	if (!font || !windowfx_enter(&was, &display)) {
+ 		free(before);
++		free(skin);
+ 		return false;
+ 	}
+ 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max);
+@@ -461,12 +581,23 @@ windowfx_layout(CloseAnim *a, Client *c)
+ 	o.points = windowfx_pointer(a->mon, at);
+ 	o.pointer[0] = (int)lround(at[0]);
+ 	o.pointer[1] = (int)lround(at[1]);
+-	if ((ok = o.width <= max && o.height <= max && asc_new(&a->ascii, &windowfx_tools, &o, font, a->seed))) {
++	ok = o.width <= max && o.height <= max;
++	if (ok && cauled) {
++		if (caul_new(&a->caul, &windowfx_caul, &o, (float)(windowfx_base(a->mon) * s), a->seed)) {
++			windowfx_blood(dye);
++			caul_dye(&a->caul, dye[0], dye[1], dye[2]);
++			if (skin)
++				caul_carry(&a->caul, skin);
++		} else
++			caul_free(&a->caul);
++	}
++	if (!a->caul.tools && (ok = ok && asc_new(&a->ascii, &windowfx_tools, &o, font, a->seed))) {
+ 		windowfx_dye(&a->ascii);
+ 		if (before)
+ 			asc_carry(&a->ascii, before);
+ 	}
+ 	free(before);
++	free(skin);
+ 	windowfx_leave(was, display);
+ 	return ok && windowfx_picture(a, c);
+ }
+@@ -496,7 +627,7 @@ windowfx_paint(struct wlr_scene_buffer *veil, struct wlr_scene_output *so, struc
+ 	float role[5][4];
+ 	int w, h, i;
+ 
+-	if (so != a->mon->scene_output || wlr_box_empty(&a->reach) || !a->ascii.program)
++	if (so != a->mon->scene_output || wlr_box_empty(&a->reach) || (!a->ascii.program && !a->caul.tools))
+ 		return;
+ 	wlr_output_transformed_resolution(output, &w, &h);
+ 	wlr_box_transform(&o, &o, inv, w, h);
+@@ -523,10 +654,14 @@ windowfx_paint(struct wlr_scene_buffer *veil, struct wlr_scene_output *so, struc
+ 	f.gone = a->time;
+ 	f.seconds = a->age;
+ 	/* All of the box is in the damage (windowfx_prepare), so nothing is blended twice. */
+-	asc_grow(&a->ascii, &f);
++	if (!a->caul.tools)
++		asc_grow(&a->ascii, &f);
+ 	glEnable(GL_SCISSOR_TEST);
+ 	glScissor(a->reach.x, a->reach.y, a->reach.width, a->reach.height);
+-	asc_draw(&a->ascii, &f, &place);
++	if (a->caul.tools)
++		caul_draw(&a->caul, &f, &place);
++	else
++		asc_draw(&a->ascii, &f, &place);
+ 	glDisable(GL_SCISSOR_TEST);
+ }
+ 
+@@ -560,7 +695,10 @@ windowfx_apply(CloseAnim *a, double t)
+ 	at[0] = (float)((a->x - a->mon->m.x) * s);
+ 	at[1] = (float)((a->y - a->mon->m.y) * s);
+ 	at[2] = (float)a->zr;
+-	asc_reach(&a->ascii, a->time, at, box);
++	if (a->caul.tools)
++		caul_reach(&a->caul, box);
++	else
++		asc_reach(&a->ascii, a->time, at, box);
+ 	now.x = (int)floorf(box[0]) - 2;
+ 	now.y = (int)floorf(box[1]) - 2;
+ 	now.width = (int)ceilf(box[2] - box[0]) + 5;
+@@ -613,7 +751,8 @@ windowfx_stir(CloseAnim *a)
+ {
+ 	double s = a->mon->wlr_output->scale, dt = a->age - a->felt.age, at[2];
+ 	AscHand h = {0};
+-	int i;
++	CloseAnim *b;
++	int i, n = 0;
+ 
+ 	if (!windowfx_pointer(a->mon, at))
+ 		at[0] = at[1] = -1;
+@@ -629,7 +768,13 @@ windowfx_stir(CloseAnim *a)
+ 	}
+ 	for (i = 0; i < 2; i++)
+ 		h.at[i] = (float)at[i];
+-	asc_stir(&a->ascii, &h, a->open ? 1 - a->gone / a->dur : a->time, a->felt.seen ? MAX(0, dt) : 0);
++	wl_list_for_each(b, &closeanims, link)
++		if (b != a && b->mon == a->mon && b->ascii.program && n < (int)LENGTH(h.other))
++			h.other[n++] = &b->ascii;
++	if (a->caul.tools)
++		caul_stir(&a->caul, &h, MIN(1, a->gone / a->dur), a->felt.seen ? MAX(0, dt) : 0);
++	else
++		asc_stir(&a->ascii, &h, a->open ? 1 - a->gone / a->dur : a->time, a->felt.seen ? MAX(0, dt) : 0);
+ 	a->felt.seen = true;
+ 	a->felt.age = a->age;
+ 	a->felt.x = a->x;
+@@ -660,6 +805,7 @@ windowfx_step(CloseAnim *a, Monitor *m)
+ 			a->h = h;
+ 			if (!windowfx_layout(a, c))
+ 				return false;
++			windowfx_tell(a);
+ 		} else if (a->stale && !windowfx_picture(a, c))
+ 			return false;
+ 	}
+@@ -698,6 +844,20 @@ windowfx_anchor(CloseAnim *a, Client *c)
+ 	a->world_y = canvas_y(m, c->scene->node.y) - o->cy;
+ }
+ 
++/* Where it is drawn: with the window, or, for a special one, below the bar as every other window. Above it the guts
++ * lie on the bar that bears them, words and all. A full screen window hides the bar, and one that reaches down to it
++ * would be in front of it again with the last frame: these stay where they are. */
++static struct wlr_scene_tree *
++windowfx_layer(const CloseAnim *a, const Client *c)
++{
++	const Monitor *m = a->mon;
++	const Client *top = focustop(a->mon);
++
++	if (!a->special || (top && top->isfullscreen) || a->y + a->h > m->m.y + m->m.height - WINDOWFX_BAR)
++		return c->scene->node.parent;
++	return layers[LyrFloat];
++}
++
+ static bool
+ windowfx_build(CloseAnim *a, Client *c)
+ {
+@@ -713,7 +873,7 @@ windowfx_build(CloseAnim *a, Client *c)
+ 	if (crowd > WINDOWFX_CROWD)
+ 		return false;
+ 	a->seed = (uint32_t)lilith_monotonic_ms() ^ (uint32_t)a->w * 31u;
+-	if (!windowfx_layout(a, c) || !(a->tree = wlr_scene_tree_create(c->scene->node.parent)))
++	if (!windowfx_layout(a, c) || !(a->tree = wlr_scene_tree_create(windowfx_layer(a, c))))
+ 		goto fail;
+ 	a->tree->node.data = a;
+ 	if (!(veil = wlr_scene_buffer_create(a->tree, NULL)))
+@@ -747,7 +907,7 @@ windowfx_counts(int *opening, int *closing, int *characters)
+ 	wl_list_for_each(a, &closeanims, link) {
+ 		*opening += a->open;
+ 		*closing += !a->open;
+-		*characters += a->ascii.count;
++		*characters += a->caul.tools ? CAUL_U * CAUL_V : a->ascii.count;
+ 	}
+ }
+ 
+@@ -781,6 +941,33 @@ windowfx_interrupt(Client *c)
+ 	c->open_tree = NULL;
+ 	a->aged = a->age;
+ 	a->dur = closeduration * MAX(0.25, 1 - a->interrupted);
++	if (a->caul.tools) {
++		a->interrupted = 0;
++		a->dur = closeduration * (1 - (double)caul_turn(&a->caul, 0));
++	}
++	a->start_ns = 0;
++	wlr_output_schedule_frame(a->mon->wlr_output);
++	return true;
++}
++
++/* Called up again before it was down. */
++static bool
++windowfx_return(CloseAnim *a, Client *c)
++{
++	struct wlr_scene_buffer *veil;
++
++	if (!a->caul.tools || a->open || c->opening || !animateopen || openduration <= 0 || wl_list_empty(&a->tree->children))
++		return false;
++	veil = wlr_scene_buffer_from_node(wl_container_of(a->tree->children.next, (struct wlr_scene_node *)NULL, link));
++	a->open = c->opening = 1;
++	a->client = c;
++	a->stale = true;
++	a->bared = false;
++	c->open_tree = a->tree;
++	LISTEN(&veil->events.frame_done, &a->frames, windowfx_frame_done);
++	a->aged = a->age;
++	a->interrupted = 0;
++	a->dur = openduration * (1 - (double)caul_turn(&a->caul, 1));
+ 	a->start_ns = 0;
+ 	wlr_output_schedule_frame(a->mon->wlr_output);
+ 	return true;
