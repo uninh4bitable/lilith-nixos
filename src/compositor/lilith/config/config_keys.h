@@ -39,6 +39,7 @@ static const Key keys[] = {
 	{ MODKEY,                    XKB_KEY_d,           special_toggle,   {0} },  /* Super+D: the program of LILITH_SPECIAL above the canvas */
 	{ MODKEY|WLR_MODIFIER_CTRL,  XKB_KEY_d,           special_transfer, {0} },  /* Super+Ctrl+D: that program from there to the canvas */
 	{ MODKEY,                    XKB_KEY_z,           raiseapp,         RAISE("sone", "sone") },  /* Super+Z: SONE (TIDAL) */
+	{ MODKEY,                    XKB_KEY_t,           raiseapp,         RAISE("dev.tgt.Telegram", "ghostty --class=dev.tgt.Telegram --title=Telegram -e tgt") },  /* Super+T: Telegram, in a terminal of its own */
 	/* Desk windows of the reference session: they live on the canvas like any window. */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_D,           spawn,            SCRIPT("toggle-clock.sh") },  /* Super+Shift+D: block-digit clock */
 	{ MODKEY|WLR_MODIFIER_SHIFT, XKB_KEY_V,           spawn,            SHCMD("c=\"${XDG_CONFIG_HOME:-$HOME/.config}/cava/raster.conf\"; [ -f \"$c\" ] || c=; exec ghostty --title=visualizer -e cava ${c:+-p \"$c\"}") },  /* Super+Shift+V: audio visualizer, raster cava config when the shell wrote one */
@@ -54,7 +55,6 @@ static const Key keys[] = {
 	{ MODKEY,                    XKB_KEY_m,           spawn,            PANEL("music") },
 	{ MODKEY,                    XKB_KEY_u,           spawn,            PANEL("volume") },
 	{ MODKEY,                    XKB_KEY_v,           spawn,            PANEL("clipboard") },
-	{ MODKEY,                    XKB_KEY_t,           spawn,            PANEL("notification") },
 	{ MODKEY,                    XKB_KEY_s,           spawn,            PANEL("screenshot-gallery") },
 	{ MODKEY,                    XKB_KEY_i,           spawn,            PANEL("wifi") },
 	{ MODKEY,                    XKB_KEY_e,           spawn,            PANEL("bluetooth") },
