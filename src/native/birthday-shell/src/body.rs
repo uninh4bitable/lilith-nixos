@@ -287,7 +287,8 @@ pub enum Cord {
     Unknown,
     Roots(Vec<Stem>),
     /// Its own skin, which the compositor draws from its edge upwards, so far to either side.
-    Caul(f32),
+    /// The second: how much of the way is behind it, as it was turned round.
+    Caul(f32, f32),
 }
 
 /// A gut: where, from the middle of the bar, how thick, from when to when it is out, and when something
@@ -730,7 +731,12 @@ impl Body {
         if l.opens {
             self.unborn = None;
         }
-        let long = l.long.max(0.1);
+        let mut long = l.long.max(0.1);
+        let mut begun = 0.0;
+        if let Cord::Caul(_, from) = l.cord {
+            long /= 1.0 - from.clamp(0.0, 0.95);
+            begun = long * from.clamp(0.0, 0.95);
+        }
         // Said again, it goes on. But one that turns back begins anew.
         let same = |t: &Throe| l.id.is_some() && t.id == l.id;
         let old = self
@@ -739,7 +745,7 @@ impl Body {
             .position(same)
             .map(|i| self.throes.remove(i));
         let old = old.filter(|t| t.opens == l.opens);
-        let age = old.as_ref().map_or(0.0, |t| t.age);
+        let age = old.as_ref().map_or(begun, |t| t.age);
         let mut told = false;
         match l.cord {
             Cord::Unknown => self.rise(&[]),
@@ -748,7 +754,7 @@ impl Body {
                 told = stems.iter().any(|s| !s.bites.is_empty());
                 self.root(l.id, l.opens, stems, long, age);
             }
-            Cord::Caul(base) => {
+            Cord::Caul(base, _) => {
                 self.rise(&[]);
                 let most = self.shape.wide() / 2.0;
                 let phase = match &self.caul {
@@ -2746,7 +2752,7 @@ mod tests {
                             1 => Cord::Roots(stems(&five)),
                             2 => Cord::Roots(stems(&most)),
                             3 => Cord::Roots(vec![]),
-                            _ => Cord::Caul(300.0),
+                            _ => Cord::Caul(300.0, 0.0),
                         },
                         ..Labour::default()
                     });
@@ -2991,7 +2997,7 @@ mod tests {
                     }
                     let cord = match how.get(1) {
                         Some(&"roots") => Cord::Roots(roots.clone()),
-                        Some(_) => Cord::Caul(base),
+                        Some(_) => Cord::Caul(base, 0.0),
                         None => Cord::Unknown,
                     };
                     body.labour(Labour {

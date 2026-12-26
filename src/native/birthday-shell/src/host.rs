@@ -529,7 +529,7 @@ impl Host {
                     })
                 };
                 let cord = if v["caul"] == true {
-                    Cord::Caul(number(&v["base"], 340.0) as f32)
+                    Cord::Caul(number(&v["base"], 340.0) as f32, share(&v["from"]).unwrap_or(0.0))
                 } else if let Some(roots) = v["roots"].as_array() {
                     Cord::Roots(roots.iter().take(12).filter_map(stem).collect())
                 } else {
