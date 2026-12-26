@@ -30,7 +30,7 @@ static float unfocused_outer_border_color[4];
 
 /* App ids of windows that draw their own edge, and have no border: the flesh of the terminal
  * (config/ghostty) ends ragged, and it is the flesh that dims when the window is not focused. */
-static const char *const borderless[] = { "com.mitchellh.ghostty", "dev.tgt.Telegram", "dev.tidal.Player" };
+static const char *const borderless[] = { "com.mitchellh.ghostty", "dev.tgt.Telegram", "dev.tidal.Player", "zen-beta" };
 
 /* What a folded group and a wormhole say, as fontconfig patterns: the first font, then where it has no glyph. */
 static const char *symbolfonts[] = { "Gallant Raster Term:size=12", "Symbols Nerd Font:size=12" };

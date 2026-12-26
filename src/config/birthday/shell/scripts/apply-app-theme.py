@@ -23,6 +23,7 @@ theme the user picked themselves is left alone.
 """
 
 import colorsys
+import glob
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HOME = os.path.expanduser("~")
 DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
@@ -74,14 +76,15 @@ def luma(c):
 
 def atomic_write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    kind = "b" if isinstance(text, bytes) else ""
     try:
-        with open(path) as f:
+        with open(path, "r" + kind) as f:
             if f.read() == text:
                 return False
     except OSError:
         pass
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w" + kind) as f:
         f.write(text)
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
@@ -699,6 +702,41 @@ def write_discord(inks):
     return atomic_write(base, re.sub(r"\$(\w+)", lambda m: names.get(m[1], m[0]), rules))
 
 
+def zen_tint(blood):
+    """A filter that puts a picture into the hue of the theme. Sepia is a hue of 39 degrees, more or less."""
+    hue, light, much = colorsys.rgb_to_hls(*((blood >> k & 255) / 255 for k in (16, 8, 0)))
+    return "grayscale(1) sepia(1) hue-rotate(%ddeg) saturate(%.2g) brightness(.85)" % (round(hue * 360) - 39, 0.2 + 3.4 * much)
+
+
+def zen_css(inks):
+    names = dict(discord_inks(inks), tint=zen_tint(inks[5]))
+    return ":root {\n%s}\n" % "".join("  --b-%s: %s;\n" % kv for kv in names.items())
+
+
+def write_zen(inks):
+    """The theme of Zen (config/zen): its rules never change. The flesh is pictures whose palette is the inks by their
+    numbers (scripts/zen/flesh.py), so a theme writes those few bytes anew. Zen reads all of it when it starts."""
+    if len(inks) < 112:
+        return False
+    css = zen_css(inks)
+    palette = b"".join(c.to_bytes(3, "big") for c in inks[:112])
+    changed = False
+    for home in (os.path.join(CONFIG, "zen"), os.path.join(HOME, ".zen")):
+        for base in glob.glob(os.path.join(glob.escape(home), "*", "chrome", "birthday")):
+            for path in glob.glob(os.path.join(glob.escape(base), "*.png")):
+                with open(path, "rb") as f:
+                    old = f.read()
+                at = old.find(b"PLTE")
+                if at < 0 or old[at - 4:at] != len(palette).to_bytes(4, "big"):
+                    continue
+                part = b"PLTE" + palette
+                new = old[:at] + part + zlib.crc32(part).to_bytes(4, "big") + old[at + len(part) + 4:]
+                if new != old:
+                    changed |= atomic_write(path, new)
+            changed |= atomic_write(os.path.join(base, "inks.css"), css)
+    return changed
+
+
 def session_pids(name):
     """The processes of that name in this Wayland session (same runtime dir and display)."""
     want = {k: os.environ.get(k, "") for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")}
@@ -1310,6 +1348,7 @@ def main():
     if isinstance(t.get("inks"), list):
         write_ghostty(t["inks"])
         write_discord(t["inks"])
+        write_zen(t["inks"])
     if isinstance(t.get("raster"), dict):
         write_cava(t["raster"])
         msg = write_wallpaper(t["raster"])

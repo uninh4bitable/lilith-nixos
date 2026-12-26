@@ -1,0 +1,24 @@
+/* The pages that are Zen's own, and what every page has in common. Copied by scripts/zen/build.sh. */
+@import "inks.css";
+
+/* A page that says something else about these wins. */
+:root { scrollbar-color: var(--b-dusk) transparent; }
+::selection { background: var(--b-dusk); color: var(--b-pale); }
+
+/* html and not :root, or it would fill the icons too: each is an SVG document of its own. */
+@-moz-document url-prefix("about:"), url-prefix("chrome://") {
+  html {
+    --in-content-page-background: var(--b-ground) !important; --in-content-page-color: var(--b-rose) !important;
+    --in-content-text-color: var(--b-rose) !important; --in-content-deemphasized-text: var(--b-hush) !important;
+    --in-content-box-background: var(--b-ground) !important; --in-content-border-color: var(--b-dusk) !important;
+    --in-content-item-hover: var(--b-hover) !important; --in-content-item-selected: var(--b-chosen) !important;
+    --in-content-primary-button-background: var(--b-deep) !important; --in-content-primary-button-text-color: var(--b-pale) !important;
+    --in-content-link-color: var(--b-blood) !important; --background-color-canvas: var(--b-ground) !important;
+    --background-color-box: var(--b-ground) !important; --text-color: var(--b-rose) !important; --text-color-deemphasized: var(--b-hush) !important;
+    --border-color: var(--b-dusk) !important; --border-color-card: var(--b-dusk) !important; --color-accent-primary: var(--b-blood) !important;
+    --border-radius-small: 0 !important; --border-radius-medium: 0 !important; --border-radius-large: 0 !important; --card-border-radius: 0 !important;
+    --button-border-radius: 0 !important; --box-shadow-card: none !important;
+    background-color: var(--b-ground) !important;
+  }
+  html > body { background-color: var(--b-ground) !important; color: var(--b-rose); font: 13pt "Gallant Raster Term", monospace !important; }
+}

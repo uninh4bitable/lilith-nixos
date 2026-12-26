@@ -1,0 +1,24 @@
+:root {
+  --b-ground: #000000;
+  --b-pale: #efd6da;
+  --b-rose: #ed93a0;
+  --b-pink: #ea4f66;
+  --b-blood: #e80c2c;
+  --b-dusk: #610512;
+  --b-urgent: #ff1a38;
+  --b-meat: #ca1528;
+  --b-rot: #ae4d2d;
+  --b-vein: #832e54;
+  --b-wet: #e47880;
+  --b-fat: #c16f52;
+  --b-faint: #a55472;
+  --b-hush: #d3475c;
+  --b-raised: #100103;
+  --b-deep: #580511;
+  --b-deeper: #790617;
+  --b-none: #00000000;
+  --b-scrim: #000000cc;
+  --b-hover: #e80c2c1c;
+  --b-chosen: #e80c2c30;
+  --b-tint: grayscale(1) sepia(1) hue-rotate(312deg) saturate(3.3) brightness(.85);
+}

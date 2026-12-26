@@ -1,0 +1,268 @@
+/* Zen as one more body of the system (docs/DESIGN_SYSTEM.md): words on black, in an opening torn in the guts of the
+   shell. Built by scripts/zen/build.sh out of rules.css; the inks come from inks.css, which Birthday writes.
+
+   What it costs. The flesh is a picture of 24 moments (flesh.py). To move it the GPU slides that picture by whole
+   frames: only transform and opacity are ever animated, so no frame is laid out or painted by Zen itself. Every motion
+   answers to something and ends, and at rest nothing runs. There is no blur and no shadow. */
+@import "inks.css";
+
+/* Whether the flesh moves. It is inherited, and it goes back late: what began to move does not stop at once. */
+@property --alive { syntax: "running | paused"; inherits: true; initial-value: paused; }
+
+:root {
+  --wall: 33px !important;                       /* from the edge of the window to the page */
+  --cell: 9px !important;                        /* a letter of the words, and the height of one of the flesh */
+  --heave: linear(0 0% 8.773%, 0.043478 8.773% 15.57%, 0.086957 15.57% 20.48%, 0.13043 20.48% 24.64%, 0.17391 24.64% 28.36%, 0.21739 28.36% 31.81%, 0.26087 31.81% 35.06%, 0.30435 35.06% 38.19%, 0.34783 38.19% 41.21%, 0.3913 41.21% 44.18%, 0.43478 44.18% 47.1%, 0.47826 47.1% 50%, 0.52174 50% 52.9%, 0.56522 52.9% 55.82%, 0.6087 55.82% 58.79%, 0.65217 58.79% 61.81%, 0.69565 61.81% 64.94%, 0.73913 64.94% 68.19%, 0.78261 68.19% 71.64%, 0.82609 71.64% 75.36%, 0.86957 75.36% 79.52%, 0.91304 79.52% 84.43%, 0.95652 84.43% 91.23%, 1 91.23% 100%) !important;    /* 23 steps from one moment of the flesh to the next, slow at both ends */
+  --breath: 2.2s var(--heave) infinite alternate !important;
+  --pull: linear(0, 0.06973, 0.2269, 0.4128, 0.5912, 0.7427, 0.86, 0.9432, 0.9969, 1.027, 1.041, 1.043, 1.039, 1.032, 1.024, 1.016, 1.01, 1.005, 1.002, 0.9998, 0.9986, 0.9982, 0.9982, 0.9984, 1) !important;      /* something soft and heavy: it goes a little too far and settles */
+  --words: 13pt "Gallant Raster Term", monospace !important;
+}
+
+/* ---- Inks. Zen mixes its own out of these. ---- */
+:root {
+  --zen-primary-color: var(--b-blood) !important;
+  --zen-colors-primary: var(--b-deep) !important;
+  --zen-colors-secondary: var(--b-deep) !important;
+  --zen-colors-tertiary: var(--b-ground) !important;
+  --zen-colors-border: var(--b-dusk) !important;
+  --zen-colors-border-contrast: var(--b-dusk) !important;
+  --zen-colors-input-bg: var(--b-raised) !important;
+  --zen-colors-primary-foreground: var(--b-pale) !important;
+  --zen-branding-bg: var(--b-ground) !important;
+  --zen-branding-bg-reverse: var(--b-pink) !important;
+  --zen-themed-toolbar-bg-transparent: transparent !important;
+  --zen-main-browser-background: transparent !important;
+  --zen-main-browser-background-toolbar: transparent !important;
+  --zen-toolbar-element-bg: transparent !important;
+  --zen-toolbar-element-bg-hover: transparent !important;
+  --zen-in-content-dialog-background: var(--b-ground) !important;
+  --zen-sidebar-notification-bg: var(--b-ground) !important;
+  --zen-sidebar-themed-icon-fill: var(--b-rose) !important;
+  --zen-big-shadow: none !important;
+  --zen-urlbar-floating-shadow: none !important;
+  --zen-element-separation: var(--cell) !important;
+  --zen-native-inner-radius: 0px !important;
+  --zen-webview-border-radius: 0px !important;
+  --zen-active-tab-scale: 1 !important;
+  --toolbox-textcolor: var(--b-rose) !important;
+  --toolbar-color: var(--b-rose) !important;
+  --toolbar-text-color: var(--b-rose) !important;
+  --toolbar-background-color: transparent !important;
+  --toolbar-field-color: var(--b-rose) !important;
+  --toolbar-field-focus-color: var(--b-pale) !important;
+  --toolbar-field-background-color: transparent !important;
+  --toolbar-field-focus-background-color: var(--b-ground) !important;
+  --toolbarbutton-background-color-hover: transparent !important;
+  --toolbarbutton-background-color-active: transparent !important;
+  --toolbarbutton-border-radius: 0px !important;
+  --arrowpanel-background: var(--b-ground) !important;
+  --arrowpanel-color: var(--b-rose) !important;
+  --arrowpanel-border-color: var(--b-dusk) !important;
+  --arrowpanel-border-radius: 0px !important;
+  --panel-background-color: var(--b-ground) !important;
+  --panel-text-color: var(--b-rose) !important;
+  --panel-border-color: var(--b-dusk) !important;
+  --panel-border-radius: 0px !important;
+  --panel-separator-color: var(--b-dusk) !important;
+  --panel-shadow: none !important;
+  --button-background-color: transparent !important;
+  --button-background-color-hover: var(--b-hover) !important;
+  --button-background-color-active: var(--b-chosen) !important;
+  --button-background-color-primary: var(--b-deep) !important;
+  --button-text-color-primary: var(--b-pale) !important;
+  --button-border-radius: 0px !important;
+  --input-background-color: transparent !important;
+  --input-border-color: var(--b-dusk) !important;
+  --focus-outline-color: var(--b-blood) !important;
+  --color-accent-primary: var(--b-blood) !important;
+  --link-color: var(--b-blood) !important;
+  --urlbarview-separator-color: transparent !important;
+  --attention-dot-color: var(--b-urgent) !important;
+  scrollbar-color: var(--b-dusk) transparent !important;
+  accent-color: var(--b-blood) !important;
+}
+#main-window, #main-window :is(input, textarea, button, label, description, toolbarbutton, .tab-label),
+menupopup, menupopup :is(menu, menuitem, menucaption, label), panel, tooltip { font: var(--words) !important; }
+#main-window *, menupopup, panel { border-radius: 0 !important; corner-shape: round !important; }
+::selection { background: var(--b-dusk) !important; color: var(--b-pale) !important; }
+
+/* ---- The body: the same guts as around the terminal, and outside of them the wall of the desktop. ---- */
+#zen-main-app-wrapper, #zen-main-app-wrapper:-moz-window-inactive { background: transparent !important; }
+:root:not([inDOMFullscreen], [sizemode="fullscreen"], [popup-window]) #browser { padding: var(--wall) !important; }
+:root:is([inDOMFullscreen], [sizemode="fullscreen"], [popup-window]) #browser {
+  &::before, &::after, & > #zen-browser-background { display: none !important; }
+}
+#zen-tabbox-wrapper { margin: 0 !important; }
+#zen-appcontent-wrapper, #tabbrowser-tabbox > #tabbrowser-tabpanels { background: var(--b-ground) !important; }
+.browserSidebarContainer { box-shadow: none !important; }
+#tabbrowser-tabpanels browser[type="content"] { background: var(--b-ground) !important; }
+
+/* The corners do not move: knots, and what is between them slides in under them. Then what is torn hangs into the page. */
+#browser::before, #browser::after {
+  content: "" !important; position: absolute !important; inset: 0 !important; pointer-events: none !important;
+  border: 54px solid transparent !important; border-image: url(knot.png) 54 / 54px / 0 repeat !important; image-rendering: pixelated !important;
+}
+#browser::before { z-index: 0 !important; border-image-source: url(corners.png) !important; }
+#browser::after { z-index: 11 !important; border-image-source: url(torn.png) !important; }
+
+/* The walls. Each shows one frame of its picture; those before it are outside of the window, those after it behind the page. */
+#zen-browser-background { overflow: clip !important; contain: strict !important; }
+#zen-browser-background > .zen-browser-grain { display: block !important; inset: 0 !important; }
+#zen-browser-background::before, #zen-browser-background::after,
+#zen-browser-background > .zen-browser-grain::before, #zen-browser-background > .zen-browser-grain::after {
+  content: "" !important; position: absolute !important; inset: auto !important; opacity: 1 !important; background: none !important; image-rendering: pixelated !important;
+  transition: none !important; animation: walls var(--breath) !important; animation-play-state: var(--alive) !important;
+}
+#zen-browser-background::before { left: 0 !important; top: 54px !important; bottom: 54px !important; width: 1152px !important; background: url(side.png) 0 0 repeat-y !important; }
+#zen-browser-background::after { left: calc(100% - 48px) !important; top: 54px !important; bottom: 54px !important; width: 1152px !important; background: url(side.png) -1152px 100% repeat-y !important; }
+#zen-browser-background > .zen-browser-grain::before, #zen-browser-background > .zen-browser-grain::after { animation-name: ends !important; }
+#zen-browser-background > .zen-browser-grain::before { top: 0 !important; left: 54px !important; right: 54px !important; height: 1296px !important; background: url(ends.png) 0 0 repeat-x !important; }
+#zen-browser-background > .zen-browser-grain::after { top: calc(100% - 54px) !important; left: 54px !important; right: 54px !important; height: 1296px !important; background: url(ends.png) 100% -1296px repeat-x !important; }
+@keyframes walls { to { transform: translateX(-1104px); } }
+@keyframes ends { to { transform: translateY(-1242px); } }
+/* It breathes while a page is loading, the sidebar is drawn out or an address is asked for, and a little longer. As
+   an animation that is halted and goes on it is never between two moments, wherever it is interrupted. */
+#zen-browser-background, #zen-toolbar-background { --alive: paused !important; transition: --alive 0s 1.4s !important; }
+#navigator-toolbox:is([zen-has-hover], [zen-compact-mode-active], :has(.tabbrowser-tab[selected][busy], #urlbar[breakout-extend])) {
+  & ~ #zen-browser-background, & #zen-toolbar-background { --alive: running !important; transition: --alive 0s !important; }
+}
+/* As the terminal: what is not looked at is dim. */
+#browser:-moz-window-inactive::before, #zen-browser-background:-moz-window-inactive { opacity: 0.6 !important; }
+
+/* ---- The sidebar. In compact mode the left wall is drawn aside, and the words were behind it. ---- */
+#navigator-toolbox { background: var(--b-ground) !important; }
+:root[zen-compact-mode="true"]:not([customizing], [inDOMFullscreen]) #navigator-toolbox:not([animate="true"]) {
+  --zen-toolbox-min-width: 234px !important; --zen-sidebar-width: 234px !important;
+  background: none !important;
+  translate: none !important; transition: none !important;
+  left: 0 !important; top: 0 !important; bottom: 0 !important; height: 100% !important; margin: 0 !important;
+  /* What is drawn ends at the walls, and what feels the pointer goes on to the edge. */
+  padding: 27px 0 27px 30px !important; overflow: clip !important; overflow-clip-margin: content-box !important;
+  clip-path: inset(0 calc(100% - 15px) 0 0) !important;
+  & #titlebar {
+    margin: 6px 48px 6px 3px !important; padding: var(--cell) !important;
+    min-width: var(--zen-toolbox-min-width) !important;
+    transform: translateX(calc(-100% - 90px)) !important;
+    transition: transform 0.34s cubic-bezier(0.5, 0, 0.8, 0.4), visibility 0s 0.34s !important;
+  }
+  & #titlebar > toolbar { opacity: 0 !important; transition: opacity 0.12s !important; }
+  &:is([zen-has-hover], [zen-user-show], [zen-has-empty-tab], [flash-popup], [has-popup-menu], [movingtab], [zen-compact-mode-active]),
+  :root[zen-renaming-tab="true"] & {
+    clip-path: none !important;
+    & #titlebar { transform: none !important; visibility: visible !important; transition: transform 0.52s var(--pull), visibility 0s !important; }
+    & #titlebar > toolbar { opacity: 1 !important; transition: opacity 0.22s 0.12s !important; }
+  }
+}
+#zen-toolbar-background {
+  inset: calc(-1 * var(--wall)) -42px calc(-1 * var(--wall)) -90px !important; overflow: clip !important; contain: strict !important;
+  box-shadow: none !important; background: linear-gradient(to left, transparent 27px, var(--b-ground) 27px) !important; backdrop-filter: none !important;
+  &::before { display: none !important; }
+  &::after {
+    inset: 0 auto 0 calc(100% - 48px) !important; width: 1152px !important; outline: none !important; opacity: 1 !important;
+    background: url(side.png) -1152px 0 repeat-y !important; image-rendering: pixelated !important; transition: none !important;
+    animation: walls var(--breath) !important; animation-play-state: var(--alive) !important;
+  }
+  & > .zen-browser-grain { display: block !important; inset: 0 42px 0 0 !important; background: var(--b-ground) !important; &::before, &::after { display: none !important; } }
+}
+#zen-sidebar-splitter { background: var(--b-dusk) !important; }
+
+/* ---- Words. What can be pressed is one: brighter under the pointer, pale when it is chosen. No boxes, no icons. ---- */
+#tabbrowser-tabs { --tab-min-height: 27px !important; --tab-margin-block: 0px !important; }
+.tabbrowser-tab:not([zen-essential]) { min-height: 27px !important; color: var(--b-hush) !important; }
+.tab-background { background: none !important; box-shadow: none !important; outline: none !important; }
+.tab-label-container { height: 27px !important; }
+.tab-label { line-height: 27px !important; transition: transform 0.3s var(--pull) !important; }
+.tabbrowser-tab:hover { color: var(--b-pink) !important; }
+.tabbrowser-tab[selected] { color: var(--b-pale) !important; }
+.tab-content { padding-inline: var(--cell) 0 !important; position: relative !important; }
+.tab-content::before {
+  content: ">" !important; position: absolute !important; left: 0 !important; color: var(--b-blood) !important; opacity: 0 !important; transform: translateX(-9px) !important;
+  transition: transform 0.3s var(--pull), opacity 0.15s !important;
+}
+.tabbrowser-tab[selected] > .tab-stack > .tab-content::before { opacity: 1 !important; transform: none !important; }
+.tabbrowser-tab:hover:not([selected]) .tab-label { transform: translateX(5px) !important; }
+/* A tab is born out of the wall. */
+.tabbrowser-tab > .tab-stack { transition: transform 0.45s var(--pull), opacity 0.2s !important; @starting-style { transform: translateX(-54px) !important; opacity: 0 !important; } }
+/* Pictures are the one thing that is no character: square, and in the blood of the theme until they are meant. */
+.tab-icon-image, #urlbar-results .urlbarView-favicon, .unified-extensions-item .toolbarbutton-icon { filter: var(--b-tint) !important; }
+.tabbrowser-tab:is([selected], :hover) .tab-icon-image, .urlbarView-row:is([selected], :hover) .urlbarView-favicon { filter: none !important; }
+.tab-close-button, .tab-reset-button { color: var(--b-urgent) !important; background: none !important; }
+
+.zen-current-workspace-indicator { min-height: 27px !important; }
+.zen-current-workspace-indicator-name { color: var(--b-faint) !important; opacity: 1 !important; &::before { content: "// " !important; } }
+.pinned-tabs-container-separator { --zen-pinned-separator-color: var(--b-dusk) !important; }
+.zen-workspace-close-unpinned-tabs-button .toolbarbutton-text::before { content: "clear();" !important; }
+#tabs-newtab-button {
+  color: var(--b-hush) !important; background: none !important; min-height: 27px !important; padding-inline: var(--cell) 0 !important;
+  & .toolbarbutton-icon { display: none !important; }
+  & .toolbarbutton-text::before { content: "open();" !important; }
+  &:is(:hover, [in-urlbar]) { color: var(--b-pale) !important; }
+}
+
+/* The buttons, spelled. */
+#navigator-toolbox .toolbarbutton-1:not(.unified-extensions-item *) { color: var(--b-hush) !important; background: none !important; transition: color 0.12s !important; }
+#navigator-toolbox .toolbarbutton-1:hover { color: var(--b-pale) !important; }
+#navigator-toolbox .toolbarbutton-1[disabled] { color: var(--b-dusk) !important; opacity: 1 !important; }
+:is(#PanelUI-menu-button, #zen-toggle-compact-mode > toolbarbutton, #back-button, #forward-button, #reload-button, #stop-button, #zen-library-button, #zen-create-new-button) {
+  min-width: 27px !important; height: 27px !important; padding: 0 !important; align-items: center !important; justify-content: center !important;
+  & > :is(.toolbarbutton-icon, .toolbarbutton-badge-stack), & > .zen-library-sprite { display: none !important; }
+  &::after { font: var(--words) !important; }
+}
+#PanelUI-menu-button::after { content: "{}" !important; }
+#zen-toggle-compact-mode > toolbarbutton::after { content: "[]" !important; }
+#back-button::after { content: "<-" !important; }
+#forward-button::after { content: "->" !important; }
+#reload-button::after { content: "()" !important; }
+#stop-button::after { content: "!!" !important; color: var(--b-urgent) !important; }
+#zen-library-button::after { content: "#" !important; }
+#zen-create-new-button::after { content: "+" !important; }
+
+/* ---- The address. In the sidebar one line of the program; opened, a blister that comes up out of the page. ---- */
+.urlbar-background { background: none !important; }
+#urlbar:not([breakout-extend]) { border-bottom: 1px solid var(--b-dusk) !important; & .urlbar-input { color: var(--b-rose) !important; } &:hover .urlbar-input { color: var(--b-pale) !important; } }
+#urlbar[breakout-extend] {
+  --toolbar-field-focus-color: var(--b-pale) !important; color: var(--b-rose) !important;
+  & .urlbar-background {
+    background: var(--b-ground) !important; outline: 3px solid var(--b-ground) !important; outline-offset: 0 !important; box-shadow: none !important; backdrop-filter: none !important;
+    &::before {
+      content: "" !important; position: absolute !important; inset: -36px !important; border: 54px solid transparent !important; image-rendering: pixelated !important; pointer-events: none !important;
+      border-image: url(knot.png) 54 / 54px / 0 repeat !important;
+    }
+  }
+  & .urlbar-input { color: var(--b-pale) !important; caret-color: var(--b-blood) !important; }
+}
+#urlbar[open][zen-floating-urlbar="true"] { font: var(--words) !important; animation: rise 0.5s var(--pull) !important; }
+@keyframes rise { from { transform: translateY(45px); opacity: 0; } 30% { opacity: 1; } to { transform: none; } }
+#zen-urlbar-underlay { display: none !important; }
+#urlbar[breakout-extend] .urlbar-input-box::before { content: "open(" !important; color: var(--b-blood) !important; align-self: center !important; padding-inline-end: 2px !important; }
+#identity-icon-box, #identity-icon { background: none !important; }
+.urlbarView-row { color: var(--b-hush) !important; background: none !important; min-height: 27px !important; --urlbarview-row-min-height: 27px !important; }
+.urlbarView-row-inner { background: none !important; padding-block: 3px !important; }
+.urlbarView-row:is([selected], :hover) { color: var(--b-pale) !important; }
+.urlbarView-row[selected] .urlbarView-row-inner::before { content: ">" !important; color: var(--b-blood) !important; position: absolute !important; left: -4px !important; }
+.urlbarView-title, .urlbarView-action, .urlbarView-url, .urlbarView-title-separator { font: var(--words) !important; color: inherit !important; background: none !important; }
+.urlbarView-url, .urlbarView-action { color: var(--b-faint) !important; }
+.urlbarView-action::after { display: none !important; }
+.urlbarView-title strong { color: var(--b-blood) !important; font-weight: 400 !important; }
+
+/* ---- Menus, panels, what the pointer is told. ---- */
+menupopup, panel { --panel-background: var(--b-ground) !important; --panel-color: var(--b-rose) !important; --panel-border-color: var(--b-dusk) !important; }
+menupopup :is(menu, menuitem) { color: var(--b-rose) !important; background: none !important; min-height: 24px !important; }
+menupopup :is(menu, menuitem)[_moz-menuactive] { color: var(--b-pale) !important; background: var(--b-chosen) !important; }
+menupopup :is(menu, menuitem)[disabled] { color: var(--b-faint) !important; }
+tooltip, #statuspanel-label { background: var(--b-ground) !important; color: var(--b-rose) !important; border: 1px solid var(--b-dusk) !important; }
+#statuspanel { margin: 0 0 6px 6px !important; }
+findbar { background: var(--b-ground) !important; color: var(--b-rose) !important; border-color: var(--b-dusk) !important; }
+.findbar-textbox { background: none !important; color: var(--b-pale) !important; border-color: var(--b-dusk) !important; outline: none !important; &[status="notfound"] { color: var(--b-urgent) !important; } }
+
+/* The small window that a link from elsewhere opens, and tabs that belong together. */
+#zen-little-window-intro { background: var(--b-ground) !important; color: var(--b-rose) !important; border: 1px solid var(--b-dusk) !important; }
+#zen-little-window-open-in-space, #zen-little-window-open-in-space *, #zen-little-window-container, #zen-little-window-container * {
+  background: none !important; color: var(--b-hush) !important; border-color: var(--b-dusk) !important; box-shadow: none !important; outline: none !important;
+}
+#zen-little-window-open-button:hover *, #zen-little-window-container:hover * { color: var(--b-pale) !important; }
+tab-group, .tab-group-container, .tab-group-label-container { background: none !important; box-shadow: none !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
