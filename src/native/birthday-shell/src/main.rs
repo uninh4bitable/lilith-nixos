@@ -40,7 +40,7 @@ mod tray;
 mod ui;
 mod wall;
 
-use body::{Body, Manner};
+use body::{Body, Labour, Manner};
 use grid::{Cell, GROUND, Grid, Palette};
 use host::{Host, Job, Task};
 use keys::{Key, Keys};
@@ -392,13 +392,13 @@ impl App {
     }
 
     /// A window comes out of the bar, or goes into it. The bar is there for no longer than that takes.
-    pub fn labour(&mut self, output: &str, opens: bool, long: f32, size: f32, side: f32) {
-        if opens && self.body.as_ref().is_some_and(Body::carries) {
+    pub fn labour(&mut self, output: &str, labour: Labour) {
+        if labour.opens && self.body.as_ref().is_some_and(Body::carries) {
             // What it was up for is there.
             self.tuck = None;
         }
-        if let Some(b) = self.summon(output, long) {
-            b.labour(opens, long, size, side);
+        if let Some(b) = self.summon(output, labour.long) {
+            b.labour(labour);
         }
     }
 

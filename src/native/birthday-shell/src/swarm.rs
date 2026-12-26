@@ -102,15 +102,21 @@ impl Swarm {
         });
     }
 
-    /// It is wanted for a panel: it does not come from the sides, but up from under it, in lobes.
-    pub fn well(&mut self, d: &mut Dice) {
+    /// It is wanted for a panel: it does not come from the sides, but up from under it, in lobes. `first`:
+    /// the places in pixels where it is needed at once, or else the middle.
+    pub fn well(&mut self, first: &[f32], d: &mut Dice) {
         let half = self.half;
         self.sinks = (0.05, 0.90);
         self.heap(5, d, |home, d| {
+            let far = first
+                .iter()
+                .map(|x| (home - x / half).abs())
+                .reduce(f32::min)
+                .unwrap_or(home.abs());
             (
                 home * half * -0.22,
                 // The middle at once: who has pressed a key wants to see it.
-                0.38 * (1.0 - home.abs()) + d.between(0.02, 0.09),
+                0.38 * (1.0 - far.min(1.0)) + d.between(0.02, 0.09),
             )
         });
     }
@@ -242,7 +248,7 @@ mod tests {
             if turn % 2 == 1 {
                 s.gone = 1.0;
                 s.hide(false, &mut d);
-                s.well(&mut d);
+                s.well([&[][..], &[-210.0, 40.0]][turn / 2 % 2], &mut d);
             }
             let mut before: Vec<(f32, f32, f32)> = vec![];
             for n in 0..=400 {
