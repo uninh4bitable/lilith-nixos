@@ -35,6 +35,14 @@ in
   # The recorder needs a capability to capture the screen without asking.
   programs.gpu-screen-recorder.enable = true;
   programs.gamemode.enable = true;
+  # The GPU serves the compositor before all programs, or it misses frames when they are busy. Lilith gives the
+  # capability back as soon as it has its renderer.
+  security.wrappers.lilith = {
+    owner = "root";
+    group = "root";
+    capabilities = "cap_sys_nice+ep";
+    source = "${pkgs.lilith}/bin/lilith";
+  };
 
   # Puts QT_PLUGIN_PATH in the environment, where Qt looks for qt6ct.
   qt.enable = true;

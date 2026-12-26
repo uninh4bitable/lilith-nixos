@@ -36,9 +36,13 @@ pub const ROUND: f64 = 1024.0;
 
 /// Steps of the light towards the pupil in a turn of the whirl.
 const FALL: f64 = 40.0;
+/// Parts of such a step that are shown on the way to the next: it flows instead of ticking.
+pub const PARTS: usize = 8;
 
-/// Milliseconds between two steps while only slow things go on: in anger, and at peace.
-const PACE: (u32, u32) = (33, 66);
+/// Milliseconds between two steps while only slow things go on: in anger, and at peace. The first is a little less than
+/// two refreshes at 144 Hz: 72 a second there, never more. The second is half the pace of the shell's bar, so that
+/// every frame of the bar takes a step of the eye along; at any other the output is composed for each of them.
+const PACE: (u32, u32) = (13, 33);
 
 #[derive(Clone, Debug)]
 pub struct Life {
@@ -313,9 +317,9 @@ impl Life {
         (0.18 * self.press + 0.85 * self.rage + breath + strain).min(1.0)
     }
 
-    /// Steps that the light has fallen towards the pupil; between two of them nothing of it moves.
+    /// Parts of steps that the light has fallen towards the pupil; between two of them nothing of it moves.
     pub fn fallen(&self) -> usize {
-        (self.flow * FALL) as usize
+        (self.flow * FALL * PARTS as f64) as usize
     }
 
     /// The first look: it is there already.

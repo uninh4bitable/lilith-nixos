@@ -14,6 +14,11 @@ import ./machine.nix {
     machine.sleep(6)
     machine.screenshot("2-desktop")
 
+    with subtest("the GPU serves Lilith first, and it keeps no capability"):
+        machine.succeed("${pkgs.libcap}/bin/getcap /run/wrappers/bin/lilith | grep -q cap_sys_nice")
+        machine.succeed("grep -q '^CapPrm:.*0000000000000000' /proc/$(pgrep -x lilith)/status")
+        machine.succeed("grep -q '^CapAmb:.*0000000000000000' /proc/$(pgrep -x birthday-shell | head -n1)/status")
+
     with subtest("services"):
         for unit in ["birthday", "birthday-idle", "birthday-display", "hyprpolkitagent", "xdg-desktop-portal", "pipewire", "wireplumber"]:
             print(unit, machine.execute(as_user(f"systemctl --user is-active {unit}"))[1])

@@ -9,7 +9,7 @@
 //! looks the ball up for the characters between the lids and for no other.
 
 use crate::glyphs::{LETTERS, RAMP};
-use crate::life::Life;
+use crate::life::{Life, PARTS};
 use crate::plan::Rect;
 use crate::scene::{Level, STEPS, Tone};
 
@@ -791,11 +791,13 @@ impl Eye {
         self.say(page, life, levels);
     }
 
-    /// Lets the light on the iris fall this many steps.
+    /// Lets the light on the iris fall this many parts of a step.
     #[inline(always)]
-    fn fall(&mut self, steps: usize) {
+    fn fall(&mut self, parts: usize) {
         // It drifts around as it does.
-        let fallen = steps * STREAM[0] + steps * 2 / 5;
+        let after = |steps: usize| steps * STREAM[0] + steps * 2 / 5;
+        let (fallen, next) = (after(parts / PARTS), after(parts / PARTS + 1));
+        let part = (parts % PARTS) as u32;
         let side = 2 * IN_STREAM;
         let rows = self
             .iris
@@ -805,10 +807,12 @@ impl Eye {
             let shown = &mut self.ball[(EDGE + row) * TEXELS + EDGE..][..side];
             for ((shown, &[light, own]), &place) in shown.iter_mut().zip(iris).zip(course) {
                 let place = usize::from(place);
-                let thread = self.stream[(place + fallen) % (STREAM[0] * STREAM[1])];
+                let [thread, coming] = [fallen, next]
+                    .map(|to| u32::from(self.stream[(place + to) % (STREAM[0] * STREAM[1])]));
+                let thread = (thread * (PARTS as u32 - part) + coming * part) / PARTS as u32;
                 // How near the pupil, 0 to about 25.
                 let near = STREAM[1] - 1 - place / STREAM[0];
-                let (light, thread) = (u32::from(light), u32::from(thread));
+                let light = u32::from(light);
                 *shown = if own == base(BLOOD) {
                     [
                         (light * (154 + thread * 148 / 255) / 256).min(255) as u8,

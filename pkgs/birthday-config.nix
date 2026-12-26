@@ -3,6 +3,8 @@
 , zsh-autosuggestions, zsh-history-substring-search, zsh-syntax-highlighting }:
 let
   egl = "/run/opengl-driver/share/glvnd/egl_vendor.d";
+  # The same program, with the right to be served first by the GPU (modules/desktop.nix).
+  wrapped = "/run/wrappers/bin/lilith";
 in
 stdenvNoCC.mkDerivation {
   pname = "birthday-config";
@@ -18,7 +20,8 @@ stdenvNoCC.mkDerivation {
   postPatch = ''
     substituteInPlace config/lilith/session.sh \
       --replace-fail '$HOME/.local/opt/lilith' '${lilith}' \
-      --replace-fail /usr/share/glvnd/egl_vendor.d ${egl}
+      --replace-fail /usr/share/glvnd/egl_vendor.d ${egl} \
+      --replace-fail 'exec "$PREFIX/bin/lilith"' 'exec "$([ -x ${wrapped} ] && echo ${wrapped} || echo "$PREFIX/bin/lilith")"'
     substituteInPlace config/birthday/shell/scripts/screen-recorder.py --replace-fail /usr/share/glvnd/egl_vendor.d ${egl}
     substituteInPlace config/birthday/shell/scripts/apply-app-theme.py --replace-fail /usr/share/icons ${adwaita-icon-theme}/share/icons
     substituteInPlace config/qt6ct/qt6ct.conf --replace-fail /usr/share/qt6ct ${qt6Packages.qt6ct}/share/qt6ct

@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rofacale <dotfiles@localhost>
+Date: Fri, 25 Dec 2026 22:30:00 -0400
+Subject: [PATCH] renderer: the GPU serves the desktop first
+
+wlroots asks for a context of high priority, and i915 only gives one to who has CAP_SYS_NICE; without it Lilith
+waited in line with every program. A frame of the black hole takes 3 to 5 ms of the 6.9 there are at 144 Hz, so
+anything else that used the GPU made it miss some. Lilith may be started with that capability now
+(security.wrappers on NixOS). It gives it back as soon as the renderer is there, and no program that it starts
+gets it. Without it all is as before. After a reset of the GPU the new context has the common priority.
+---
+diff --git a/src/lilith.c b/src/lilith.c
+index 2fa4c4e..c16909f 100644
+--- a/src/lilith.c
++++ b/src/lilith.c
+@@ -1,5 +1,6 @@
+ #include <getopt.h>
+ #include <libinput.h>
++#include <linux/capability.h>
+ #include <linux/input-event-codes.h>
+ #include <math.h>
+ #include <string.h>
+@@ -7,7 +8,9 @@
+ #include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/prctl.h>
+ #include <sys/stat.h>
++#include <sys/syscall.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -4693,6 +4696,28 @@ setsel(struct wl_listener *listener, void *data)
+ 	wlr_seat_set_selection(seat, event->source, event->serial);
+ }
+ 
++/* CAP_SYS_NICE is only there for the context of the renderer, which the GPU then serves before those of all
++ * programs. It is given back at once, and nothing that is started from here has ever had it. */
++long syscall(long number, ...); /* unistd.h hides it from POSIX */
++
++static void
++caps_drop(void)
++{
++	struct __user_cap_header_struct head = {.version = _LINUX_CAPABILITY_VERSION_3};
++	struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {0};
++	size_t i;
++
++	if (geteuid() == 0)
++		return;
++	prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
++	if (syscall(SYS_capget, &head, caps) != 0)
++		return;
++	for (i = 0; i < LENGTH(caps); i++)
++		caps[i].effective = caps[i].permitted = 0;
++	if (syscall(SYS_capset, &head, caps) != 0)
++		die("couldn't give back the capabilities");
++}
++
+ void
+ setup(void)
+ {
+@@ -4723,6 +4748,7 @@ setup(void)
+ 
+ 	if (!(drw = wlr_renderer_autocreate(backend)))
+ 		die("couldn't create renderer");
++	caps_drop();
+ 	wl_signal_add(&drw->events.lost, &gpu_reset);
+ 
+ 	wlr_renderer_init_wl_shm(drw, dpy);
