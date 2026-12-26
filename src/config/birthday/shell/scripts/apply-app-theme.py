@@ -702,11 +702,13 @@ def write_discord(inks):
 def session_pids(name):
     """The processes of that name in this Wayland session (same runtime dir and display)."""
     want = {k: os.environ.get(k, "") for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")}
+    # Nix starts a wrapped program as .NAME-wrapped, and the kernel keeps 15 characters of it.
+    names = {name[:15], (".%s-wrapped" % name)[:15]}
     pids = set()
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open("/proc/%s/comm" % pid) as fh:
-                if fh.read().strip() != name:
+                if fh.read().strip() not in names:
                     continue
             with open("/proc/%s/environ" % pid, "rb") as fh:
                 env = dict(kv.split(b"=", 1) for kv in fh.read().split(b"\0") if b"=" in kv)
