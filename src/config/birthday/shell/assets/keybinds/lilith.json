@@ -39,7 +39,7 @@
   {"id": "canvas.fit", "keys": "SUPER + SHIFT + Z", "desc": "Zoom to fit every window", "cat": "canvas", "fixed": true, "overridden": false},
   {"id": "canvas.home", "keys": "SUPER + HOME", "desc": "Canvas origin", "cat": "canvas", "fixed": true, "overridden": false},
   {"id": "app.terminal", "keys": "SUPER + X", "desc": "Terminal", "cat": "apps", "fixed": true, "overridden": false},
-  {"id": "app.region", "keys": "RIGHT DRAG ON CANVAS", "desc": "Spawn region for Super + B, X, N, T or Z. Esc cancels", "cat": "apps", "fixed": true, "overridden": false},
+  {"id": "app.region", "keys": "RIGHT DRAG ON CANVAS", "desc": "Spawn region for Super + B, X, N, T or M. Esc cancels", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.browser", "keys": "SUPER + B", "desc": "Browser", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.files", "keys": "SUPER + N", "desc": "File manager", "cat": "apps", "fixed": true, "overridden": false},
   {"id": "app.tidal", "keys": "SUPER + M", "desc": "TIDAL (focus or start)", "cat": "apps", "fixed": true, "overridden": false},
